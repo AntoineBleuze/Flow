@@ -76,9 +76,13 @@ public struct RefreshDeparturesIntent: LiveActivityIntent {
                 
                 let decoded = try JSONDecoder().decode(StopPointResponse.self, from: data)
                 if let departures = decoded.departures {
+                    let targetLine = state.lineName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let targetDirection = state.direction.trimmingCharacters(in: .whitespacesAndNewlines)
                     let filtered = departures.filter { dep in
-                        dep.display_informations.label == state.lineName &&
-                        dep.display_informations.direction == state.direction
+                        let label = (dep.display_informations.label ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                        let dir = (dep.display_informations.direction ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                        return label.caseInsensitiveCompare(targetLine) == .orderedSame &&
+                               dir.caseInsensitiveCompare(targetDirection) == .orderedSame
                     }
                     
                     for dep in filtered {
@@ -95,6 +99,7 @@ public struct RefreshDeparturesIntent: LiveActivityIntent {
         
         let navitiaFormatter = DateFormatter()
         navitiaFormatter.dateFormat = "yyyyMMdd'T'HHmmss"
+        navitiaFormatter.locale = Locale(identifier: "en_US_POSIX")
         navitiaFormatter.timeZone = TimeZone(identifier: "Europe/Paris")
         
         let now = Date()
@@ -102,7 +107,7 @@ public struct RefreshDeparturesIntent: LiveActivityIntent {
             if let date = navitiaFormatter.date(from: dateStr) {
                 let minutesAway = Int(date.timeIntervalSince(now) / 60)
                 if minutesAway >= 0 && minutesAway < 120 {
-                    newDepartures.append("\(minutesAway) min")
+                    newDepartures.append(minutesAway <= 0 ? "0 min" : "\(minutesAway) min")
                 }
             }
         }

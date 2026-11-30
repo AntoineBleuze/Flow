@@ -1,4 +1,64 @@
 import SwiftUI
+import WidgetKit
+
+enum LiveActivityTimeFormatter {
+    static func clean(_ raw: String) -> String {
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.uppercased().hasPrefix("ETA:") {
+            trimmed = String(trimmed.dropFirst(4)).trimmingCharacters(in: .whitespacesAndNewlines)
+        } else if trimmed.uppercased().hasPrefix("ETA ") {
+            trimmed = String(trimmed.dropFirst(4)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return trimmed
+    }
+
+    static func compact(_ raw: String) -> String {
+        let cleaned = clean(raw)
+        let lower = cleaned.lowercased()
+        if lower == "< 1 min" || lower == "<1 min" {
+            return "<1m"
+        }
+        if lower == "0 min" {
+            return "0m"
+        }
+        if lower.hasPrefix("parti (") && lower.hasSuffix(")") {
+            let inner = cleaned.dropFirst("Parti (".count).dropLast()
+            return "-\(inner)"
+        }
+        if lower.hasSuffix(" min") {
+            return String(cleaned.dropLast(4)).trimmingCharacters(in: .whitespacesAndNewlines) + "m"
+        }
+        return cleaned
+    }
+}
+
+struct CompactTimeLabel: View {
+    let text: String
+    var color: Color = .green
+
+    var body: some View {
+        let cleaned = LiveActivityTimeFormatter.clean(text)
+        let compacted = LiveActivityTimeFormatter.compact(text)
+
+        ViewThatFits(in: .horizontal) {
+            Text(cleaned)
+                .font(.caption2.weight(.bold))
+                .foregroundStyle(color)
+                .monospacedDigit()
+                .lineLimit(1)
+                .fixedSize()
+
+            Text(compacted)
+                .font(.caption2.weight(.bold))
+                .foregroundStyle(color)
+                .monospacedDigit()
+                .lineLimit(1)
+                .minimumScaleFactor(0.6)
+                .allowsTightening(true)
+                .multilineTextAlignment(.center)
+        }
+    }
+}
 
 struct WidgetLineLogo: View {
     let lineName: String?
@@ -155,11 +215,13 @@ struct WidgetLineLogo: View {
     }
 
     var body: some View {
+        let horizontalPad = max(1.5, size * 0.09)
+
         switch charter {
         case .metro(let display):
             // Charte Métro : Disque plein
             let isBis = display.count > 2
-            let fontSize = isBis ? size * 0.36 : (display.count > 1 ? size * 0.48 : size * 0.56)
+            let fontSize = isBis ? size * 0.34 : (display.count > 1 ? size * 0.48 : size * 0.56)
             let offset = opticalOffset(for: display, size: size)
             ZStack {
                 Circle()
@@ -169,6 +231,7 @@ struct WidgetLineLogo: View {
                     .foregroundColor(textFillColor)
                     .lineLimit(1)
                     .minimumScaleFactor(0.5)
+                    .padding(.horizontal, isBis ? horizontalPad : 0)
                     .offset(x: offset.x, y: offset.y)
             }
             .frame(width: size, height: size)
@@ -205,62 +268,43 @@ struct WidgetLineLogo: View {
             }
             .frame(width: size, height: size)
 
-        case .tram(let display):
-            // Charte Tramway inspirée des logos SVG RATP/IDFM :
-            // Fond blanc, deux barres horizontales (haut et bas) de la couleur de la ligne,
-            // et au centre "T" + numéro en couleur sombre #25303B
+        case .tram(let display), .cable(let display):
+            // Charte Tramway / Câble (SVG RATP/IDFM) :
+            // Fond blanc, deux barres horizontales pleine largeur (haut et bas) de la couleur de la ligne,
+            // et au centre code sombre #25303B
             let cornerRadius = size * 0.18
-            let barHeight = max(2.0, size * 0.14)
+            let barHeight = size * 0.15
             let fontSize = display.count > 3 ? size * 0.36 : (display.count > 2 ? size * 0.40 : size * 0.46)
 
             ZStack {
-                // Fond blanc
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .fill(Color.white)
 
-                // Barres supérieure et inférieure
                 VStack(spacing: 0) {
-                    RoundedRectangle(cornerRadius: size * 0.08, style: .continuous)
+                    RoundedRectangle(cornerRadius: size * 0.06, style: .continuous)
                         .fill(bgFillColor)
                         .frame(height: barHeight)
-                        .padding(.horizontal, 1.5)
-                        .padding(.top, 1.5)
 
                     Spacer(minLength: 0)
 
-                    RoundedRectangle(cornerRadius: size * 0.08, style: .continuous)
+                    RoundedRectangle(cornerRadius: size * 0.06, style: .continuous)
                         .fill(bgFillColor)
                         .frame(height: barHeight)
-                        .padding(.horizontal, 1.5)
-                        .padding(.bottom, 1.5)
                 }
 
-                // Texte sombre central #25303B (style Parisine)
                 Text(display)
                     .font(.system(size: fontSize, weight: .bold, design: .default))
                     .foregroundColor(Color(red: 0.145, green: 0.188, blue: 0.231))
                     .lineLimit(1)
                     .minimumScaleFactor(0.6)
+                    .padding(.horizontal, max(1.0, size * 0.06))
                     .offset(y: -size * 0.01)
             }
             .frame(width: size, height: size)
             .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
 
-        case .cable(let display):
-            let cornerRadius = size * 0.225
-            let offset = opticalOffset(for: display, size: size)
-            ZStack {
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(bgFillColor)
-                Text(display)
-                    .font(.system(size: size * 0.44, weight: .bold, design: .default))
-                    .foregroundColor(textFillColor)
-                    .offset(x: offset.x, y: offset.y)
-            }
-            .frame(width: size, height: size)
-
         case .bus(let display), .fallback(let display):
-            // Bus & autres : rectangle arrondi
+            // Bus & autres : rectangle arrondi avec padding proportionnel
             let cornerRadius = size * 0.225
             let isLong = display.count > 3
             let offset = opticalOffset(for: display, size: size)
@@ -272,10 +316,96 @@ struct WidgetLineLogo: View {
                     .foregroundColor(textFillColor)
                     .lineLimit(1)
                     .minimumScaleFactor(0.5)
-                    .padding(.horizontal, 2)
+                    .padding(.horizontal, horizontalPad)
                     .offset(x: offset.x, y: offset.y)
             }
             .frame(width: size, height: size)
         }
     }
+}
+
+private struct WidgetLineLogoMatrixEntry: TimelineEntry {
+    let date = Date()
+}
+
+private struct WidgetLineLogoMatrixProvider: TimelineProvider {
+    func placeholder(in context: Context) -> WidgetLineLogoMatrixEntry { WidgetLineLogoMatrixEntry() }
+    func getSnapshot(in context: Context, completion: @escaping (WidgetLineLogoMatrixEntry) -> Void) { completion(WidgetLineLogoMatrixEntry()) }
+    func getTimeline(in context: Context, completion: @escaping (Timeline<WidgetLineLogoMatrixEntry>) -> Void) {
+        completion(Timeline(entries: [WidgetLineLogoMatrixEntry()], policy: .never))
+    }
+}
+
+private struct WidgetLineLogoMatrixWidget: Widget {
+    var body: some WidgetConfiguration {
+        StaticConfiguration(kind: "WidgetLineLogoMatrixPreview", provider: WidgetLineLogoMatrixProvider()) { _ in
+            WidgetLineLogoMatrixPreviewView()
+                .containerBackground(Color.black, for: .widget)
+        }
+        .supportedFamilies([.systemLarge])
+    }
+}
+
+private struct WidgetLineLogoMatrixPreviewView: View {
+    let sizes: [CGFloat] = [46, 34, 20, 16]
+    let group1: [(String, String, String)] = [
+        ("1", "FFCD00", "000000"),
+        ("14", "662483", "FFFFFF"),
+        ("3bis", "98D4E2", "000000"),
+        ("A", "E3051C", "FFFFFF"),
+        ("C", "FFCE00", "000000"),
+        ("H", "8D5E2A", "FFFFFF")
+    ]
+    let group2: [(String, String, String)] = [
+        ("T1", "0064B0", "FFFFFF"),
+        ("T3a", "F28E42", "FFFFFF"),
+        ("T10", "9F9825", "FFFFFF"),
+        ("C1", "5291CE", "FFFFFF"),
+        ("96", "0064B0", "FFFFFF"),
+        ("N122", "003CA6", "FFFFFF")
+    ]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ForEach([group1, group2], id: \.first?.0) { group in
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Text("px")
+                            .font(.system(size: 9, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 20, alignment: .trailing)
+                        ForEach(group, id: \.0) { item in
+                            Text(item.0)
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(.white)
+                                .frame(width: 44)
+                        }
+                    }
+                    ForEach(sizes, id: \.self) { size in
+                        HStack(spacing: 6) {
+                            Text("\(Int(size))")
+                                .font(.system(size: 9, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 20, alignment: .trailing)
+                            ForEach(group, id: \.0) { item in
+                                WidgetLineLogo(
+                                    lineName: item.0,
+                                    lineColor: item.1,
+                                    textColor: item.2,
+                                    size: size
+                                )
+                                .frame(width: 44, height: size)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#Preview("WidgetLineLogo — Matrice tailles & réseaux", as: .systemLarge) {
+    WidgetLineLogoMatrixWidget()
+} timeline: {
+    WidgetLineLogoMatrixEntry()
 }

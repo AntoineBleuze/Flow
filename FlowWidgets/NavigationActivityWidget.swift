@@ -3,26 +3,69 @@ import WidgetKit
 import SwiftUI
 
 struct NavigationActivityWidget: Widget {
+    private func shouldShowDirection(instruction: String, direction: String?) -> String? {
+        guard let direction = direction?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !direction.isEmpty else {
+            return nil
+        }
+        if instruction.range(of: direction, options: .caseInsensitive) != nil {
+            return nil
+        }
+        return direction
+    }
+
+    private func displayDepartures(from state: NavigationActivityAttributes.ContentState) -> [String] {
+        state.nextDepartures.filter { item in
+            let upper = item.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            return !upper.isEmpty && !upper.hasPrefix("ETA")
+        }
+    }
+
+    private func primaryTimeBadge(from state: NavigationActivityAttributes.ContentState) -> String? {
+        if let firstDep = displayDepartures(from: state).first {
+            return firstDep
+        }
+        if let remaining = state.remainingTime?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !remaining.isEmpty {
+            return LiveActivityTimeFormatter.clean(remaining)
+        }
+        if let legacyEta = state.nextDepartures.first {
+            let cleaned = LiveActivityTimeFormatter.clean(legacyEta)
+            return cleaned.isEmpty ? nil : cleaned
+        }
+        return nil
+    }
+
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: NavigationActivityAttributes.self) { context in
+            let departures = displayDepartures(from: context.state)
+            let visibleDirection = shouldShowDirection(
+                instruction: context.state.currentInstruction,
+                direction: context.state.direction
+            )
+            let headerTime = context.state.remainingTime ?? (departures.isEmpty ? primaryTimeBadge(from: context.state) : nil)
+
             // --- Lock Screen / Banner UI ---
             VStack(alignment: .leading, spacing: 8) {
-                HStack {
+                HStack(spacing: 6) {
                     Image(systemName: "location.fill")
+                        .font(.caption)
                         .foregroundColor(.blue)
                     Text("Navigation")
                         .font(.caption)
                         .fontWeight(.bold)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color.white.opacity(0.72))
                     Spacer()
-                    if let remaining = context.state.remainingTime {
-                        Text(remaining)
+                    if let headerTime, !headerTime.isEmpty {
+                        Text(LiveActivityTimeFormatter.clean(headerTime))
                             .font(.caption)
                             .fontWeight(.bold)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(departures.isEmpty ? .green : Color.white.opacity(0.78))
+                            .monospacedDigit()
+                            .lineLimit(1)
                     }
                 }
-                
+
                 HStack(alignment: .center, spacing: 12) {
                     // Icon (Line Logo or Walking)
                     if let lineName = context.state.lineName, let lineColor = context.state.lineColor {
@@ -34,48 +77,54 @@ struct NavigationActivityWidget: Widget {
                         )
                     } else {
                         Image(systemName: "figure.walk")
-                            .font(.system(size: 20))
+                            .font(.system(size: 19, weight: .semibold))
                             .foregroundColor(.blue)
                             .frame(width: 38, height: 38)
-                            .background(Color.blue.opacity(0.1))
+                            .background(Color.blue.opacity(0.18))
                             .clipShape(Circle())
                     }
-                    
+
                     VStack(alignment: .leading, spacing: 2) {
                         Text(context.state.currentInstruction)
                             .font(.subheadline)
                             .fontWeight(.bold)
-                            .foregroundColor(.white)
-                            .lineLimit(1)
-                        
-                        if let direction = context.state.direction {
+                            .foregroundStyle(.white)
+                            .lineLimit(visibleDirection == nil ? 2 : 1)
+                            .minimumScaleFactor(0.9)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        if let direction = visibleDirection {
                             Text("vers \(direction)")
                                 .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(Color.white.opacity(0.72))
                                 .lineLimit(1)
                         }
                     }
                 }
-                
-                if !context.state.nextDepartures.isEmpty {
-                    Divider()
-                        .background(Color.white.opacity(0.15))
-                    
-                    HStack {
-                        Text("Prochains départs:")
+
+                if !departures.isEmpty {
+                    Rectangle()
+                        .fill(Color.white.opacity(0.14))
+                        .frame(height: 0.5)
+
+                    HStack(spacing: 8) {
+                        Text("Prochains départs")
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Color.white.opacity(0.68))
                         Spacer()
-                        ForEach(context.state.nextDepartures.prefix(3), id: \.self) { time in
-                            Text(time)
-                                .font(.caption)
-                                .fontWeight(.bold)
-                                .foregroundStyle(.green)
-                                .monospacedDigit()
+                        HStack(spacing: 10) {
+                            ForEach(departures.prefix(3), id: \.self) { time in
+                                Text(time)
+                                    .font(.caption)
+                                    .fontWeight(.bold)
+                                    .foregroundStyle(.green)
+                                    .monospacedDigit()
+                                    .lineLimit(1)
+                            }
                         }
                     }
                 }
-                
+
                 if context.state.stops != nil {
                     HorizontalLinePlanView(
                         stops: context.state.stops,
@@ -83,60 +132,79 @@ struct NavigationActivityWidget: Widget {
                         progress: context.state.progress,
                         lineColor: context.state.lineColor
                     )
-                    .padding(.top, 4)
+                    .padding(.top, 2)
                 }
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
-            .background(Color.black.opacity(0.85))
-            
+            .background(Color(white: 0.10).opacity(0.92))
+            .activityBackgroundTint(Color(white: 0.10).opacity(0.92))
+            .activitySystemActionForegroundColor(.white)
+            .environment(\.colorScheme, .dark)
+            .widgetURL(URL(string: "flow://itinerary"))
+
         } dynamicIsland: { context in
             DynamicIsland {
                 // --- Expanded UI ---
                 DynamicIslandExpandedRegion(.leading) {
-                    if let lineName = context.state.lineName, let lineColor = context.state.lineColor {
-                        WidgetLineLogo(
-                            lineName: lineName,
-                            lineColor: lineColor,
-                            textColor: context.state.textColor,
-                            size: 34
-                        )
-                        .padding(.leading, 2)
-                    } else {
-                        Image(systemName: "figure.walk")
-                            .font(.title2)
-                            .foregroundColor(.blue)
-                            .padding(.leading, 2)
+                    Group {
+                        if let lineName = context.state.lineName, let lineColor = context.state.lineColor {
+                            WidgetLineLogo(
+                                lineName: lineName,
+                                lineColor: lineColor,
+                                textColor: context.state.textColor,
+                                size: 32
+                            )
+                        } else {
+                            Image(systemName: "figure.walk")
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundColor(.blue)
+                                .frame(width: 32, height: 32)
+                                .background(Color.blue.opacity(0.18))
+                                .clipShape(Circle())
+                        }
                     }
+                    .padding(.leading, 8)
+                    .padding(.top, 4)
                 }
-                
+
                 DynamicIslandExpandedRegion(.trailing) {
-                    if let first = context.state.nextDepartures.first {
-                        Text(first)
-                            .font(.title2)
+                    if let badge = primaryTimeBadge(from: context.state) {
+                        Text(badge)
+                            .font(.title3)
                             .fontWeight(.bold)
                             .foregroundStyle(.green)
                             .monospacedDigit()
-                            .padding(.trailing, 2)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                            .padding(.trailing, 8)
+                            .padding(.top, 4)
                     }
                 }
-                
+
                 DynamicIslandExpandedRegion(.bottom) {
+                    let visibleDirection = shouldShowDirection(
+                        instruction: context.state.currentInstruction,
+                        direction: context.state.direction
+                    )
+
                     VStack(alignment: .leading, spacing: 8) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(context.state.currentInstruction)
                                 .font(.headline)
                                 .fontWeight(.bold)
-                                .foregroundColor(.white)
-                                .lineLimit(1)
-                            if let direction = context.state.direction {
+                                .foregroundStyle(.white)
+                                .lineLimit(visibleDirection == nil ? 2 : 1)
+                                .minimumScaleFactor(0.9)
+
+                            if let direction = visibleDirection {
                                 Text("vers \(direction)")
                                     .font(.subheadline)
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(Color.white.opacity(0.72))
                                     .lineLimit(1)
                             }
                         }
-                        
+
                         if context.state.stops != nil {
                             HorizontalLinePlanView(
                                 stops: context.state.stops,
@@ -146,9 +214,10 @@ struct NavigationActivityWidget: Widget {
                             )
                         }
                     }
-                    .padding(.horizontal, 4)
+                    .padding(.horizontal, 8)
+                    .padding(.bottom, 6)
                 }
-                
+
             } compactLeading: {
                 if let lineName = context.state.lineName, let lineColor = context.state.lineColor {
                     WidgetLineLogo(
@@ -159,20 +228,16 @@ struct NavigationActivityWidget: Widget {
                     )
                 } else {
                     Image(systemName: "figure.walk")
-                        .font(.caption2)
+                        .font(.system(size: 13, weight: .semibold))
                         .foregroundColor(.blue)
                 }
             } compactTrailing: {
-                if let first = context.state.nextDepartures.first {
-                    Text(first)
-                        .font(.caption2)
-                        .fontWeight(.bold)
-                        .foregroundStyle(.green)
-                        .monospacedDigit()
+                if let badge = primaryTimeBadge(from: context.state) {
+                    CompactTimeLabel(text: badge, color: .green)
                 } else {
                     Image(systemName: "arrow.right")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Color.white.opacity(0.72))
                 }
             } minimal: {
                 if let lineName = context.state.lineName, let lineColor = context.state.lineColor {
@@ -184,10 +249,12 @@ struct NavigationActivityWidget: Widget {
                     )
                 } else {
                     Image(systemName: "figure.walk")
-                        .font(.caption2)
+                        .font(.caption2.weight(.semibold))
                         .foregroundColor(.blue)
                 }
             }
+            .widgetURL(URL(string: "flow://itinerary"))
+            .keylineTint(context.state.lineColor.map { Color(hex: $0) } ?? .blue)
         }
     }
 }
@@ -221,6 +288,27 @@ struct HorizontalLinePlanView: View {
     let progress: Double?
     let lineColor: String?
 
+    private func readableTrackLabelColor(hex: String?) -> Color {
+        guard let hex else { return .blue }
+        let cleanHex = hex.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+        guard cleanHex.count == 6 else { return Color(hex: hex) }
+        var int: UInt64 = 0
+        Scanner(string: cleanHex).scanHexInt64(&int)
+        let r = Double((int >> 16) & 0xFF) / 255.0
+        let g = Double((int >> 8) & 0xFF) / 255.0
+        let b = Double(int & 0xFF) / 255.0
+        let luminance = 0.299 * r + 0.587 * g + 0.114 * b
+        if luminance < 0.35 {
+            // Éclaircir les couleurs de lignes foncées (ex: M14, Transilien H) pour garantir le contraste sur fond noir
+            return Color(
+                red: r + (1.0 - r) * 0.55,
+                green: g + (1.0 - g) * 0.55,
+                blue: b + (1.0 - b) * 0.55
+            )
+        }
+        return Color(hex: hex)
+    }
+
     var body: some View {
         guard let stops = stops, stops.count >= 2 else {
             return AnyView(EmptyView())
@@ -232,6 +320,7 @@ struct HorizontalLinePlanView: View {
         
         // Track color
         let trackColor = lineColor.map { Color(hex: $0) } ?? Color.blue
+        let destinationLabelColor = readableTrackLabelColor(hex: lineColor)
         
         let currentStopName = stops[safe: legIndex] ?? stops.first ?? ""
         let destinationStopName = stops.last ?? ""
@@ -297,16 +386,18 @@ struct HorizontalLinePlanView: View {
                 .frame(height: 14)
                 
                 // Labels sous la timeline alignés concentriquement avec les arrêts extrêmes
-                HStack {
+                HStack(spacing: 12) {
                     Text(currentStopName)
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundColor(.white)
                         .lineLimit(1)
-                    Spacer()
+                        .truncationMode(.tail)
+                    Spacer(minLength: 8)
                     Text(destinationStopName)
                         .font(.system(size: 10, weight: .semibold))
-                        .foregroundColor(trackColor)
+                        .foregroundColor(destinationLabelColor)
                         .lineLimit(1)
+                        .truncationMode(.tail)
                 }
                 .padding(.horizontal, sideMargin)
             }
@@ -319,4 +410,130 @@ extension Array {
     subscript(safe index: Index) -> Element? {
         indices.contains(index) ? self[index] : nil
     }
+}
+
+private extension NavigationActivityAttributes.ContentState {
+    static var walkingToStation: NavigationActivityAttributes.ContentState {
+        NavigationActivityAttributes.ContentState(
+            currentInstruction: "Marcher vers Châtelet",
+            nextDepartures: ["3 min", "6 min", "10 min"],
+            lineName: "14",
+            direction: "Aéroport d'Orly",
+            lineColor: "662483",
+            textColor: "FFFFFF",
+            remainingTime: "4 min",
+            progress: 0.0,
+            stops: [
+                "Châtelet",
+                "Gare de Lyon",
+                "Bercy",
+                "Cour Saint-Émilion",
+                "Bibliothèque François Mitterrand",
+                "Olympiades"
+            ],
+            currentLegIndex: 0
+        )
+    }
+
+    static var waitingAtStation: NavigationActivityAttributes.ContentState {
+        NavigationActivityAttributes.ContentState(
+            currentInstruction: "Prendre la ligne A",
+            nextDepartures: ["2 min", "8 min"],
+            lineName: "A",
+            direction: "Marne-la-Vallée – Chessy",
+            lineColor: "E3051C",
+            textColor: "FFFFFF",
+            remainingTime: nil,
+            progress: 0.0,
+            stops: [
+                "Châtelet – Les Halles",
+                "Gare de Lyon",
+                "Nation",
+                "Vincennes",
+                "Val de Fontenay",
+                "Noisy-le-Grand – Mont d'Est",
+                "Torcy",
+                "Val d'Europe",
+                "Marne-la-Vallée – Chessy"
+            ],
+            currentLegIndex: 0
+        )
+    }
+
+    static var onBoard: NavigationActivityAttributes.ContentState {
+        NavigationActivityAttributes.ContentState(
+            currentInstruction: "Prochain : Gare de Lyon",
+            nextDepartures: [],
+            lineName: "T3a",
+            direction: "Pont du Garigliano",
+            lineColor: "F28E42",
+            textColor: "FFFFFF",
+            remainingTime: "14:22",
+            progress: 0.45,
+            stops: [
+                "Porte de Vincennes",
+                "Alexandra David-Néel",
+                "Montempoivre",
+                "Porte Dorée",
+                "Porte de Charenton",
+                "Baron Le Roy",
+                "Avenue de France",
+                "Maryse Bastié",
+                "Porte d'Ivry",
+                "Porte de Choisy"
+            ],
+            currentLegIndex: 3
+        )
+    }
+
+    static var walkingToDestination: NavigationActivityAttributes.ContentState {
+        NavigationActivityAttributes.ContentState(
+            currentInstruction: "Marcher vers Tour Eiffel – Champ de Mars",
+            nextDepartures: [],
+            lineName: nil,
+            direction: nil,
+            lineColor: nil,
+            textColor: nil,
+            remainingTime: "6 min",
+            progress: nil,
+            stops: nil,
+            currentLegIndex: nil
+        )
+    }
+}
+
+#Preview("Navigation — Lock Screen", as: .content, using: NavigationActivityAttributes(destinationName: "Aéroport d'Orly")) {
+    NavigationActivityWidget()
+} contentStates: {
+    NavigationActivityAttributes.ContentState.walkingToStation
+    NavigationActivityAttributes.ContentState.waitingAtStation
+    NavigationActivityAttributes.ContentState.onBoard
+    NavigationActivityAttributes.ContentState.walkingToDestination
+}
+
+#Preview("Navigation — DI Expanded", as: .dynamicIsland(.expanded), using: NavigationActivityAttributes(destinationName: "Aéroport d'Orly")) {
+    NavigationActivityWidget()
+} contentStates: {
+    NavigationActivityAttributes.ContentState.walkingToStation
+    NavigationActivityAttributes.ContentState.waitingAtStation
+    NavigationActivityAttributes.ContentState.onBoard
+    NavigationActivityAttributes.ContentState.walkingToDestination
+}
+
+#Preview("Navigation — DI Compact", as: .dynamicIsland(.compact), using: NavigationActivityAttributes(destinationName: "Aéroport d'Orly")) {
+    NavigationActivityWidget()
+} contentStates: {
+    NavigationActivityAttributes.ContentState.walkingToStation
+    NavigationActivityAttributes.ContentState.waitingAtStation
+    NavigationActivityAttributes.ContentState.onBoard
+    NavigationActivityAttributes.ContentState.walkingToDestination
+}
+
+#Preview("Navigation — DI Minimal", as: .dynamicIsland(.minimal), using: NavigationActivityAttributes(destinationName: "Aéroport d'Orly")) {
+    NavigationActivityWidget()
+} contentStates: {
+    NavigationActivityAttributes.ContentState.walkingToStation
+    NavigationActivityAttributes.ContentState.waitingAtStation
+    NavigationActivityAttributes.ContentState.onBoard
+    NavigationActivityAttributes.ContentState.walkingToDestination
 }

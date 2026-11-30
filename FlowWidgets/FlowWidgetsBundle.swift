@@ -13,7 +13,6 @@ struct FlowWidgetsBundle: WidgetBundle {
     @WidgetBundleBuilder
     var body: some Widget {
         FlowWidgets()
-        FlowWidgetsLiveActivity()
         StationActivityWidget()
         NavigationActivityWidget()
         
