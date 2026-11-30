@@ -539,10 +539,17 @@ private struct AIInlineItineraryCard: View {
                         onStartNavigation(activeJourney)
                     } label: {
                         HStack(spacing: 6) {
+                            #if os(macOS)
+                            Image(systemName: "iphone.and.arrow.forward")
+                                .font(.system(size: 12.5, weight: .bold))
+                            Text("Envoyer")
+                                .font(.system(size: 13, weight: .bold, design: .rounded))
+                            #else
                             Image(systemName: "location.north.fill")
                                 .font(.system(size: 12.5, weight: .bold))
                             Text("Démarrer")
                                 .font(.system(size: 13, weight: .bold, design: .rounded))
+                            #endif
                         }
                         .foregroundStyle(.white)
                         .frame(maxWidth: .infinity)
@@ -605,8 +612,13 @@ public struct FlowAssistantView: View {
             Group {
                 Rectangle()
                     .fill(.regularMaterial)
+                #if canImport(UIKit)
                 Rectangle()
                     .fill(Color(.systemBackground).opacity(colorScheme == .dark ? 0.72 : 0.78))
+                #else
+                Rectangle()
+                    .fill(Color(nsColor: .windowBackgroundColor).opacity(colorScheme == .dark ? 0.72 : 0.78))
+                #endif
             }
             .opacity(isExtended ? 1.0 : 0.0)
             .ignoresSafeArea()
@@ -996,8 +1008,16 @@ public struct FlowAssistantView: View {
                             dismiss()
                         },
                         onStartNavigation: { journey in
+                            #if os(macOS)
+                            if let payload = PlannedItineraryPayload.from(journey: journey) {
+                                PlannedItineraryHandoffManager.shared.publishHandoff(for: payload)
+                                coordinator.itineraryToSendToPhone = payload
+                                dismiss()
+                            }
+                            #else
                             coordinator.startNavigation(journey: journey)
                             dismiss()
+                            #endif
                         }
                     )
                     .transition(.move(edge: .bottom).combined(with: .opacity))

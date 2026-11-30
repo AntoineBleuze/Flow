@@ -954,7 +954,110 @@ public struct LiquidGlassFloatingTabBar: View {
         )
         .frame(height: 62)
         #else
-        EmptyView()
+        MacLiquidGlassFloatingTabBar(
+            selectedTab: $selectedTab,
+            tabs: tabs,
+            onSelectTab: onSelectTab
+        )
+        .frame(height: 62)
         #endif
     }
 }
+
+#if !canImport(UIKit)
+private struct MacLiquidGlassFloatingTabBar: View {
+    @Binding var selectedTab: String
+    let tabs: [LiquidGlassTabItem]
+    var onSelectTab: ((String) -> Void)?
+
+    @Namespace private var tabLensNamespace
+    @State private var isDraggingLens: Bool = false
+
+    var body: some View {
+        GeometryReader { proxy in
+            let itemWidth = tabs.isEmpty ? proxy.size.width : (proxy.size.width - 8) / CGFloat(tabs.count)
+
+            GlassEffectContainer(spacing: 4) {
+                HStack(spacing: 0) {
+                    ForEach(tabs) { tab in
+                        let isSelected = (tab.id != "AI" && selectedTab == tab.id)
+
+                        Button {
+                            selectTab(tab.id)
+                        } label: {
+                            VStack(spacing: 2) {
+                                Image(systemName: tab.icon)
+                                    .font(.system(size: 19, weight: isSelected ? .semibold : .medium))
+                                    .symbolVariant(isSelected ? .fill : .none)
+                                    .foregroundStyle(isSelected ? Color.blue : Color.primary.opacity(0.85))
+
+                                Text(tab.label)
+                                    .font(.system(size: 10, weight: isSelected ? .semibold : .medium))
+                                    .foregroundStyle(isSelected ? Color.blue : Color.primary.opacity(0.85))
+                                    .lineLimit(1)
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background {
+                                if isSelected {
+                                    Capsule()
+                                        .fill(Color.primary.opacity(0.05))
+                                        .glassEffect(.regular.interactive(), in: Capsule())
+                                        .glassEffectID("macFloatingTabLens", in: tabLensNamespace)
+                                        .scaleEffect(isDraggingLens ? 1.06 : 1.0)
+                                }
+                            }
+                            .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(tab.label)
+                    }
+                }
+                .padding(4)
+                .glassEffect(.regular.interactive(), in: Capsule())
+            }
+            .contentShape(Capsule())
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 8, coordinateSpace: .local)
+                    .onChanged { value in
+                        guard !tabs.isEmpty, itemWidth > 0 else { return }
+                        if !isDraggingLens {
+                            withAnimation(.spring(response: 0.25, dampingFraction: 0.78)) {
+                                isDraggingLens = true
+                            }
+                        }
+                        let rawIndex = Int((value.location.x - 4) / itemWidth)
+                        let clampedIndex = min(max(0, rawIndex), tabs.count - 1)
+                        let hoveredTab = tabs[clampedIndex].id
+                        if hoveredTab != "AI" && hoveredTab != selectedTab {
+                            selectTab(hoveredTab)
+                        }
+                    }
+                    .onEnded { value in
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
+                            isDraggingLens = false
+                        }
+                        guard !tabs.isEmpty, itemWidth > 0 else { return }
+                        let rawIndex = Int((value.location.x - 4) / itemWidth)
+                        let clampedIndex = min(max(0, rawIndex), tabs.count - 1)
+                        if tabs[clampedIndex].id == "AI" {
+                            selectTab("AI")
+                        }
+                    }
+            )
+        }
+    }
+
+    private func selectTab(_ tabId: String) {
+        if tabId == "AI" {
+            onSelectTab?("AI")
+            return
+        }
+        withAnimation(.spring(response: 0.34, dampingFraction: 0.78)) {
+            if selectedTab != tabId {
+                selectedTab = tabId
+            }
+            onSelectTab?(tabId)
+        }
+    }
+}
+#endif

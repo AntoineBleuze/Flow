@@ -954,6 +954,11 @@ struct SchematicGridPlanView: View {
             .frame(width: totalWidth, height: totalHeight)
 
             // Station dots, rotated labels, and optional transfer icons
+            #if canImport(UIKit)
+            let dotBackgroundColor = Color(uiColor: .systemBackground)
+            #else
+            let dotBackgroundColor = Color(nsColor: .windowBackgroundColor)
+            #endif
             ForEach(Array(layout.nodes.enumerated()), id: \.element.id) { idx, node in
                 let pos = positions[idx]
                 let isAffected = affectedStations.contains(node.station.nom)
@@ -972,21 +977,21 @@ struct SchematicGridPlanView: View {
                             .frame(width: showTransfers ? 6 : 4.5, height: showTransfers ? 6 : 4.5)
                     } else if node.station.isUnderConstruction {
                         Circle()
-                            .fill(Color(uiColor: .systemBackground))
+                            .fill(dotBackgroundColor)
                             .frame(width: dotSize + 2, height: dotSize + 2)
                         Circle()
                             .strokeBorder(normalDotColor, style: StrokeStyle(lineWidth: 2, dash: [2.5, 2]))
                             .frame(width: dotSize, height: dotSize)
                     } else if node.isTerminus {
                         Circle()
-                            .fill(Color(uiColor: .systemBackground))
+                            .fill(dotBackgroundColor)
                             .frame(width: dotSize + 2, height: dotSize + 2)
                         Circle()
                             .stroke(normalDotColor, lineWidth: showTransfers ? 3.5 : 3)
                             .frame(width: dotSize, height: dotSize)
                     } else {
                         Circle()
-                            .fill(Color(uiColor: .systemBackground))
+                            .fill(dotBackgroundColor)
                             .frame(width: dotSize + 2, height: dotSize + 2)
                         Circle()
                             .stroke(normalDotColor, lineWidth: showTransfers ? 2.5 : 2.2)

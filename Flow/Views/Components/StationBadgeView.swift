@@ -1,6 +1,8 @@
 import SwiftUI
 #if canImport(UIKit)
 import UIKit
+#elseif canImport(AppKit)
+import AppKit
 #endif
 
 nonisolated final class AssetPresenceCache: @unchecked Sendable {
@@ -23,6 +25,8 @@ nonisolated final class AssetPresenceCache: @unchecked Sendable {
 
         #if canImport(UIKit)
         let present = UIImage(named: name) != nil
+        #elseif canImport(AppKit)
+        let present = NSImage(named: NSImage.Name(name)) != nil
         #else
         let present = false
         #endif
@@ -148,7 +152,13 @@ private func contrastTextColor(for backgroundColor: Color, darkColor: Color = .b
     var b: CGFloat = 0
     var a: CGFloat = 0
 
+    #if canImport(UIKit)
     UIColor(backgroundColor).getRed(&r, green: &g, blue: &b, alpha: &a)
+    #elseif canImport(AppKit)
+    if let srgb = NSColor(backgroundColor).usingColorSpace(.sRGB) {
+        srgb.getRed(&r, green: &g, blue: &b, alpha: &a)
+    }
+    #endif
 
     let luminance = (r * 299 + g * 587 + b * 114) / 1000
     return luminance > 0.7 ? darkColor : .white
@@ -231,6 +241,7 @@ struct StationBadgeView: View {
     var isMajorHub: Bool = false
     var isFocusedLineStop: Bool = false
 
+    #if canImport(UIKit)
     private static let balloonFrameColor = Color(
         UIColor { traits in
             traits.userInterfaceStyle == .dark
@@ -238,6 +249,15 @@ struct StationBadgeView: View {
                 : UIColor(red: 0.44, green: 0.46, blue: 0.49, alpha: 1.0)
         }
     )
+    #else
+    private static let balloonFrameColor = Color(
+        NSColor(name: nil) { appearance in
+            appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                ? NSColor(red: 0.36, green: 0.37, blue: 0.39, alpha: 1.0)
+                : NSColor(red: 0.44, green: 0.46, blue: 0.49, alpha: 1.0)
+        }
+    )
+    #endif
 
     private var nonBusLines: [StationLine] {
         if let focusedLine = focusedLine, focusedLine.type != .bus {
@@ -656,17 +676,17 @@ nonisolated func resolveLineColor(_ name: String, type: TransportType) -> Color 
         .trimmingCharacters(in: .whitespacesAndNewlines)
         
     let officialColors: [String: String] = [
-        "1": "FFCD00", "2": "003CA6", "3": "837902", "3bis": "6EC4E8", "3BIS": "6EC4E8", "4": "CF009E",
-        "5": "FF7E2E", "6": "6ECA97", "7": "FA9ABA", "7bis": "6ECA97", "7BIS": "6ECA97", "8": "E19BDF",
-        "9": "B6BD00", "10": "C9910D", "11": "704B1C", "12": "007852", "13": "6EC4E8",
-        "14": "62259D", "15": "A50034", "16": "FF82B4", "17": "D2D200", "18": "00A092",
-        "A": "E3051C", "B": "5291CE", "C": "FFCE00", "D": "00643C",
-        "E": "B2559C", "H": "8D5E2A", "J": "D5C900", "K": "9F9825", "L": "C9AED0",
+        "1": "FFCE00", "2": "0064B0", "3": "9F9825", "3bis": "98D4E2", "3BIS": "98D4E2", "4": "C04191",
+        "5": "F28E42", "6": "83C491", "7": "F3A4BA", "7bis": "83C491", "7BIS": "83C491", "8": "CEADD2",
+        "9": "D5C900", "10": "E3B32A", "11": "8D5E2A", "12": "00814F", "13": "98D4E2",
+        "14": "662483", "15": "B90845", "16": "F3A4BA", "17": "D5C900", "18": "00A88F",
+        "A": "E3051C", "B": "5291CE", "C": "FFCE00", "D": "00814F",
+        "E": "C04191", "H": "8D5E2A", "J": "D5C900", "K": "9F9825", "L": "CEADD2",
         "N": "00A88F", "P": "F28E42", "R": "F3A4BA", "U": "B90845", "V": "9F9825", "3A": "F28E42",
-        "3B": "00AC8C", "T3A": "F28E42", "T3B": "00AC8C", "T1": "003CA6", "T2": "CF009E",
-        "T4": "E69622", "T5": "662483", "T6": "E8391A", "T7": "A4662F", "T8": "7D7F7E",
-        "T9": "4092C5", "T10": "D8BC59", "T11": "F1634B", "T12": "AF172B", "T13": "6E5031",
-        "T14": "F28E42"
+        "3B": "00814F", "T3A": "F28E42", "T3B": "00814F", "T1": "0064B0", "T2": "C04191",
+        "T4": "E3B32A", "T5": "662483", "T6": "E3051C", "T7": "8D5E2A", "T8": "9F9825",
+        "T9": "5291CE", "T10": "9F9825", "T11": "F28E42", "T12": "B90845", "T13": "8D5E2A",
+        "T14": "00A88F", "C1": "5291CE", "CABLE1": "5291CE"
     ]
     
     // For trams, force T-prefix lookup first to avoid clash with metro colors

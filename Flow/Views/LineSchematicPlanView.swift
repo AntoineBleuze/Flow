@@ -752,7 +752,7 @@ struct TransferIcon: View {
         let (mode, label) = parseTransfer(transferCode)
         let assetName = TransportType.getAssetName(mode: mode, label: label)
         
-        if !assetName.isEmpty, UIImage(named: assetName) != nil {
+        if !assetName.isEmpty, AssetPresenceCache.exists(assetName) {
             Image(assetName)
                 .resizable()
                 .scaledToFit()

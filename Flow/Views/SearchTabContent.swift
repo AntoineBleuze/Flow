@@ -610,7 +610,11 @@ extension StationRow: Equatable {
         )
         .padding(.horizontal, 16)
     }
+    #if canImport(UIKit)
     .background(Color(uiColor: .secondarySystemGroupedBackground))
+    #else
+    .background(Color(nsColor: .controlBackgroundColor))
+    #endif
     .clipShape(RoundedRectangle(cornerRadius: 16))
     .padding()
     .onAppear {

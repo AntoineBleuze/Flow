@@ -15,10 +15,10 @@ struct LineIcon: View {
         self.type = line.type
         self.lineId = line.lineId
         self.size = size
-        if let hex = line.colorHex {
+        if let hex = line.colorHex, !hex.isEmpty {
             self.customColor = Color(hex: hex)
-        } else if let cached = MapDataService.shared.lineColorCache[line.lineId] {
-            self.customColor = cached
+        } else if line.type == .bus {
+            self.customColor = MapDataService.shared.lineColorCache[line.lineId] ?? resolveLineColor(line.lineId, type: line.type)
         } else {
             self.customColor = resolveLineColor(line.lineId, type: line.type)
         }
@@ -29,7 +29,13 @@ struct LineIcon: View {
         self.type = type
         self.lineId = lineId
         self.size = size
-        self.customColor = customColor ?? MapDataService.shared.lineColorCache[lineId] ?? resolveLineColor(lineId, type: type)
+        if let customColor {
+            self.customColor = customColor
+        } else if type == .bus {
+            self.customColor = MapDataService.shared.lineColorCache[lineId] ?? resolveLineColor(lineId, type: type)
+        } else {
+            self.customColor = resolveLineColor(lineId, type: type)
+        }
     }
 
     private func opticalOffset(for text: String, size: CGFloat) -> (x: CGFloat, y: CGFloat) {

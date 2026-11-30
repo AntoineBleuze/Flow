@@ -83,6 +83,7 @@ struct MapViewControllerBridge: UIViewRepresentable {
     var focusedSectionId: String? = nil  // Optional section to focus on
     var sheetHeight: CGFloat = 0
     var sheetDetent: PresentationDetent = .medium
+    var leadingPanelInset: CGFloat = 0
     var useMainMap: Bool = false  // Default to background map if not specified
     var showAnnotations: Bool = true  // If false, skip annotations and overlays (for background mode)
 
@@ -96,6 +97,7 @@ struct MapViewControllerBridge: UIViewRepresentable {
         focusedSectionId: String? = nil,
         sheetHeight: CGFloat = 0,
         sheetDetent: PresentationDetent = .medium,
+        leadingPanelInset: CGFloat = 0,
         useMainMap: Bool = false,
         showAnnotations: Bool = true
     ) {
@@ -108,6 +110,7 @@ struct MapViewControllerBridge: UIViewRepresentable {
         self.focusedSectionId = focusedSectionId
         self.sheetHeight = sheetHeight
         self.sheetDetent = sheetDetent
+        self.leadingPanelInset = leadingPanelInset
         self.useMainMap = useMainMap
         self.showAnnotations = showAnnotations
     }
@@ -137,36 +140,51 @@ struct MapViewControllerBridge: UIViewRepresentable {
         // Ensure location request happens (idempotent usually)
         LocationManager.shared.requestLocation()
 
+        #if canImport(UIKit)
         // Ajouter un geste pour détecter le déplacement manuel de l'utilisateur
         let panGesture = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePanGesture(_:)))
         panGesture.delegate = context.coordinator
         mapView.addGestureRecognizer(panGesture)
+        #endif
 
         return mapView
     }
 
     #if canImport(UIKit)
+    private func compactBottomMargin(for mapView: MKMapView) -> CGFloat {
+        let fallbackHeight: CGFloat = {
+            switch sheetDetent {
+            case NavigationCoordinator.collapsedSheetDetent:
+                return 84
+            case NavigationCoordinator.compactRouteSheetDetent:
+                return 216
+            case .large:
+                return mapView.bounds.height > 0 ? mapView.bounds.height * 0.85 : 700
+            default:
+                return mapView.bounds.height > 0 ? mapView.bounds.height * 0.48 : 420
+            }
+        }()
+        let rawBottom = sheetHeight > 0 ? sheetHeight : fallbackHeight
+        let cappedBottom = mapView.bounds.height > 0 ? min(rawBottom, mapView.bounds.height * 0.60) : rawBottom
+        return max(0, cappedBottom)
+    }
+
     private func effectiveLayoutMargins(for mapView: MKMapView) -> UIEdgeInsets {
         switch duoPosture {
         case .unfoldedDualScreen:
-            return UIEdgeInsets(top: 0, left: 484, bottom: 0, right: 0)
+            if sheetDetent == NavigationCoordinator.collapsedSheetDetent {
+                return UIEdgeInsets(top: 0, left: 0, bottom: 100, right: 0)
+            }
+            let leftMargin = leadingPanelInset > 0 ? leadingPanelInset : 404
+            return UIEdgeInsets(top: 0, left: leftMargin, bottom: 0, right: 0)
+        case .foldedDuoOuterScreen:
+            if sheetDetent == NavigationCoordinator.collapsedSheetDetent {
+                return UIEdgeInsets(top: 0, left: 0, bottom: 100, right: 0)
+            }
+            return UIEdgeInsets(top: 0, left: 0, bottom: compactBottomMargin(for: mapView), right: 0)
         case .foldedSingleScreen:
             if horizontalSizeClass == .compact {
-                let fallbackHeight: CGFloat = {
-                    switch sheetDetent {
-                    case NavigationCoordinator.collapsedSheetDetent:
-                        return 84
-                    case NavigationCoordinator.compactRouteSheetDetent:
-                        return 216
-                    case .large:
-                        return mapView.bounds.height > 0 ? mapView.bounds.height * 0.85 : 700
-                    default:
-                        return mapView.bounds.height > 0 ? mapView.bounds.height * 0.48 : 420
-                    }
-                }()
-                let rawBottom = sheetHeight > 0 ? sheetHeight : fallbackHeight
-                let cappedBottom = mapView.bounds.height > 0 ? min(rawBottom, mapView.bounds.height * 0.60) : rawBottom
-                return UIEdgeInsets(top: 0, left: 0, bottom: max(0, cappedBottom), right: 0)
+                return UIEdgeInsets(top: 0, left: 0, bottom: compactBottomMargin(for: mapView), right: 0)
             } else if UIDevice.current.userInterfaceIdiom == .pad && selectedStation != nil {
                 return UIEdgeInsets(top: 0, left: 396, bottom: 0, right: 0)
             }
@@ -198,8 +216,30 @@ struct MapViewControllerBridge: UIViewRepresentable {
     }
     #endif
 
+    #if !canImport(UIKit)
+    /// Décale le centre de la caméra vers la gauche de l'écran afin de centrer la coordonnée cible
+    /// dans le cadre visible à droite du panneau latéral macOS.
+    private func macAdjustedCenterCoordinate(
+        for target: CLLocationCoordinate2D,
+        distance: CLLocationDistance,
+        heading: CLLocationDirection,
+        in mapView: MKMapView
+    ) -> CLLocationCoordinate2D {
+        guard leadingPanelInset > 0, isValidCoordinate(target) else { return target }
+        let viewHeight = mapView.bounds.height > 0 ? mapView.bounds.height : 820
+        let visibleHalfFovTan = tan(15.0 * .pi / 180.0)
+        let metersPerPoint = (2.0 * distance * visibleHalfFovTan) / max(1.0, viewHeight)
+        let shiftMeters = (leadingPanelInset / 2.0) * metersPerPoint
+        let leftBearing = heading - 90.0
+        return coordinate(from: target, distance: shiftMeters, bearing: leftBearing)
+    }
+    #endif
+
     private func updateMapView(_ mapView: MKMapView, context: Context) {
         context.coordinator.parent = self
+
+        let leadingInsetChanged = abs(leadingPanelInset - context.coordinator.lastLeadingInset) > 4.0
+        context.coordinator.lastLeadingInset = leadingPanelInset
 
         #if canImport(UIKit)
         let targetMargins = effectiveLayoutMargins(for: mapView)
@@ -212,9 +252,10 @@ struct MapViewControllerBridge: UIViewRepresentable {
         if mapView.bounds.height > 0 {
             context.coordinator.lastBottomMargin = targetMargins.bottom
         }
+        let viewportMarginChanged = bottomMarginChanged || leadingInsetChanged
         #else
-        let bottomMarginChanged = false
         let targetMargins = NSEdgeInsetsZero
+        let viewportMarginChanged = leadingInsetChanged && mapView.bounds.width > 0
         #endif
 
         // Handle Recenter Trigger (forced recenter)
@@ -225,7 +266,9 @@ struct MapViewControllerBridge: UIViewRepresentable {
                 #if canImport(UIKit)
                 recenterMapOnUser(mapView, coordinate: userCoord, coordinator: context.coordinator, animated: true)
                 #else
-                mapView.setCenter(userCoord, animated: true)
+                let distance = max(800, mapView.camera.centerCoordinateDistance)
+                let adjusted = macAdjustedCenterCoordinate(for: userCoord, distance: distance, heading: mapView.camera.heading, in: mapView)
+                mapView.setCenter(adjusted, animated: true)
                 #endif
             }
             #if canImport(UIKit)
@@ -284,14 +327,14 @@ struct MapViewControllerBridge: UIViewRepresentable {
             if !locationManager.isSimulating {
                 let applyRouteZoom: (() -> Void)? = {
                     if let focusedSectionId = focusedSectionId {
-                        if context.coordinator.lastZoomedSectionId != focusedSectionId || (bottomMarginChanged && userTrackingMode == .none) {
+                        if context.coordinator.lastZoomedSectionId != focusedSectionId || (viewportMarginChanged && userTrackingMode == .none) {
                             context.coordinator.lastZoomedSectionId = focusedSectionId
                             if let sections = journey.sections,
                                let section = sections.first(where: { $0.id == focusedSectionId }) {
                                 return { self.zoomToSection(section, on: mapView, bottomMargin: targetMargins.bottom) }
                             }
                         }
-                    } else if context.coordinator.lastZoomedJourneyId != journey.id.uuidString || (bottomMarginChanged && userTrackingMode == .none) {
+                    } else if context.coordinator.lastZoomedJourneyId != journey.id.uuidString || (viewportMarginChanged && userTrackingMode == .none) {
                         context.coordinator.lastZoomedJourneyId = journey.id.uuidString
                         context.coordinator.lastZoomedSectionId = nil
                         return { self.zoomToJourney(journey, on: mapView, bottomMargin: targetMargins.bottom) }
@@ -349,7 +392,7 @@ struct MapViewControllerBridge: UIViewRepresentable {
             context.coordinator.hasInstalledStandardOverlays = false
 
             let isNewFocusedLine = context.coordinator.lastFocusedLineId != linePreview.id
-            if isNewFocusedLine || bottomMarginChanged {
+            if isNewFocusedLine || viewportMarginChanged {
                 context.coordinator.lastFocusedLineId = linePreview.id
                 if isNewFocusedLine || mapView.overlays.isEmpty {
                     mapView.removeOverlays(mapView.overlays)
@@ -387,6 +430,9 @@ struct MapViewControllerBridge: UIViewRepresentable {
             if hadJourney || hadFocusedLine {
                 context.coordinator.hasInstalledStandardOverlays = false
             }
+            if hadJourney {
+                context.coordinator.lastSelectedStationId = nil
+            }
             let arrowsToRemove = mapView.annotations.filter { $0 is LineDirectionArrowAnnotation }
             if !arrowsToRemove.isEmpty {
                 mapView.removeAnnotations(arrowsToRemove)
@@ -411,7 +457,12 @@ struct MapViewControllerBridge: UIViewRepresentable {
            focusedLinePreview == nil,
            let userCoord = locationManager.userLocation,
            isValidCoordinate(userCoord) {
+            #if canImport(UIKit)
             let region = MKCoordinateRegion(center: userCoord, span: MKCoordinateSpan(latitudeDelta: 0.05, longitudeDelta: 0.05))
+            #else
+            let adjusted = macAdjustedCenterCoordinate(for: userCoord, distance: 5500, heading: mapView.camera.heading, in: mapView)
+            let region = MKCoordinateRegion(center: adjusted, span: MKCoordinateSpan(latitudeDelta: 0.05, longitudeDelta: 0.05))
+            #endif
             mapView.setRegion(region, animated: true)
 
             // Set tracking mode to follow and mark as centered on main thread
@@ -423,42 +474,48 @@ struct MapViewControllerBridge: UIViewRepresentable {
 
         // 3D Camera Pitch implementation for selected station
         if let station = selectedStation, isValidCoordinate(station.coordinate) {
-            let isNewStation = context.coordinator.lastSelectedStationId != station.id
-            if isNewStation || bottomMarginChanged {
-                context.coordinator.lastSelectedStationId = station.id
-                context.coordinator.lastSelectedStationCoordinate = station.coordinate
-                var wasTracking = false
-                if isNewStation {
-                    context.coordinator.syncExplorationExits(for: station, on: mapView)
-                    if userTrackingMode != .none {
-                        wasTracking = true
-                        DispatchQueue.main.async {
-                            self.userTrackingMode = .none
+            if journey == nil && focusedLinePreview == nil {
+                let isNewStation = context.coordinator.lastSelectedStationId != station.id
+                if isNewStation || viewportMarginChanged {
+                    context.coordinator.lastSelectedStationId = station.id
+                    context.coordinator.lastSelectedStationCoordinate = station.coordinate
+                    var wasTracking = false
+                    if isNewStation {
+                        context.coordinator.syncExplorationExits(for: station, on: mapView)
+                        if userTrackingMode != .none {
+                            wasTracking = true
+                            DispatchQueue.main.async {
+                                self.userTrackingMode = .none
+                            }
                         }
+                        #if canImport(UIKit)
+                        if !locationManager.isSimulating && mapView.userTrackingMode != .none {
+                            wasTracking = true
+                            context.coordinator.isProgrammaticTrackingUpdate = true
+                            mapView.setUserTrackingMode(.none, animated: false)
+                            DispatchQueue.main.async {
+                                context.coordinator.isProgrammaticTrackingUpdate = false
+                            }
+                        }
+                        #endif
                     }
+                    let distance = isNewStation ? 1200 : max(600, mapView.camera.centerCoordinateDistance)
+                    let pitch = isNewStation ? 45 : mapView.camera.pitch
+                    let heading = mapView.camera.heading
                     #if canImport(UIKit)
-                    if !locationManager.isSimulating && mapView.userTrackingMode != .none {
-                        wasTracking = true
-                        context.coordinator.isProgrammaticTrackingUpdate = true
-                        mapView.setUserTrackingMode(.none, animated: false)
-                        DispatchQueue.main.async {
-                            context.coordinator.isProgrammaticTrackingUpdate = false
-                        }
-                    }
+                    let targetCoord = station.coordinate
+                    #else
+                    let targetCoord = macAdjustedCenterCoordinate(for: station.coordinate, distance: distance, heading: heading, in: mapView)
                     #endif
-                }
-                let distance = isNewStation ? 1200 : max(600, mapView.camera.centerCoordinateDistance)
-                let pitch = isNewStation ? 45 : mapView.camera.pitch
-                let targetCoord = station.coordinate
-                let heading = mapView.camera.heading
-                let applyCamera = {
-                    let camera = MKMapCamera(lookingAtCenter: targetCoord, fromDistance: distance, pitch: pitch, heading: heading)
-                    mapView.setCamera(camera, animated: true)
-                }
-                if wasTracking {
-                    DispatchQueue.main.async(execute: applyCamera)
-                } else {
-                    applyCamera()
+                    let applyCamera = {
+                        let camera = MKMapCamera(lookingAtCenter: targetCoord, fromDistance: distance, pitch: pitch, heading: heading)
+                        mapView.setCamera(camera, animated: true)
+                    }
+                    if wasTracking {
+                        DispatchQueue.main.async(execute: applyCamera)
+                    } else {
+                        applyCamera()
+                    }
                 }
             }
         } else {
@@ -470,7 +527,12 @@ struct MapViewControllerBridge: UIViewRepresentable {
 
                 if journey == nil && focusedLinePreview == nil {
                     if let lastCoord = lastCoord, isValidCoordinate(lastCoord) {
-                        let camera = MKMapCamera(lookingAtCenter: lastCoord, fromDistance: 1500, pitch: 0, heading: mapView.camera.heading)
+                        #if canImport(UIKit)
+                        let resetCoord = lastCoord
+                        #else
+                        let resetCoord = macAdjustedCenterCoordinate(for: lastCoord, distance: 1500, heading: mapView.camera.heading, in: mapView)
+                        #endif
+                        let camera = MKMapCamera(lookingAtCenter: resetCoord, fromDistance: 1500, pitch: 0, heading: mapView.camera.heading)
                         mapView.setCamera(camera, animated: true)
                     } else {
                         let camera = mapView.camera
@@ -482,7 +544,7 @@ struct MapViewControllerBridge: UIViewRepresentable {
 
             // Re-center on user when sheet size changes while tracking user
             #if canImport(UIKit)
-            if bottomMarginChanged,
+            if viewportMarginChanged,
                focusedLinePreview == nil,
                userTrackingMode != .none,
                let userCoord = locationManager.userLocation,
@@ -565,11 +627,10 @@ struct MapViewControllerBridge: UIViewRepresentable {
                 }
             }
 
-            // Fallback sur TransitTraceService si le trace recu est rectiligne ou trop grossier
+            // Utiliser en priorité le tracé officiel de la carte découpé sur la portion du trajet
             let intermediates = section.stop_date_times?.compactMap { $0.stop_point.coordinate } ?? []
             var usedTransitTrace = false
-            if routeCoordinates.count <= max(2, intermediates.count + 2),
-               let fromCoord = section.from?.coordinate,
+            if let fromCoord = section.from?.coordinate,
                let toCoord = section.to?.coordinate {
                 let lineCode = display.code ?? display.label ?? ""
                 if let precise = TransitTraceService.shared.getPreciseCoordinates(
@@ -579,16 +640,37 @@ struct MapViewControllerBridge: UIViewRepresentable {
                     from: fromCoord,
                     to: toCoord,
                     intermediates: intermediates
-                ), precise.count > routeCoordinates.count {
+                ),
+                   !TransitTraceService.shared.isGeometryAberrant(
+                       precise,
+                       from: fromCoord,
+                       to: toCoord,
+                       intermediates: intermediates
+                   ),
+                   precise.count >= 2 {
                     routeCoordinates = precise
                     usedTransitTrace = true
+                } else if TransitTraceService.shared.isGeometryAberrant(
+                    routeCoordinates,
+                    from: fromCoord,
+                    to: toCoord,
+                    intermediates: intermediates
+                ) {
+                    let fallback = TransitTraceService.shared.orderedWaypoints(
+                        from: fromCoord,
+                        to: toCoord,
+                        intermediates: intermediates
+                    )
+                    if fallback.count >= 2 {
+                        routeCoordinates = fallback
+                    }
                 }
             }
 
             if !routeCoordinates.isEmpty {
                 let finalCoordinates = usedTransitTrace
                     ? routeCoordinates
-                    : MapDataService.smoothCoordinates(routeCoordinates, passes: 1, maxCornerOffsetMeters: 18.0)
+                    : MapDataService.smoothCoordinates(routeCoordinates, passes: 3, maxCornerOffsetMeters: 28.0)
                 let cleanLineName = (display.code ?? display.label ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 let status = TrafficService.shared.lines.first(where: {
                     $0.lineId.lowercased() == cleanLineName.lowercased()
@@ -620,11 +702,12 @@ struct MapViewControllerBridge: UIViewRepresentable {
 
             // Add start/end markers for sections
             let currentZoomLevel = StationMapZoomLevel.from(latitudeDelta: mapView.region.span.latitudeDelta)
+            let sectionTransportType = section.display_informations?.transportType ?? .metro
             if let fromPlace = section.from, let fromCoord = fromPlace.coordinate, isValidCoordinate(fromCoord) {
                 let annotation = StationAnnotation(
                     station: MapStation(
                         id: fromPlace.id ?? UUID().uuidString, name: fromPlace.name ?? "",
-                        coordinate: fromCoord, platforms: [], isHub: false, mainType: .metro,
+                        coordinate: fromCoord, platforms: [], isHub: false, mainType: sectionTransportType,
                         lines: []),
                     zoomLevel: currentZoomLevel)
                 mapView.addAnnotation(annotation)
@@ -655,7 +738,7 @@ struct MapViewControllerBridge: UIViewRepresentable {
                 let annotation = StationAnnotation(
                     station: MapStation(
                         id: toPlace.id ?? UUID().uuidString, name: toPlace.name ?? "",
-                        coordinate: toCoord, platforms: [], isHub: false, mainType: .metro,
+                        coordinate: toCoord, platforms: [], isHub: false, mainType: sectionTransportType,
                         lines: []),
                     zoomLevel: currentZoomLevel)
                 mapView.addAnnotation(annotation)
@@ -898,7 +981,7 @@ struct MapViewControllerBridge: UIViewRepresentable {
         #if canImport(UIKit)
         let padding = routeEdgePadding(for: mapView, bottomMargin: bottomMargin)
         #else
-        let padding = NSEdgeInsets(top: 100, left: 40, bottom: 130, right: 40)
+        let padding = NSEdgeInsets(top: 84, left: leadingPanelInset + 40, bottom: 48, right: 40)
         #endif
         mapView.setVisibleMapRect(boundingRect, edgePadding: padding, animated: true)
     }
@@ -929,7 +1012,7 @@ struct MapViewControllerBridge: UIViewRepresentable {
             #if canImport(UIKit)
             let padding = routeEdgePadding(for: mapView, bottomMargin: bottomMargin)
             #else
-            let padding = NSEdgeInsets(top: 80, left: 40, bottom: 350, right: 40)
+            let padding = NSEdgeInsets(top: 84, left: leadingPanelInset + 40, bottom: 48, right: 40)
             #endif
             mapView.setVisibleMapRect(boundingRect, edgePadding: padding, animated: true)
         }
@@ -958,7 +1041,7 @@ struct MapViewControllerBridge: UIViewRepresentable {
             #if canImport(UIKit)
             let padding = routeEdgePadding(for: mapView, bottomMargin: bottomMargin)
             #else
-            let padding = NSEdgeInsets(top: 100, left: 60, bottom: 350, right: 60)
+            let padding = NSEdgeInsets(top: 84, left: leadingPanelInset + 40, bottom: 48, right: 40)
             #endif
             mapView.setVisibleMapRect(boundingRect, edgePadding: padding, animated: true)
         }
@@ -1175,7 +1258,7 @@ struct MapViewControllerBridge: UIViewRepresentable {
         Coordinator(self)
     }
 
-    class Coordinator: NSObject, MKMapViewDelegate, UIGestureRecognizerDelegate {
+    class Coordinator: NSObject, MKMapViewDelegate {
         var parent: MapViewControllerBridge
         var currentTask: Task<Void, Never>?
         var lastSelectedStationId: String?
@@ -1195,6 +1278,7 @@ struct MapViewControllerBridge: UIViewRepresentable {
         var lastCachedOverlaysCount: Int = -1
         var hasInstalledStandardOverlays: Bool = false
         var lastBottomMargin: CGFloat = 0
+        var lastLeadingInset: CGFloat = 0
         var isProgrammaticTrackingUpdate: Bool = false
         var wasSimulating: Bool = false
         var lastNavJourneyId: String?
@@ -1383,6 +1467,11 @@ struct MapViewControllerBridge: UIViewRepresentable {
         
         func mapView(_ mapView: MKMapView, didDeselect view: MKAnnotationView) {
             if let stationAnnotation = view.annotation as? StationAnnotation {
+                // Ne pas réinitialiser selectedStation si la désélection provient d'un effacement des annotations pour tracer un itinéraire ou une ligne
+                if parent.journey != nil || parent.focusedLinePreview != nil {
+                    return
+                }
+
                 if parent.selectedStation != nil, let lastTime = lastSelectionTime, Date().timeIntervalSince(lastTime) < 0.8 {
                     mapView.selectAnnotation(stationAnnotation, animated: false)
                     return
@@ -1882,8 +1971,7 @@ struct MapViewControllerBridge: UIViewRepresentable {
             }
         }
         
-        // MARK: - UIGestureRecognizerDelegate
-        
+        #if canImport(UIKit)
         @objc func handlePanGesture(_ gesture: UIPanGestureRecognizer) {
             if gesture.state == .began {
                 userPannedDuringNavigation = true
@@ -1892,12 +1980,17 @@ struct MapViewControllerBridge: UIViewRepresentable {
                 }
             }
         }
-        
-        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
-            return true
-        }
+        #endif
     }
 }
+
+#if canImport(UIKit)
+extension MapViewControllerBridge.Coordinator: UIGestureRecognizerDelegate {
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        return true
+    }
+}
+#endif
 
 class LineDirectionArrowAnnotation: NSObject, MKAnnotation {
     let coordinate: CLLocationCoordinate2D

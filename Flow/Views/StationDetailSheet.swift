@@ -294,6 +294,7 @@ struct StationDetailSheet: View {
 
     var contentView: some View {
         VStack(spacing: 0) {
+            #if !os(macOS)
             // Bannière de rappel si un itinéraire est actif en arrière-plan
             if routeManager.isRouteActive {
                 StationActiveRouteBanner(routeManager: routeManager) {
@@ -308,6 +309,7 @@ struct StationDetailSheet: View {
                 .padding(.top, 4)
                 .padding(.bottom, 6)
             }
+            #endif
 
             // Top Bar: Localisation + Close / Back Button
             let cityBadge = HStack(spacing: 4) {
@@ -1855,6 +1857,7 @@ private struct SFProVariableWeightModifier: ViewModifier {
             .font(Font(createVariableFont()))
     }
 
+    #if canImport(UIKit)
     private func createVariableFont() -> UIFont {
         let baseFont = UIFont.systemFont(ofSize: size)
         let attributes: [UIFontDescriptor.AttributeName: Any] = [
@@ -1865,6 +1868,15 @@ private struct SFProVariableWeightModifier: ViewModifier {
         let descriptor = baseFont.fontDescriptor.addingAttributes(attributes)
         return UIFont(descriptor: descriptor, size: size)
     }
+    #else
+    private func createVariableFont() -> CTFont {
+        let baseFont = CTFontCreateUIFontForLanguage(.system, size, nil) ?? CTFontCreateWithName("HelveticaNeue" as CFString, size, nil)
+        let traits: [CFString: Any] = [kCTFontWeightTrait: weight]
+        let attributes: [CFString: Any] = [kCTFontTraitsAttribute: traits]
+        let descriptor = CTFontDescriptorCreateWithAttributes(attributes as CFDictionary)
+        return CTFontCreateCopyWithAttributes(baseFont, size, nil, descriptor)
+    }
+    #endif
 }
 
 extension View {

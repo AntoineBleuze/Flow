@@ -80,40 +80,58 @@ struct ItineraryMapViewRepresentable: UIViewRepresentable {
                         let lat = coord[1]
                         let coordinate = CLLocationCoordinate2D(latitude: lat, longitude: lon)
                         routeCoordinates.append(coordinate)
-                        allCoordinates.append(coordinate)
                     }
                 }
             }
             
-            // Fallback: TransitTraceService si le trace est rectiligne/grossier/vide pour un transport en commun
+            // Fallback: TransitTraceService si le trace est rectiligne/grossier/vide/aberrant pour un transport en commun
             let intermediates = section.stop_date_times?.compactMap { $0.stop_point.coordinate } ?? []
             var usedTransitTrace = false
-            if isTransit && routeCoordinates.count <= max(2, intermediates.count + 2),
+            if isTransit,
                let fromPlace = section.from, let fromCoord = fromPlace.coordinate,
                let toPlace = section.to, let toCoord = toPlace.coordinate {
-                let lineCode = section.display_informations?.code ?? section.display_informations?.label ?? ""
-                if let precise = TransitTraceService.shared.getPreciseCoordinates(
-                    forLine: lineCode,
-                    commercialMode: section.display_informations?.commercial_mode,
-                    physicalMode: section.display_informations?.physical_mode,
+                let isAberrant = TransitTraceService.shared.isGeometryAberrant(
+                    routeCoordinates,
                     from: fromCoord,
                     to: toCoord,
                     intermediates: intermediates
-                ), precise.count > routeCoordinates.count {
-                    routeCoordinates = precise
-                    usedTransitTrace = true
-                    allCoordinates.append(contentsOf: precise)
-                } else if routeCoordinates.isEmpty {
-                    routeCoordinates = [fromCoord, toCoord]
-                    allCoordinates.append(fromCoord)
-                    allCoordinates.append(toCoord)
+                )
+                if isAberrant || routeCoordinates.count <= max(2, intermediates.count + 2) {
+                    let lineCode = section.display_informations?.code ?? section.display_informations?.label ?? ""
+                    if let precise = TransitTraceService.shared.getPreciseCoordinates(
+                        forLine: lineCode,
+                        commercialMode: section.display_informations?.commercial_mode,
+                        physicalMode: section.display_informations?.physical_mode,
+                        from: fromCoord,
+                        to: toCoord,
+                        intermediates: intermediates
+                    ),
+                       !TransitTraceService.shared.isGeometryAberrant(
+                           precise,
+                           from: fromCoord,
+                           to: toCoord,
+                           intermediates: intermediates
+                       ),
+                       (isAberrant && precise.count >= 2) || precise.count > routeCoordinates.count {
+                        routeCoordinates = precise
+                        usedTransitTrace = true
+                    } else if isAberrant {
+                        let fallback = TransitTraceService.shared.orderedWaypoints(
+                            from: fromCoord,
+                            to: toCoord,
+                            intermediates: intermediates
+                        )
+                        if fallback.count >= 2 {
+                            routeCoordinates = fallback
+                        }
+                    } else if routeCoordinates.isEmpty {
+                        routeCoordinates = [fromCoord, toCoord]
+                    }
                 }
             } else if routeCoordinates.isEmpty {
                 if let fromPlace = section.from, let fromCoord = fromPlace.coordinate,
                    let toPlace = section.to, let toCoord = toPlace.coordinate {
                     routeCoordinates = [fromCoord, toCoord]
-                    allCoordinates.append(fromCoord)
-                    allCoordinates.append(toCoord)
                 }
             }
             
@@ -123,6 +141,7 @@ struct ItineraryMapViewRepresentable: UIViewRepresentable {
                     let finalCoordinates = usedTransitTrace
                         ? routeCoordinates
                         : MapDataService.smoothCoordinates(routeCoordinates, passes: 1, maxCornerOffsetMeters: 18.0)
+                    allCoordinates.append(contentsOf: finalCoordinates)
                     let hexColor = section.display_informations?.color ?? "007AFF"
                     let lineColor = UIColor(hex: hexColor) ?? .blue
                     let cleanLineName = (section.display_informations?.code ?? section.display_informations?.label ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -145,6 +164,7 @@ struct ItineraryMapViewRepresentable: UIViewRepresentable {
                     transitFills.append(polyline)
                 } else {
                     let smoothedWalk = MapDataService.smoothCoordinates(routeCoordinates, passes: 1, maxCornerOffsetMeters: 6.0)
+                    allCoordinates.append(contentsOf: smoothedWalk)
                     let polyline = ColoredPolyline(coordinates: smoothedWalk, count: smoothedWalk.count)
                     polyline.color = .systemGray
                     polyline.isDashed = true

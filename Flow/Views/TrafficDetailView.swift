@@ -15,7 +15,16 @@ struct TrafficDetailView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 // Header Hero Card avec l'icône, le statut et la liste d'écoute
-                LiquidGlassCard(cornerRadius: 20, padding: 16) {
+                let heroShape = RoundedRectangle(cornerRadius: 24, style: .continuous)
+                ZStack {
+                    if line.status != .normal {
+                        TrafficStatusMeshBackground(
+                            status: line.status,
+                            seed: "\(line.type.rawValue)-\(line.lineId)-detail"
+                        )
+                        .clipShape(heroShape)
+                    }
+
                     VStack(alignment: .leading, spacing: 12) {
                         HStack(spacing: 16) {
                             LineIcon(line: line, size: 52)
@@ -46,10 +55,12 @@ struct TrafficDetailView: View {
                                     .font(.system(size: 16, weight: .semibold))
                                     .foregroundColor(isWatched ? .white : .primary)
                                     .frame(width: 40, height: 40)
-                                    .background(
-                                        isWatched ? Color.blue : Color.primary.opacity(0.08),
-                                        in: Circle()
-                                    )
+                                    .background {
+                                        if isWatched {
+                                            Circle().fill(Color.blue.opacity(0.85))
+                                        }
+                                    }
+                                    .glassEffect(.regular.interactive(), in: Circle())
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel(isWatched ? "Retirer de la liste d'écoute" : "Ajouter à la liste d'écoute")
@@ -95,6 +106,8 @@ struct TrafficDetailView: View {
                             }
                         }
                     }
+                    .padding(16)
+                    .glassEffect(.regular, in: heroShape)
                 }
 
                 // Section: Détails des incidents
@@ -187,7 +200,17 @@ struct TrafficInfoCard: View {
     @Environment(\.colorScheme) var colorScheme
 
     var body: some View {
-        LiquidGlassCard(cornerRadius: 18, padding: 16) {
+        let cardShape = RoundedRectangle(cornerRadius: 22, style: .continuous)
+        ZStack {
+            if isActive && info.severity != .normal {
+                TrafficStatusMeshBackground(
+                    status: info.severity,
+                    seed: info.id,
+                    intensity: 0.8
+                )
+                .clipShape(cardShape)
+            }
+
             VStack(alignment: .leading, spacing: 12) {
                 // Header
                 HStack(alignment: .top, spacing: 10) {
@@ -282,6 +305,8 @@ struct TrafficInfoCard: View {
                     }
                 }
             }
+            .padding(16)
+            .glassEffect(.regular, in: cardShape)
         }
     }
 

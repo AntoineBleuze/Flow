@@ -494,6 +494,7 @@ struct AccountView: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
 
+                #if canImport(UIKit)
                 Divider().padding(.leading, 56)
 
                 VStack(alignment: .leading, spacing: 10) {
@@ -527,6 +528,7 @@ struct AccountView: View {
                 .tint(.blue)
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
+                #endif
 
                 Divider().padding(.leading, 56)
 
@@ -615,6 +617,20 @@ struct AccountView: View {
 
                     Spacer()
                 }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+
+                Divider().padding(.leading, 56)
+
+                Toggle(isOn: $preferences.useLocalCSARouter) {
+                    iconTitleLabel(
+                        icon: "cpu",
+                        color: .purple,
+                        title: "Algo d'itinéraire local (CSA)",
+                        subtitle: "Calcul hors-ligne rapide • Fallback réseau si besoin"
+                    )
+                }
+                .tint(.purple)
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
 

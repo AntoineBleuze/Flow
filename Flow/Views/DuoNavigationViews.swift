@@ -176,6 +176,34 @@ struct DuoJourneyPreviewPanel: View {
     }
 
     private var startNavigationButton: some View {
+        #if os(macOS)
+        Button(action: {
+            if let payload = PlannedItineraryPayload.from(journey: journey) {
+                PlannedItineraryHandoffManager.shared.publishHandoff(for: payload)
+                coordinator.itineraryToSendToPhone = payload
+            }
+        }) {
+            HStack(spacing: 8) {
+                Image(systemName: "iphone.and.arrow.forward")
+                    .font(.system(size: 15, weight: .bold))
+                Text("Envoyer sur iPhone")
+                    .font(.system(size: 15, weight: .bold, design: .rounded))
+            }
+            .foregroundColor(.white)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 14)
+            .background(
+                LinearGradient(
+                    colors: [Color.blue, Color(hex: "0055D4")],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                ),
+                in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+            )
+            .shadow(color: Color.blue.opacity(0.35), radius: 8, y: 3)
+        }
+        .buttonStyle(.liquidGlassInteractive)
+        #else
         Button(action: {
             withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
                 coordinator.startNavigationFromPreview()
@@ -201,6 +229,7 @@ struct DuoJourneyPreviewPanel: View {
             .shadow(color: Color.blue.opacity(0.35), radius: 8, y: 3)
         }
         .buttonStyle(.liquidGlassInteractive)
+        #endif
     }
 }
 

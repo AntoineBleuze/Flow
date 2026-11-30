@@ -5,14 +5,19 @@ import SwiftUI
 /// Posture et état d'affichage pour l'iPhone Duo (appareil pliable / double écran)
 public enum DuoDevicePosture: Equatable {
     case foldedSingleScreen
+    case foldedDuoOuterScreen
     case unfoldedDualScreen
-    
+
     public var isDualScreen: Bool {
         self == .unfoldedDualScreen
     }
-    
+
     public var isFolded: Bool {
-        self == .foldedSingleScreen
+        self != .unfoldedDualScreen
+    }
+
+    public var isDuoOuterScreen: Bool {
+        self == .foldedDuoOuterScreen
     }
 }
 
@@ -29,15 +34,15 @@ public extension EnvironmentValues {
     }
 }
 
-/// Helper pour détecter l'état et calculer la géométrie spécifique à l'iPhone Duo
+/// Helper pour détecter l'état et calculer la géométrie spécifique à l'iPhone Duo (API iOS 27 `ReservedRegion` + heuristique)
 public enum DuoLayoutHelper {
     /// Largeur de la gouttière / charnière centrale du double écran (en points)
     public static let hingeWidth: CGFloat = 16.0
-    
+
     /// Largeur minimale conseillée pour le volet gauche (panneau de contrôle / liste)
     public static let primaryPaneMinWidth: CGFloat = 360.0
     public static let primaryPaneIdealWidth: CGFloat = 420.0
-    
+
     /// Calcule la largeur optimale du volet gauche (écran 1)
     public static func primaryPaneWidth(for totalWidth: CGFloat) -> CGFloat {
         if totalWidth <= 1020 {
@@ -50,43 +55,72 @@ public enum DuoLayoutHelper {
             return min(primaryPaneIdealWidth, max(primaryPaneMinWidth, totalWidth * 0.38))
         }
     }
-    
-    /// Détermine la posture selon la taille de l'écran et la classe de taille horizontale.
-    /// Gère fidèlement l'iPhone Duo (plié: 466x678, déplié: 951x669).
+
+    /// Détermine la posture selon la taille de l'écran, la classe de taille horizontale
+    /// et la présence éventuelle d'une division matérielle (`ReservedRegion.Kind.division`).
     public static func posture(
         horizontalSizeClass: UserInterfaceSizeClass?,
-        screenSize: CGSize
+        screenSize: CGSize,
+        hasActiveDivision: Bool = false
     ) -> DuoDevicePosture {
         let minDimension = min(screenSize.width, screenSize.height)
         let maxDimension = max(screenSize.width, screenSize.height)
-        
-        // Un appareil double écran / pliable déplié possède un écran étendu :
-        // la plus petite dimension dépasse 550 pt et la plus grande dépasse 750 pt.
+
         let isDualScreenGeometry = minDimension >= 550 && maxDimension >= 750
-        
-        if isDualScreenGeometry && screenSize.width >= 650 {
+
+        if (hasActiveDivision && screenSize.width >= 650)
+            || (isDualScreenGeometry && screenSize.width >= 650)
+            || (horizontalSizeClass == .regular && screenSize.width >= 650 && screenSize.height >= 550) {
             return .unfoldedDualScreen
-        } else if horizontalSizeClass == .regular && screenSize.width >= 650 && screenSize.height >= 550 {
-            return .unfoldedDualScreen
+        } else if minDimension >= 450 && maxDimension <= 720 && screenSize.width < 650 {
+            return .foldedDuoOuterScreen
         } else {
             return .foldedSingleScreen
         }
+    }
+
+    /// Largeur cible de la `.sheet` ancrée en `.leading` selon la posture et l'état réduit/ouvert.
+    public static func leadingSheetWidth(
+        for screenSize: CGSize,
+        posture: DuoDevicePosture,
+        isSheetCollapsed: Bool,
+        divisionFrame: CGRect?
+    ) -> CGFloat? {
+        switch posture {
+        case .foldedSingleScreen, .foldedDuoOuterScreen:
+            return nil
+        case .unfoldedDualScreen:
+            let hingeLimit = (divisionFrame?.minX ?? (screenSize.width - hingeWidth) / 2) - 24
+            return min(380, max(346, min(screenSize.width * 0.44, hingeLimit)))
+        }
+    }
+
+    /// Marge supérieure du rail vertical droit sur l'écran extérieur de l'iPhone Duo,
+    /// calculée à partir des régions d'occlusion matérielle (caméra / barre d'état).
+    public static func outerRailTopInset(
+        occlusionFrames: [CGRect],
+        screenWidth: CGFloat
+    ) -> CGFloat {
+        let trailingMaxY = occlusionFrames
+            .filter { $0.maxX > screenWidth * 0.5 }
+            .map(\.maxY)
+            .max()
+        if let maxY = trailingMaxY {
+            return min(210, max(96, maxY + 14))
+        }
+        return 148
     }
 }
 
 // MARK: - DuoSplitView (Conteneur Double Écran Adaptatif)
 
 /// Conteneur 2 volets intelligent conçu pour l'iPhone Duo, iPad et grands écrans.
-/// - En mode Déplié / Duo : Affiche le panneau de contrôle à gauche et la carte / vue immersive à droite,
-///   séparés par une transition en dégradé douce et progressive vers la carte (design de `main`).
-/// - En mode Plié / Compact : Affiche le contenu principal avec support fluide des sheets.
 public struct DuoSplitView<LeadingContent: View, TrailingContent: View>: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    @Environment(\.colorScheme) private var colorScheme
-    
+
     private let leadingContent: LeadingContent
     private let trailingContent: TrailingContent
-    
+
     public init(
         @ViewBuilder leading: () -> LeadingContent,
         @ViewBuilder trailing: () -> TrailingContent
@@ -94,104 +128,47 @@ public struct DuoSplitView<LeadingContent: View, TrailingContent: View>: View {
         self.leadingContent = leading()
         self.trailingContent = trailing()
     }
-    
+
     public var body: some View {
         GeometryReader { proxy in
             let posture = DuoLayoutHelper.posture(
                 horizontalSizeClass: horizontalSizeClass,
                 screenSize: proxy.size
             )
-            
+
             if posture == .unfoldedDualScreen {
                 unfoldedDualLayout(in: proxy.size)
                     .environment(\.duoPosture, .unfoldedDualScreen)
             } else {
                 leadingContent
-                    .environment(\.duoPosture, .foldedSingleScreen)
+                    .environment(\.duoPosture, posture)
             }
         }
         .ignoresSafeArea()
     }
-    
+
     @ViewBuilder
     private func unfoldedDualLayout(in size: CGSize) -> some View {
         let paneWidth = DuoLayoutHelper.primaryPaneWidth(for: size.width)
-        
+
         ZStack(alignment: .leading) {
-            // 1. CARTE EN ARRIÈRE-PLAN PLEINE LARGEUR
-            // S'étend sur l'ensemble des deux écrans pour faire transparaître ses couleurs sous le dégradé
             trailingContent
                 .frame(width: size.width, height: size.height)
                 .clipped()
 
-            // 2. FOND EN DÉGRADÉ (TRANSITION PROGRESSIVE VERS LA CARTE)
-            glassGradientBackground(paneWidth: paneWidth, size: size)
-
-            // 3. CONTENU INTERACTIF DES DEUX ÉCRANS
             HStack(spacing: 0) {
-                // Volet 1 (Écran Gauche de l'iPhone Duo)
                 leadingContent
                     .frame(width: paneWidth, height: size.height)
-                
-                // Espace correspondant à la charnière centrale
+
                 Color.clear
                     .frame(width: DuoLayoutHelper.hingeWidth, height: size.height)
                     .allowsHitTesting(false)
-                
-                // Volet 2 (Écran Droit) : transparent pour transmettre toutes les interactions tactiles à la carte
+
                 Color.clear
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .allowsHitTesting(false)
             }
         }
         .ignoresSafeArea()
-    }
-
-    /// Fond en verre dégradé offrant une transition progressive et fluide entre le volet gauche et la carte
-    @ViewBuilder
-    private func glassGradientBackground(paneWidth: CGFloat, size: CGSize) -> some View {
-        let fadeStart = max(0, paneWidth - 30.0)
-        let fadeEnd = min(size.width, paneWidth + DuoLayoutHelper.hingeWidth + 50.0)
-        let backgroundWidth = fadeEnd
-        let startLocation = backgroundWidth > 0 ? (fadeStart / backgroundWidth) : 0
-        
-        ZStack(alignment: .leading) {
-            // Couche principale en matériau translucide ultra-fin
-            Rectangle()
-                .fill(.ultraThinMaterial)
-            
-            // Teinte adaptative
-            Rectangle()
-                .fill(FlowTheme.cardBackgroundTint(for: colorScheme))
-            
-            // Halo subtil et progressif accompagnant la transition
-            LinearGradient(
-                stops: [
-                    .init(color: .clear, location: 0.0),
-                    .init(color: .clear, location: max(0, startLocation - 0.05)),
-                    .init(
-                        color: Color.white.opacity(colorScheme == .dark ? 0.06 : 0.22),
-                        location: (startLocation + 1.0) / 2.0
-                    ),
-                    .init(color: .clear, location: 1.0)
-                ],
-                startPoint: .leading,
-                endPoint: .trailing
-            )
-        }
-        .opacity(FlowTheme.duoLeftPaneOpacity)
-        .frame(width: backgroundWidth, height: size.height)
-        .mask {
-            LinearGradient(
-                stops: [
-                    .init(color: .black, location: 0.0),
-                    .init(color: .black, location: startLocation),
-                    .init(color: .clear, location: 1.0)
-                ],
-                startPoint: .leading,
-                endPoint: .trailing
-            )
-        }
-        .allowsHitTesting(false)
     }
 }

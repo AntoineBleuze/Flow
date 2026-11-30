@@ -52,6 +52,7 @@ struct AppMapView: View {
     @GestureState private var iPadPanelDragOffset: CGFloat = 0
     
     var showControls: Bool = true
+    var leadingPanelInset: CGFloat = 0
 
     var body: some View {
         GeometryReader { mapGeo in
@@ -66,6 +67,7 @@ struct AppMapView: View {
                     focusedSectionId: coordinator.focusedSectionId,
                     sheetHeight: coordinator.sheetHeight,
                     sheetDetent: coordinator.exploreSheetDetent,
+                    leadingPanelInset: leadingPanelInset,
                     useMainMap: showControls,
                     showAnnotations: showControls
                 )
@@ -104,6 +106,7 @@ struct AppMapView: View {
 
                         Spacer()
                     }
+                    .padding(.leading, leadingPanelInset)
                     .frame(maxWidth: .infinity)
                     .transition(.move(edge: .top).combined(with: .opacity))
                     .zIndex(20)
@@ -122,6 +125,7 @@ struct AppMapView: View {
                         .zIndex(15)
                 }
 
+            #if canImport(UIKit)
             // iPad: Station detail panel at bottom-left (resizable) - only when not in Duo dual-screen mode
             if duoPosture != .unfoldedDualScreen && UIDevice.current.userInterfaceIdiom == .pad, let station = coordinator.selectedStation {
                 GeometryReader { geometry in
@@ -174,6 +178,7 @@ struct AppMapView: View {
                 }
                 .zIndex(10)
             }
+            #endif
         }
         }
         .ignoresSafeArea(.container, edges: .bottom)
@@ -221,9 +226,26 @@ struct AppMapView: View {
     // MARK: - Liquid Glass Map Subviews
 
     private func mapToolbarMetrics(for mapSize: CGSize) -> (trailing: CGFloat, bottom: CGFloat, isHidden: Bool) {
+        #if os(macOS)
+        return (trailing: 20, bottom: 20, isHidden: false)
+        #else
         switch duoPosture {
         case .unfoldedDualScreen:
             return (trailing: 24, bottom: 24, isHidden: false)
+        case .foldedDuoOuterScreen:
+            let fallbackHeight: CGFloat = {
+                switch coordinator.exploreSheetDetent {
+                case NavigationCoordinator.collapsedSheetDetent: return 118
+                case NavigationCoordinator.compactRouteSheetDetent: return 250
+                default: return 376
+                }
+            }()
+            let currentSheetHeight = coordinator.sheetHeight > 0 ? coordinator.sheetHeight : fallbackHeight
+            if coordinator.exploreSheetDetent == NavigationCoordinator.collapsedSheetDetent {
+                return (trailing: 16, bottom: currentSheetHeight + 20, isHidden: false)
+            }
+            let isLarge = coordinator.exploreSheetDetent == .large || (mapSize.height > 0 && currentSheetHeight > mapSize.height * 0.65)
+            return (trailing: 86, bottom: currentSheetHeight + 16, isHidden: isLarge)
         case .foldedSingleScreen:
             let fallbackHeight: CGFloat = {
                 switch coordinator.exploreSheetDetent {
@@ -236,6 +258,7 @@ struct AppMapView: View {
             let isLarge = coordinator.exploreSheetDetent == .large || (mapSize.height > 0 && currentSheetHeight > mapSize.height * 0.65)
             return (trailing: 16, bottom: currentSheetHeight + 20, isHidden: isLarge)
         }
+        #endif
     }
 
     private var isMapRotated: Bool {

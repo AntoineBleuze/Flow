@@ -62,7 +62,11 @@ struct EmbeddedSearchSheetContent: View {
             ScrollView {
                 LazyVStack(spacing: 18) {
                     if searchText.isEmpty {
+                        #if os(macOS)
+                        let activeJourney: Journey? = nil
+                        #else
                         let activeJourney = routeManager.isRouteActive ? (routeManager.activeJourney ?? navigationManager.currentJourney) : nil
+                        #endif
                         let hasSavedPlaces = preferences.homePlace != nil || preferences.workPlace != nil
                         if historyManager.recentStations.isEmpty && favoritesService.favoriteStationIds.isEmpty && activeJourney == nil && !hasSavedPlaces {
                             emptyHistoryView
@@ -75,9 +79,11 @@ struct EmbeddedSearchSheetContent: View {
                                 recentSearchesSection
                             }
 
+                            #if !os(macOS)
                             if let journey = activeJourney {
                                 activeRouteSection(journey: journey)
                             }
+                            #endif
 
                             if !favoritesService.favoriteStationIds.isEmpty {
                                 favoritesSection
@@ -113,6 +119,7 @@ struct EmbeddedSearchSheetContent: View {
                 }
             }
         }
+        #if canImport(UIKit)
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
             if selectedDetent != .large {
                 withAnimation(.spring(response: 0.35, dampingFraction: 0.82)) {
@@ -120,6 +127,7 @@ struct EmbeddedSearchSheetContent: View {
                 }
             }
         }
+        #endif
         .onAppear {
             locationManager.requestLocation()
             historyManager.refreshHistory()
