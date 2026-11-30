@@ -74,6 +74,47 @@ class TrafficService: ObservableObject {
         self.isRefreshing = false
     }
 
+    /// Rafraîchit le trafic pour une tâche d'arrière-plan (`BGAppRefreshTask`) et attend la fin de l'évaluation.
+    func refreshForBackgroundTask() async -> Bool {
+        guard FlowServerService.shared.isEnabled else { return false }
+
+        return await withCheckedContinuation { continuation in
+            var cancellable: AnyCancellable?
+            var didResume = false
+
+            cancellable = FlowServerService.shared.fetchTrafficInfo()
+                .sink(
+                    receiveCompletion: { completion in
+                        if case .failure(let error) = completion {
+                            print("❌ [BGTask] Erreur trafic: \(error.localizedDescription)")
+                            if !didResume {
+                                didResume = true
+                                continuation.resume(returning: false)
+                            }
+                        }
+                        cancellable?.cancel()
+                    },
+                    receiveValue: { [weak self] disruptions in
+                        guard let self else {
+                            if !didResume {
+                                didResume = true
+                                continuation.resume(returning: false)
+                            }
+                            return
+                        }
+                        print("📦 [BGTask] \(disruptions.count) perturbations reçues")
+                        self.updateLines(with: disruptions)
+                        self.lastUpdateTime = Date()
+                        if !didResume {
+                            didResume = true
+                            continuation.resume(returning: true)
+                        }
+                        cancellable?.cancel()
+                    }
+                )
+        }
+    }
+
     /// Appel direct à l'API IDFM (sans passer par le serveur)
     private func fetchTrafficInfoDirect() {
         let apiKey = IDFMService.shared.apiKey
@@ -249,29 +290,45 @@ class TrafficService: ObservableObject {
                         updatedLines[index].textColorHex = object.ptObject?.line?.textColor
                     }
 
-                    // --- NOUVELLE LOGIQUE DE CATÉGORISATION ---
+                    // --- LOGIQUE DE CATÉGORISATION À 4 NIVEAUX ---
                     let effect = disruption.severity?.effect ?? "UNKNOWN"
                     let cause = (disruption.cause ?? "").lowercased()
                     let category = (disruption.category ?? "").lowercased()
+                    let severityName = (disruption.severity?.name ?? "").lowercased()
+                    let rawMessageLower = (disruption.messages?.first?.text ?? "").lowercased()
 
                     var newStatus: LineStatus = .information  // Default
 
-                    // 1. Détection des Travaux
-                    if cause.contains("travaux") || category.contains("travaux") {
+                    // 1. Travaux (Jaune)
+                    if cause.contains("travaux") || category.contains("travaux") || severityName.contains("travaux") {
                         newStatus = .works
                     }
-                    // 2. Détection des Interruptions (Prioritaire sur travaux si c'est un incident grave, mais souvent travaux = travaux)
-                    // Si c'est explicitement marqué "NO_SERVICE" et que ce n'est PAS des travaux, c'est une interruption
-                    else if effect == "NO_SERVICE" {
+                    // 2. Interruptions : fermeture de station ou de ligne (Rouge)
+                    else if effect == "NO_SERVICE"
+                        || severityName.contains("interrompu")
+                        || severityName.contains("bloqu")
+                        || rawMessageLower.contains("trafic interrompu")
+                        || rawMessageLower.contains("station fermée")
+                        || rawMessageLower.contains("stations fermées")
+                        || rawMessageLower.contains("non desservie")
+                        || rawMessageLower.contains("non desservi")
+                        || rawMessageLower.contains("fermée au public")
+                        || rawMessageLower.contains("fermeture de la ligne")
+                    {
                         newStatus = .interrupted
                     }
-                    // 3. Détection des Perturbations
-                    else if effect == "REDUCED_SERVICE" || effect == "SIGNIFICANT_DELAYS"
+                    // 3. Perturbations : trafic ralenti / perturbé (Orange)
+                    else if effect == "REDUCED_SERVICE"
+                        || effect == "SIGNIFICANT_DELAYS"
                         || effect == "DETOUR"
+                        || severityName.contains("perturb")
+                        || severityName.contains("ralenti")
+                        || rawMessageLower.contains("trafic ralenti")
+                        || rawMessageLower.contains("trafic perturbé")
                     {
                         newStatus = .disrupted
                     }
-                    // 4. Informations (Trafic normal ou info diverse)
+                    // 4. Informations : changement d'offre et infos diverses (Bleu)
                     else {
                         newStatus = .information
                     }

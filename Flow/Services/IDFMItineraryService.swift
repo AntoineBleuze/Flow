@@ -14,6 +14,63 @@ class IDFMItineraryService: ObservableObject {
         forbiddenUris: [String] = [],
         isAccessible: Bool = false
     ) -> AnyPublisher<[Journey], Error> {
+        // Moteur local CSA (si activé, hors mode PMR et recherche par heure d'arrivée)
+        if LocalCSARoutingService.shared.isEnabled && !isAccessible && !isArrival {
+            return Deferred {
+                Future<[Journey], Error> { promise in
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        let journeys = LocalCSARoutingService.shared.searchItinerary(
+                            from: from,
+                            to: to,
+                            date: date,
+                            forbiddenUris: forbiddenUris
+                        )
+                        promise(.success(journeys))
+                    }
+                }
+            }
+            .flatMap { [weak self] localJourneys -> AnyPublisher<[Journey], Error> in
+                if !localJourneys.isEmpty {
+                    print("⚡ [Local CSA] \(localJourneys.count) itinéraires calculés localement")
+                    return Just(localJourneys)
+                        .setFailureType(to: Error.self)
+                        .receive(on: DispatchQueue.main)
+                        .eraseToAnyPublisher()
+                }
+                print("⚠️ [Local CSA] Aucun trajet local trouvé, bascule sur le réseau.")
+                guard let self else {
+                    return Just([]).setFailureType(to: Error.self).eraseToAnyPublisher()
+                }
+                return self.searchNetworkItinerary(
+                    from: from,
+                    to: to,
+                    date: date,
+                    isArrival: isArrival,
+                    forbiddenUris: forbiddenUris,
+                    isAccessible: isAccessible
+                )
+            }
+            .eraseToAnyPublisher()
+        }
+
+        return searchNetworkItinerary(
+            from: from,
+            to: to,
+            date: date,
+            isArrival: isArrival,
+            forbiddenUris: forbiddenUris,
+            isAccessible: isAccessible
+        )
+    }
+
+    private func searchNetworkItinerary(
+        from: CLLocationCoordinate2D,
+        to: MapStation,
+        date: Date,
+        isArrival: Bool,
+        forbiddenUris: [String],
+        isAccessible: Bool
+    ) -> AnyPublisher<[Journey], Error> {
         // Mode serveur : passer par FlowServer si activé
         if FlowServerService.shared.isEnabled {
             print("📡 [Server Mode] Itinerary via FlowServer")

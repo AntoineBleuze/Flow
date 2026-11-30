@@ -41,9 +41,11 @@ public final class VoiceDictationManager: ObservableObject {
                 }
 
                 do {
+                    #if os(iOS)
                     let audioSession = AVAudioSession.sharedInstance()
                     try audioSession.setCategory(.record, mode: .measurement, options: .duckOthers)
                     try audioSession.setActive(true, options: .notifyOthersOnDeactivation)
+                    #endif
 
                     self.recognitionRequest = SFSpeechAudioBufferRecognitionRequest()
                     guard let recognitionRequest = self.recognitionRequest else { return }
@@ -97,6 +99,8 @@ public final class VoiceDictationManager: ObservableObject {
         recognitionTask = nil
         isRecording = false
 
+        #if os(iOS)
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        #endif
     }
 }

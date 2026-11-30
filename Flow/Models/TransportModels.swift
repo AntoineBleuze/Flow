@@ -147,6 +147,68 @@ enum LineStatus: Int, Comparable {
         case .normal: return "Trafic normal"
         }
     }
+
+    var badgeColor: Color {
+        switch self {
+        case .information: return Color(hex: "007AFF")
+        case .works: return Color(hex: "FFD60A")
+        case .disrupted: return Color(hex: "FF9500")
+        case .interrupted: return Color(hex: "FF3B30")
+        case .normal: return .clear
+        }
+    }
+
+    var badgeForegroundColor: Color {
+        switch self {
+        case .works: return Color(red: 0.12, green: 0.10, blue: 0.02)
+        default: return .white
+        }
+    }
+
+    var badgeSymbol: String {
+        switch self {
+        case .information: return "info"
+        case .works: return "hammer.fill"
+        case .disrupted: return "exclamationmark.triangle.fill"
+        case .interrupted: return "xmark"
+        case .normal: return "checkmark"
+        }
+    }
+
+    func meshColors(for colorScheme: ColorScheme) -> [Color] {
+        let lowAlpha = colorScheme == .dark ? 0.34 : 0.28
+        let midAlpha = colorScheme == .dark ? 0.56 : 0.46
+        let highAlpha = colorScheme == .dark ? 0.72 : 0.62
+
+        switch self {
+        case .information:
+            return [
+                .clear, Color(hex: "38BDF8").opacity(midAlpha), Color(hex: "60A5FA").opacity(lowAlpha),
+                Color(hex: "2563EB").opacity(midAlpha), Color(hex: "007AFF").opacity(highAlpha), Color(hex: "38BDF8").opacity(midAlpha),
+                Color(hex: "0EA5E9").opacity(lowAlpha), Color(hex: "3B82F6").opacity(midAlpha), .clear
+            ]
+        case .works:
+            return [
+                .clear, Color(hex: "FDE047").opacity(midAlpha), Color(hex: "FEF08A").opacity(lowAlpha),
+                Color(hex: "FACC15").opacity(midAlpha), Color(hex: "FFD60A").opacity(highAlpha), Color(hex: "FDE047").opacity(midAlpha),
+                Color(hex: "F59E0B").opacity(lowAlpha), Color(hex: "EAB308").opacity(midAlpha), .clear
+            ]
+        case .disrupted:
+            return [
+                .clear, Color(hex: "FBBF24").opacity(midAlpha), Color(hex: "FDBA74").opacity(lowAlpha),
+                Color(hex: "F97316").opacity(midAlpha), Color(hex: "FF9500").opacity(highAlpha), Color(hex: "FB923C").opacity(midAlpha),
+                Color(hex: "EA580C").opacity(lowAlpha), Color(hex: "FF9500").opacity(midAlpha), .clear
+            ]
+        case .interrupted:
+            return [
+                .clear, Color(hex: "FB7185").opacity(midAlpha), Color(hex: "FCA5A5").opacity(lowAlpha),
+                Color(hex: "EF4444").opacity(midAlpha), Color(hex: "FF3B30").opacity(highAlpha), Color(hex: "F87171").opacity(midAlpha),
+                Color(hex: "DC2626").opacity(lowAlpha), Color(hex: "FF3B30").opacity(midAlpha), .clear
+            ]
+        case .normal:
+            return Array(repeating: Color.clear, count: 9)
+        }
+    }
 }
 
 struct TransportLine: Identifiable {

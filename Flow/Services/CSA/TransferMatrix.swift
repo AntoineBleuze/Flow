@@ -3,7 +3,7 @@ import Foundation
 // MARK: - Matrice des correspondances & Spécificités intra-station (Phase 3)
 
 /// Clé d'identification unique d'une correspondance intra-station orientée entre deux lignes.
-struct TransferKey: Hashable, Sendable, Codable {
+nonisolated struct TransferKey: Hashable, Sendable, Codable {
     let stationId: Int32
     let fromLine: Int32
     let toLine: Int32

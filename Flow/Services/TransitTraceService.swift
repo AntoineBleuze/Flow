@@ -309,7 +309,9 @@ final class TransitTraceService: @unchecked Sendable {
             .replacingOccurrences(of: "LINE", with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
-        let mode = (commercialMode ?? physicalMode ?? "").lowercased()
+        let mode = (commercialMode ?? physicalMode ?? "")
+            .folding(options: .diacriticInsensitive, locale: nil)
+            .lowercased()
 
         if mode.contains("tram") {
             let tramCode = clean.hasPrefix("T") ? String(clean.dropFirst()) : clean
@@ -354,6 +356,14 @@ final class TransitTraceService: @unchecked Sendable {
 
     // MARK: - Recherche de Tracé Précis
 
+    private struct SegmentProjection {
+        let segmentIndex: Int
+        let pointIndex: Int
+        let t: Double
+        let coordinate: CLLocationCoordinate2D
+        let distanceFromQuery: Double
+    }
+
     func getPreciseCoordinates(
         forLine lineCode: String,
         commercialMode: String? = nil,
@@ -372,7 +382,17 @@ final class TransitTraceService: @unchecked Sendable {
             return nil
         }
 
-        // Si des arrêts intermédiaires sont fournis, découper le trajet en étapes consécutives
+        // 1. Essayer le chemin direct par projection exacte sur les segments de la carte
+        if let direct = findPath(in: graph, from: from, to: to) {
+            let intermediatesMatch = intermediates.allSatisfy { mid in
+                direct.contains { distanceMeters(from: $0, to: mid) <= 650 }
+            }
+            if intermediates.isEmpty || intermediatesMatch {
+                return MapDataService.smoothCoordinates(direct, passes: 3, maxCornerOffsetMeters: 28.0)
+            }
+        }
+
+        // 2. Si des arrêts intermédiaires imposent une branche précise, découper étape par étape
         if !intermediates.isEmpty {
             var waypoints = [from]
             waypoints.append(contentsOf: intermediates)
@@ -382,7 +402,7 @@ final class TransitTraceService: @unchecked Sendable {
             var allSucceeded = true
 
             for i in 0..<(waypoints.count - 1) {
-                if let leg = findPath(in: graph, from: waypoints[i], to: waypoints[i+1]) {
+                if let leg = findPath(in: graph, from: waypoints[i], to: waypoints[i + 1]) {
                     if stitched.isEmpty {
                         stitched.append(contentsOf: leg)
                     } else {
@@ -399,16 +419,124 @@ final class TransitTraceService: @unchecked Sendable {
                 }
             }
 
-            if allSucceeded && stitched.count > 2 {
-                return MapDataService.smoothCoordinates(stitched)
+            if allSucceeded && stitched.count >= 2 {
+                return MapDataService.smoothCoordinates(stitched, passes: 3, maxCornerOffsetMeters: 28.0)
             }
         }
 
-        // Sinon ou en cas d'échec sur les intermédiaires, chercher le chemin direct from -> to sur le réseau ferré
+        // 3. Dernier recours sur le chemin direct si le découpage par étapes a échoué
         if let direct = findPath(in: graph, from: from, to: to) {
-            return MapDataService.smoothCoordinates(direct)
+            return MapDataService.smoothCoordinates(direct, passes: 3, maxCornerOffsetMeters: 28.0)
         }
         return nil
+    }
+
+    private func projectOntoGraph(coord: CLLocationCoordinate2D, in graph: LineGraph) -> SegmentProjection? {
+        let cosLat = max(0.01, cos(coord.latitude * .pi / 180.0))
+        let metersPerLat = 111_319.5
+        let metersPerLon = 111_319.5 * cosLat
+
+        var best: SegmentProjection?
+        for (segIdx, seg) in graph.segments.enumerated() {
+            let coords = seg.coordinates
+            guard coords.count >= 2 else { continue }
+            for i in 0..<(coords.count - 1) {
+                let a = coords[i]
+                let b = coords[i + 1]
+                let ax = (a.longitude - coord.longitude) * metersPerLon
+                let ay = (a.latitude - coord.latitude) * metersPerLat
+                let bx = (b.longitude - coord.longitude) * metersPerLon
+                let by = (b.latitude - coord.latitude) * metersPerLat
+
+                let dx = bx - ax
+                let dy = by - ay
+                let lenSq = dx * dx + dy * dy
+                let t: Double
+                if lenSq < 1e-6 {
+                    t = 0
+                } else {
+                    t = max(0.0, min(1.0, -(ax * dx + ay * dy) / lenSq))
+                }
+                let px = ax + t * dx
+                let py = ay + t * dy
+                let dist = hypot(px, py)
+                if best == nil || dist < best!.distanceFromQuery {
+                    let projCoord = CLLocationCoordinate2D(
+                        latitude: a.latitude + t * (b.latitude - a.latitude),
+                        longitude: a.longitude + t * (b.longitude - a.longitude)
+                    )
+                    best = SegmentProjection(
+                        segmentIndex: segIdx,
+                        pointIndex: i,
+                        t: t,
+                        coordinate: projCoord,
+                        distanceFromQuery: dist
+                    )
+                }
+            }
+        }
+        return best
+    }
+
+    private func sliceSegment(
+        _ coords: [CLLocationCoordinate2D],
+        fromIdx: Int,
+        fromT: Double,
+        fromCoord: CLLocationCoordinate2D,
+        toIdx: Int,
+        toT: Double,
+        toCoord: CLLocationCoordinate2D
+    ) -> [CLLocationCoordinate2D] {
+        let isForward = (fromIdx < toIdx) || (fromIdx == toIdx && fromT <= toT)
+        var result: [CLLocationCoordinate2D] = [fromCoord]
+        if isForward {
+            if fromIdx < toIdx {
+                for idx in (fromIdx + 1)...toIdx {
+                    let pt = coords[idx]
+                    if let last = result.last, distanceMeters(from: last, to: pt) >= 2 {
+                        result.append(pt)
+                    }
+                }
+            }
+        } else {
+            if fromIdx > toIdx {
+                for idx in stride(from: fromIdx, through: toIdx + 1, by: -1) {
+                    let pt = coords[idx]
+                    if let last = result.last, distanceMeters(from: last, to: pt) >= 2 {
+                        result.append(pt)
+                    }
+                }
+            }
+        }
+        if let last = result.last, distanceMeters(from: last, to: toCoord) >= 2 {
+            result.append(toCoord)
+        } else if result.count == 1 {
+            result.append(toCoord)
+        }
+        return result
+    }
+
+    private func distanceAlongSegment(
+        _ coords: [CLLocationCoordinate2D],
+        fromIdx: Int,
+        fromCoord: CLLocationCoordinate2D,
+        toEnd: Bool
+    ) -> Double {
+        var total = 0.0
+        if toEnd {
+            var prev = fromCoord
+            for idx in (fromIdx + 1)..<coords.count {
+                total += distanceMeters(from: prev, to: coords[idx])
+                prev = coords[idx]
+            }
+        } else {
+            var prev = fromCoord
+            for idx in stride(from: fromIdx, through: 0, by: -1) {
+                total += distanceMeters(from: prev, to: coords[idx])
+                prev = coords[idx]
+            }
+        }
+        return total
     }
 
     private func findPath(
@@ -416,32 +544,52 @@ final class TransitTraceService: @unchecked Sendable {
         from: CLLocationCoordinate2D,
         to: CLLocationCoordinate2D
     ) -> [CLLocationCoordinate2D]? {
-        guard !graph.nodes.isEmpty else { return nil }
-
-        let startNode = findClosestNodeIndex(to: from, in: graph.nodes)
-        let endNode = findClosestNodeIndex(to: to, in: graph.nodes)
-
-        // Si les deux gares sont associées au même nœud (très proches)
-        if startNode == endNode {
-            return [from, to]
+        guard !graph.segments.isEmpty else { return nil }
+        guard let startProj = projectOntoGraph(coord: from, in: graph),
+              let endProj = projectOntoGraph(coord: to, in: graph) else {
+            return nil
         }
 
-        // Algorithme de Dijkstra
+        // Cas 1 : Départ et arrivée sur le même segment -> découpe exacte sans détour ni retour en arrière
+        if startProj.segmentIndex == endProj.segmentIndex {
+            let coords = graph.segments[startProj.segmentIndex].coordinates
+            return sliceSegment(
+                coords,
+                fromIdx: startProj.pointIndex,
+                fromT: startProj.t,
+                fromCoord: startProj.coordinate,
+                toIdx: endProj.pointIndex,
+                toT: endProj.t,
+                toCoord: endProj.coordinate
+            )
+        }
+
+        // Cas 2 : Segments différents -> Dijkstra pondéré depuis les deux extrémités du segment de départ
+        let startSeg = graph.segments[startProj.segmentIndex]
+        let endSeg = graph.segments[endProj.segmentIndex]
+
+        let distToStartSegStart = distanceAlongSegment(startSeg.coordinates, fromIdx: startProj.pointIndex, fromCoord: startProj.coordinate, toEnd: false)
+        let distToStartSegEnd = distanceAlongSegment(startSeg.coordinates, fromIdx: startProj.pointIndex, fromCoord: startProj.coordinate, toEnd: true)
+
         var distances: [Int: Double] = [:]
         var previous: [Int: (prevNode: Int, segmentIndex: Int, isReversed: Bool)] = [:]
+        var originExitToEnd: [Int: Bool] = [:]
         var pq = PriorityQueue<(node: Int, cost: Double)>(sort: { $0.cost < $1.cost })
 
-        distances[startNode] = 0.0
-        pq.push((node: startNode, cost: 0.0))
+        distances[startSeg.startNode] = distToStartSegStart
+        originExitToEnd[startSeg.startNode] = false
+        pq.push((node: startSeg.startNode, cost: distToStartSegStart))
+
+        if distToStartSegEnd < (distances[startSeg.endNode] ?? .infinity) {
+            distances[startSeg.endNode] = distToStartSegEnd
+            originExitToEnd[startSeg.endNode] = true
+            pq.push((node: startSeg.endNode, cost: distToStartSegEnd))
+        }
 
         while let current = pq.pop() {
-            if current.node == endNode {
-                break
-            }
             if current.cost > (distances[current.node] ?? .infinity) {
                 continue
             }
-
             guard let edges = graph.adjacency[current.node] else { continue }
             for edge in edges {
                 let newCost = current.cost + edge.cost
@@ -453,44 +601,73 @@ final class TransitTraceService: @unchecked Sendable {
             }
         }
 
-        guard distances[endNode] != nil else {
-            // Aucun chemin trouvé dans le graphe pour cette ligne
-            return nil
+        let distFromEndSegStart = distanceAlongSegment(endSeg.coordinates, fromIdx: endProj.pointIndex, fromCoord: endProj.coordinate, toEnd: false)
+        let distFromEndSegEnd = distanceAlongSegment(endSeg.coordinates, fromIdx: endProj.pointIndex, fromCoord: endProj.coordinate, toEnd: true)
+
+        let totalViaEndStart = (distances[endSeg.startNode] ?? .infinity) + distFromEndSegStart
+        let totalViaEndEnd = (distances[endSeg.endNode] ?? .infinity) + distFromEndSegEnd
+
+        let chosenEndNode: Int
+        let enterEndFromEndNode: Bool
+        if totalViaEndStart <= totalViaEndEnd {
+            guard totalViaEndStart.isFinite else { return nil }
+            chosenEndNode = endSeg.startNode
+            enterEndFromEndNode = false
+        } else {
+            guard totalViaEndEnd.isFinite else { return nil }
+            chosenEndNode = endSeg.endNode
+            enterEndFromEndNode = true
         }
 
-        // Reconstruire les segments dans l'ordre
+        // Reconstruire les segments intermédiaires jusqu'au nœud de départ choisi
         var segmentsInOrder: [(segmentIndex: Int, isReversed: Bool)] = []
-        var curr = endNode
-        while curr != startNode {
-            guard let step = previous[curr] else { break }
+        var curr = chosenEndNode
+        while let step = previous[curr] {
             segmentsInOrder.append((step.segmentIndex, step.isReversed))
             curr = step.prevNode
         }
         segmentsInOrder.reverse()
 
-        // Assembler les coordonnées
-        var result: [CLLocationCoordinate2D] = []
+        let exitStartToEnd = originExitToEnd[curr] ?? true
 
+        // 1. Tranche du segment de départ (projStart -> nœud de sortie)
+        var result = sliceSegment(
+            startSeg.coordinates,
+            fromIdx: startProj.pointIndex,
+            fromT: startProj.t,
+            fromCoord: startProj.coordinate,
+            toIdx: exitStartToEnd ? (startSeg.coordinates.count - 2) : 0,
+            toT: exitStartToEnd ? 1.0 : 0.0,
+            toCoord: exitStartToEnd ? startSeg.coordinates.last! : startSeg.coordinates.first!
+        )
+
+        // 2. Segments intermédiaires complets
         for step in segmentsInOrder {
             let seg = graph.segments[step.segmentIndex]
             let coords = step.isReversed ? seg.coordinates.reversed() : seg.coordinates
-
             for pt in coords {
-                if let last = result.last, distanceMeters(from: last, to: pt) < 5 {
+                if let last = result.last, distanceMeters(from: last, to: pt) < 2 {
                     continue
                 }
                 result.append(pt)
             }
         }
 
-        if let first = result.first, distanceMeters(from: from, to: first) > 120 {
-            result.insert(from, at: 0)
-        } else if result.isEmpty {
-            result.append(from)
-        }
-
-        if let last = result.last, distanceMeters(from: last, to: to) > 120 {
-            result.append(to)
+        // 3. Tranche du segment d'arrivée (nœud d'entrée -> projEnd)
+        let endSlice = sliceSegment(
+            endSeg.coordinates,
+            fromIdx: enterEndFromEndNode ? (endSeg.coordinates.count - 2) : 0,
+            fromT: enterEndFromEndNode ? 1.0 : 0.0,
+            fromCoord: enterEndFromEndNode ? endSeg.coordinates.last! : endSeg.coordinates.first!,
+            toIdx: endProj.pointIndex,
+            toT: endProj.t,
+            toCoord: endProj.coordinate
+        )
+        for pt in endSlice {
+            if let last = result.last, distanceMeters(from: last, to: pt) < 2 {
+                continue
+            }
+            result.append(pt)
         }
 
         return result
@@ -517,6 +694,75 @@ final class TransitTraceService: @unchecked Sendable {
         return sqrt(dLon * dLon + dLat * dLat)
     }
 
+    // MARK: - Détection de géométrie aberrante
+
+    func orderedWaypoints(
+        from: CLLocationCoordinate2D,
+        to: CLLocationCoordinate2D,
+        intermediates: [CLLocationCoordinate2D]
+    ) -> [CLLocationCoordinate2D] {
+        var raw = [from]
+        raw.append(contentsOf: intermediates)
+        raw.append(to)
+
+        var deduplicated: [CLLocationCoordinate2D] = []
+        deduplicated.reserveCapacity(raw.count)
+        for pt in raw {
+            if let last = deduplicated.last, distanceMeters(from: last, to: pt) < 5.0 {
+                continue
+            }
+            deduplicated.append(pt)
+        }
+        return deduplicated
+    }
+
+    func isGeometryAberrant(
+        _ coordinates: [CLLocationCoordinate2D],
+        from: CLLocationCoordinate2D,
+        to: CLLocationCoordinate2D,
+        intermediates: [CLLocationCoordinate2D]
+    ) -> Bool {
+        guard coordinates.count >= 2 else { return false }
+
+        let waypoints = orderedWaypoints(from: from, to: to, intermediates: intermediates)
+        guard waypoints.count >= 2 else { return false }
+
+        var polylineLength: Double = 0
+        for i in 0..<(coordinates.count - 1) {
+            polylineLength += distanceMeters(from: coordinates[i], to: coordinates[i + 1])
+        }
+
+        var stopsLength: Double = 0
+        var maxInterStopDist: Double = 500.0
+        for i in 0..<(waypoints.count - 1) {
+            let d = distanceMeters(from: waypoints[i], to: waypoints[i + 1])
+            stopsLength += d
+            if d > maxInterStopDist {
+                maxInterStopDist = d
+            }
+        }
+
+        if stopsLength > 200.0 && polylineLength > max(stopsLength * 2.2, stopsLength + 1500.0) {
+            return true
+        }
+
+        let offCorridorLimit = max(1800.0, maxInterStopDist * 1.25)
+        for pt in coordinates {
+            var minDist = Double.infinity
+            for wp in waypoints {
+                let d = distanceMeters(from: pt, to: wp)
+                if d < minDist {
+                    minDist = d
+                }
+            }
+            if minDist > offCorridorLimit {
+                return true
+            }
+        }
+
+        return false
+    }
+
     // MARK: - Enrichissement de Voyage (Itinéraire)
 
     func enrichJourney(_ journey: Journey) -> Journey {
@@ -536,7 +782,17 @@ final class TransitTraceService: @unchecked Sendable {
 
             let lineCode = display.code ?? display.label ?? ""
             let intermediates = section.stop_date_times?.compactMap { $0.stop_point.coordinate } ?? []
-            let existingCoordsCount = section.geojson?.coordinates?.count ?? 0
+            let existingCoords: [CLLocationCoordinate2D] = (section.geojson?.coordinates ?? []).compactMap { pt in
+                guard pt.count >= 2 else { return nil }
+                return CLLocationCoordinate2D(latitude: pt[1], longitude: pt[0])
+            }
+            let existingCoordsCount = existingCoords.count
+            let isAberrant = isGeometryAberrant(
+                existingCoords,
+                from: fromCoord,
+                to: toCoord,
+                intermediates: intermediates
+            )
 
             // Vérifier si cette ligne ferrée est connue dans traces-du-reseau-ferre-idf
             if let trackCoords = getPreciseCoordinates(
@@ -546,22 +802,43 @@ final class TransitTraceService: @unchecked Sendable {
                 from: fromCoord,
                 to: toCoord,
                 intermediates: intermediates
-            ) {
+            ), !isGeometryAberrant(trackCoords, from: fromCoord, to: toCoord, intermediates: intermediates) {
                 // Enrichir si:
-                // 1. Coordonnées actuelles <= 2 (ex: ligne R, N, J où Navitia ne donne que départ et arrivée)
-                // 2. Ou coordonnées actuelles <= arrêts + 2 (segments droits entre gares)
-                // 3. Ou le tracé ferré officiel possède une résolution nettement supérieure
-                let shouldReplace = existingCoordsCount <= max(2, intermediates.count + 2) ||
+                // 1. Le tracé reçu de l'API est aberrant (boucle/détour hors corridor)
+                // 2. Coordonnées actuelles <= 2 (ex: ligne R, N, J où Navitia ne donne que départ et arrivée)
+                // 3. Ou coordonnées actuelles <= arrêts + 2 (segments droits entre gares)
+                // 4. Ou le tracé ferré officiel possède une résolution nettement supérieure
+                let shouldReplace = isAberrant ||
+                                    existingCoordsCount <= max(2, intermediates.count + 2) ||
                                     trackCoords.count > (existingCoordsCount * 2)
 
-                if shouldReplace && trackCoords.count > 2 {
+                if shouldReplace && trackCoords.count >= 2 {
                     let coordArrays = trackCoords.map { [$0.longitude, $0.latitude] }
                     let enrichedGeoJSON = GeoJSON(type: "LineString", coordinates: coordArrays)
                     var updatedSection = section
                     updatedSection.geojson = enrichedGeoJSON
                     enrichedSections.append(updatedSection)
                     didEnrich = true
-                    print("🚆 [TransitTraceService] Section \(lineCode) enrichie avec \(trackCoords.count) points de tracé précis (auparavant: \(existingCoordsCount))")
+                    if isAberrant {
+                        print("⚠️ [TransitTraceService] Tracé aberrant remplacé pour \(lineCode) (\(existingCoordsCount) pts -> \(trackCoords.count) pts)")
+                    } else {
+                        print("🚆 [TransitTraceService] Section \(lineCode) enrichie avec \(trackCoords.count) points de tracé précis (auparavant: \(existingCoordsCount))")
+                    }
+                    continue
+                }
+            } else if isAberrant {
+                let fallbackWaypoints = orderedWaypoints(
+                    from: fromCoord,
+                    to: toCoord,
+                    intermediates: intermediates
+                )
+                if fallbackWaypoints.count >= 2 {
+                    let coordArrays = fallbackWaypoints.map { [$0.longitude, $0.latitude] }
+                    var updatedSection = section
+                    updatedSection.geojson = GeoJSON(type: "LineString", coordinates: coordArrays)
+                    enrichedSections.append(updatedSection)
+                    didEnrich = true
+                    print("⚠️ [TransitTraceService] Tracé aberrant remplacé par les arrêts ordonnés pour \(lineCode) (\(existingCoordsCount) pts -> \(fallbackWaypoints.count) pts)")
                     continue
                 }
             }

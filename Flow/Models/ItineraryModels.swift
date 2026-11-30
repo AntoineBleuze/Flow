@@ -91,8 +91,19 @@ struct Journey: Codable, Identifiable {
     var usesGrandParisExpress: Bool {
         guard let sections = sections else { return false }
         return sections.contains { section in
-            section.type == "public_transport" &&
-            ["15", "16", "17", "18"].contains(section.display_informations?.code ?? "")
+            guard section.type == "public_transport", let info = section.display_informations else {
+                return false
+            }
+            let rawCode = (info.code ?? info.label ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .uppercased()
+            let normalizedCode = rawCode.hasPrefix("M") ? String(rawCode.dropFirst()) : rawCode
+            guard ["15", "16", "17", "18"].contains(normalizedCode) else {
+                return false
+            }
+            let modeStr = (info.commercial_mode ?? info.physical_mode ?? "").lowercased()
+            let networkStr = (info.network ?? "").lowercased()
+            return modeStr.contains("metro") || modeStr.contains("métro") || modeStr.contains("subway") || networkStr.contains("grand paris")
         }
     }
 
@@ -315,7 +326,7 @@ extension Journey {
 extension DisplayInformation {
     var transportType: TransportType {
         let mode = (commercial_mode ?? physical_mode ?? "").lowercased()
-        if mode.contains("metro") || mode.contains("subway") {
+        if mode.contains("metro") || mode.contains("métro") || mode.contains("subway") {
             return .metro
         } else if mode.contains("rer") {
             return .rer

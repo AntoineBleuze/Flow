@@ -41,6 +41,8 @@ class NavigationCoordinator: ObservableObject {
     @Published var aiSheetDetent: PresentationDetent = .large
     @Published var showAccountSheet: Bool = false
     @Published var focusedSectionId: String? = nil
+    @Published var incomingPlannedItinerary: PlannedItineraryPayload? = nil
+    @Published var itineraryToSendToPhone: PlannedItineraryPayload? = nil
     
     func recenterMap() {
         switch userTrackingMode {
@@ -58,6 +60,20 @@ class NavigationCoordinator: ObservableObject {
     
     func switchToExplore() {
         selectedTab = "Explore"
+    }
+
+    func openPlannedItinerary(_ payload: PlannedItineraryPayload) {
+        showAIAssistant = false
+        showAccountSheet = false
+        selectedTab = "Explore"
+        selectedStation = nil
+        focusedLinePreview = nil
+        previewJourney = nil
+        isAIPreviewActive = false
+        if exploreSheetDetent == Self.collapsedSheetDetent {
+            exploreSheetDetent = .medium
+        }
+        incomingPlannedItinerary = payload
     }
     
     /// Affiche la ligne complète et tous ses arrêts sur la carte Explore

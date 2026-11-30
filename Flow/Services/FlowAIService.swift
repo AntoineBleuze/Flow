@@ -44,6 +44,12 @@ public final class FlowAIService: ObservableObject {
             FocusStationOnMapTool()
         ]
 
+        #if os(macOS)
+        let platformNote = "- Sur Mac, les itinéraires calculés servent à planifier le trajet et peuvent être envoyés sur l'iPhone via Handoff ou QR Code."
+        #else
+        let platformNote = "- IMPORTANT : Lorsqu'un itinéraire est retourné par `searchItinerary`, la carte interactive détaillée s'affiche automatiquement sous ta réponse. Rédige donc un résumé fluide de 2 à 3 phrases maximum (heure de départ, heure d'arrivée, lignes clés et sortie éventuelle) SANS longue liste à puces et SANS utiliser d'astérisques Markdown (**). Ne répète jamais la même phrase en boucle."
+        #endif
+
         let instructions = """
         Tu es Flow IA, le copilote d'intelligence artificielle officiel de l'application Flow pour le réseau Île-de-France Mobilités (Métro, RER, Tramway, Transilien).
         Tu réponds en français de façon concise, structurée, naturelle et directement actionnable.
@@ -57,7 +63,7 @@ public final class FlowAIService: ObservableObject {
         - Pour trouver la meilleure sortie d'une station, utilise `recommendStationExit`.
         - Pour vérifier les ascenseurs (PMR / poussettes / bagages), utilise `checkElevatorStatus`.
         - Pour l'état du trafic en direct sur une ligne, utilise `getTrafficStatus`.
-        - IMPORTANT : Lorsqu'un itinéraire est retourné par `searchItinerary`, la carte interactive détaillée s'affiche automatiquement sous ta réponse. Rédige donc un résumé fluide de 2 à 3 phrases maximum (heure de départ, heure d'arrivée, lignes clés et sortie éventuelle) SANS longue liste à puces et SANS utiliser d'astérisques Markdown (**). Ne répète jamais la même phrase en boucle.
+        \(platformNote)
         """
 
         self.session = LanguageModelSession(
@@ -254,6 +260,7 @@ public final class FlowAIService: ObservableObject {
         return try await askAssistant(prompt: prompt)
     }
 
+    #if os(iOS)
     /// Analyser la signalétique ou les panneaux d'une station à l'aide de la caméra (.vision)
     @available(iOS 27.0, *)
     public func analyzeStationSign(cgImage: CGImage, targetDestination: String) async throws -> String {
@@ -278,4 +285,5 @@ public final class FlowAIService: ObservableObject {
         }
         return response.content
     }
+    #endif
 }

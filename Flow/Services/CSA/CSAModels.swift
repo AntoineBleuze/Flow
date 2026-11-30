@@ -180,7 +180,7 @@ struct CSAJourney: Sendable, Equatable {
     let steps: [CSAJourneyStep]
 
     /// Durée effective du trajet entre le départ réel et l'arrivée ($T_{\text{total}}$).
-    var totalDurationSeconds: Int32 {
+    nonisolated var totalDurationSeconds: Int32 {
         arrivalTime - departureTime
     }
 
@@ -190,7 +190,7 @@ struct CSAJourney: Sendable, Equatable {
     }
 
     /// Liste des tronçons ferrés/véhicules empruntés.
-    var rideLegs: [CSARideLeg] {
+    nonisolated var rideLegs: [CSARideLeg] {
         steps.compactMap { step in
             if case .ride(let leg) = step { return leg }
             return nil
@@ -198,7 +198,7 @@ struct CSAJourney: Sendable, Equatable {
     }
 
     /// Nombre de correspondances entre véhicules ($N_{\text{corr}}$).
-    var transferCount: Int {
+    nonisolated var transferCount: Int {
         max(0, rideLegs.count - 1)
     }
 

@@ -2,6 +2,12 @@ import Combine
 import Foundation
 import SwiftUI
 import UserNotifications
+#if canImport(AppKit)
+import AppKit
+#endif
+#if canImport(UIKit)
+import UIKit
+#endif
 
 @MainActor
 final class TrafficWatchlistService: ObservableObject {
@@ -76,6 +82,7 @@ final class TrafficWatchlistService: ObservableObject {
         guard !watchedLineKeys.isEmpty else { return }
 
         var didUpdateNotifiedIds = false
+        var pendingNotifications: [(line: TransportLine, info: TrafficInfo)] = []
 
         for line in updatedLines {
             let lineKey = key(for: line)
@@ -91,7 +98,7 @@ final class TrafficWatchlistService: ObservableObject {
             let newDisruptions = activeDisruptions.filter { !previouslyNotified.contains($0.id) }
 
             if let primaryDisruption = newDisruptions.sorted(by: { $0.severity < $1.severity }).first {
-                sendTrafficNotification(for: line, info: primaryDisruption)
+                pendingNotifications.append((line: line, info: primaryDisruption))
                 notifiedDisruptionIds[lineKey] = previouslyNotified.union(activeIds)
                 didUpdateNotifiedIds = true
             } else if activeIds.isEmpty && !previouslyNotified.isEmpty {
@@ -99,6 +106,16 @@ final class TrafficWatchlistService: ObservableObject {
                 notifiedDisruptionIds[lineKey] = []
                 didUpdateNotifiedIds = true
             }
+        }
+
+        // Anti-rafale : prioriser les incidents les plus graves, limiter à 3 alertes par cycle et échelonner les délais
+        let prioritized = pendingNotifications
+            .sorted { $0.info.severity < $1.info.severity }
+            .prefix(3)
+
+        for (index, item) in prioritized.enumerated() {
+            let staggeredDelay = 0.5 + Double(index) * 1.0
+            sendTrafficNotification(for: item.line, info: item.info, delaySeconds: staggeredDelay)
         }
 
         if didUpdateNotifiedIds {
@@ -379,7 +396,18 @@ final class TrafficWatchlistService: ObservableObject {
     private func renderLineLogoPNG(for line: TransportLine) -> Data? {
         let renderer = ImageRenderer(content: LineIcon(line: line, size: 40))
         renderer.scale = 3.0
+        #if canImport(UIKit)
         return renderer.uiImage?.pngData()
+        #elseif canImport(AppKit)
+        guard let nsImage = renderer.nsImage,
+              let tiff = nsImage.tiffRepresentation,
+              let rep = NSBitmapImageRep(data: tiff) else {
+            return nil
+        }
+        return rep.representation(using: .png, properties: [:])
+        #else
+        return nil
+        #endif
     }
 
     private func hexForSeverity(_ status: LineStatus) -> String {

@@ -204,6 +204,7 @@ final class UserPreferencesManager: ObservableObject {
         static let simulateGPE = "simulateGPE"
         static let hapticsEnabled = "pref_hapticsEnabled"
         static let skipLoadingAnimation = "pref_skipLoadingAnimation"
+        static let useLocalCSARouter = "pref_useLocalCSARouter"
         static let useFlowServer = "pref_useFlowServer"
         static let handedness = "pref_handedness"
 
@@ -220,6 +221,7 @@ final class UserPreferencesManager: ObservableObject {
                 simulateGPE,
                 hapticsEnabled,
                 skipLoadingAnimation,
+                useLocalCSARouter,
                 useFlowServer,
                 handedness
             ]
@@ -307,6 +309,14 @@ final class UserPreferencesManager: ObservableObject {
         }
     }
 
+    @Published var useLocalCSARouter: Bool {
+        didSet {
+            guard !isBatchUpdating else { return }
+            defaults.set(useLocalCSARouter, forKey: Keys.useLocalCSARouter)
+            LocalCSARoutingService.shared.isEnabled = useLocalCSARouter
+        }
+    }
+
     @Published var useFlowServer: Bool {
         didSet {
             guard !isBatchUpdating else { return }
@@ -359,6 +369,12 @@ final class UserPreferencesManager: ObservableObject {
         }
 
         self.skipLoadingAnimation = sharedDefaults.bool(forKey: Keys.skipLoadingAnimation)
+
+        if sharedDefaults.object(forKey: Keys.useLocalCSARouter) != nil {
+            self.useLocalCSARouter = sharedDefaults.bool(forKey: Keys.useLocalCSARouter)
+        } else {
+            self.useLocalCSARouter = true
+        }
 
         if sharedDefaults.object(forKey: Keys.useFlowServer) != nil {
             self.useFlowServer = sharedDefaults.bool(forKey: Keys.useFlowServer)
@@ -436,10 +452,12 @@ final class UserPreferencesManager: ObservableObject {
         simulateGPE = false
         hapticsEnabled = true
         skipLoadingAnimation = false
+        useLocalCSARouter = true
         useFlowServer = true
         handedness = .right
         isBatchUpdating = false
 
+        LocalCSARoutingService.shared.isEnabled = true
         FlowServerService.shared.isEnabled = true
         FlowServerService.shared.connectWebSocket()
     }

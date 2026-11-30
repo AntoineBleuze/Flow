@@ -759,7 +759,7 @@ class NavigationManager: NSObject, ObservableObject {
             let lineName = section.display_informations?.label ?? "Ligne"
             let direction = section.display_informations?.direction ?? ""
             updateActivity(
-                instruction: "Prendre \(lineName) vers \(direction)",
+                instruction: "Prendre la ligne \(lineName)",
                 nextDepartures: self.nextDepartures,
                 lineName: lineName,
                 direction: direction,
@@ -779,11 +779,12 @@ class NavigationManager: NSObject, ObservableObject {
             
             updateActivity(
                 instruction: "Prochain : \(nextStopName)",
-                nextDepartures: ["ETA: \(eta)"],
+                nextDepartures: [],
                 lineName: section.display_informations?.label,
                 direction: section.display_informations?.direction,
                 lineColor: section.display_informations?.color,
-                textColor: section.display_informations?.text_color
+                textColor: section.display_informations?.text_color,
+                remainingTime: eta == "--" ? nil : eta
             )
             
             DispatchQueue.main.async {
@@ -1002,7 +1003,8 @@ class NavigationManager: NSObject, ObservableObject {
                         let destination = section.to?.name ?? "Arrêt suivant"
                         self.updateActivity(
                             instruction: "En direction de \(destination)",
-                            nextDepartures: ["ETA: \(eta)"]
+                            nextDepartures: [],
+                            remainingTime: eta == "--" ? nil : eta
                         )
                     } else if bestLegIndex == self.currentLegIndex {
                         // If device is unlocked, update in real-time as progress moves!
@@ -1013,7 +1015,8 @@ class NavigationManager: NSObject, ObservableObject {
                             let destination = section.to?.name ?? "Arrêt suivant"
                             self.updateActivity(
                                 instruction: "En direction de \(destination)",
-                                nextDepartures: ["ETA: \(eta)"]
+                                nextDepartures: [],
+                                remainingTime: eta == "--" ? nil : eta
                             )
                         }
                     }
@@ -1035,7 +1038,8 @@ class NavigationManager: NSObject, ObservableObject {
                         let destination = section.to?.name ?? "Arrêt suivant"
                         self.updateActivity(
                             instruction: "En direction de \(destination)",
-                            nextDepartures: ["ETA: \(eta)"]
+                            nextDepartures: [],
+                            remainingTime: eta == "--" ? nil : eta
                         )
                     } else if estimation.legIndex == self.currentLegIndex {
                         let oldProgress = self.progress
@@ -1049,7 +1053,8 @@ class NavigationManager: NSObject, ObservableObject {
                             let destination = section.to?.name ?? "Arrêt suivant"
                             self.updateActivity(
                                 instruction: "En direction de \(destination)",
-                                nextDepartures: ["ETA: \(eta)"]
+                                nextDepartures: [],
+                                remainingTime: eta == "--" ? nil : eta
                             )
                         }
                     }
@@ -1195,7 +1200,7 @@ class NavigationManager: NSObject, ObservableObject {
             if case .walkingToStation(let station, _) = self.state {
                 instruction = "Aller à \(station.name ?? "")"
             } else if case .waitingAtStation = self.state {
-                instruction = "Prendre \(lineName) vers \(direction)"
+                instruction = "Prendre la ligne \(lineName)"
             }
 
             self.updateActivity(
@@ -1308,7 +1313,8 @@ class NavigationManager: NSObject, ObservableObject {
 
     private func updateActivity(
         instruction: String, nextDepartures: [String], lineName: String? = nil,
-        direction: String? = nil, lineColor: String? = nil, textColor: String? = nil
+        direction: String? = nil, lineColor: String? = nil, textColor: String? = nil,
+        remainingTime: String? = nil
     ) {
         guard let activity = currentActivity else { return }
 
@@ -1352,7 +1358,7 @@ class NavigationManager: NSObject, ObservableObject {
             direction: activeDir,
             lineColor: activeColor,
             textColor: activeTxtColor,
-            remainingTime: nil,
+            remainingTime: remainingTime,
             progress: progress,
             stops: stopsList,
             currentLegIndex: legIdx
@@ -1391,7 +1397,7 @@ class NavigationManager: NSObject, ObservableObject {
             let lineName = section.display_informations?.label ?? "Ligne"
             let direction = section.display_informations?.direction ?? ""
             updateActivity(
-                instruction: "Prendre \(lineName) vers \(direction)",
+                instruction: "Prendre la ligne \(lineName)",
                 nextDepartures: self.nextDepartures,
                 lineName: lineName,
                 direction: direction,
@@ -1409,11 +1415,12 @@ class NavigationManager: NSObject, ObservableObject {
             }
             updateActivity(
                 instruction: "Prochain : \(nextStopName)",
-                nextDepartures: ["ETA: \(eta)"],
+                nextDepartures: [],
                 lineName: section.display_informations?.label,
                 direction: section.display_informations?.direction,
                 lineColor: section.display_informations?.color,
-                textColor: section.display_informations?.text_color
+                textColor: section.display_informations?.text_color,
+                remainingTime: eta == "--" ? nil : eta
             )
             
         case .walkingToDestination(let destination):
@@ -1430,7 +1437,8 @@ class NavigationManager: NSObject, ObservableObject {
     private func startActivity() {}
     private func updateActivity(
         instruction: String, nextDepartures: [String], lineName: String? = nil,
-        direction: String? = nil, lineColor: String? = nil, textColor: String? = nil
+        direction: String? = nil, lineColor: String? = nil, textColor: String? = nil,
+        remainingTime: String? = nil
     ) {}
     private func endActivity() {}
     private func forceLiveActivityUpdate() {}

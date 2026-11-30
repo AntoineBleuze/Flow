@@ -148,7 +148,7 @@ struct GeneralizedCostScorer: Sendable, Equatable {
         return false
     }
 
-    private static func isPreferred(_ lhs: ScoredJourney, over rhs: ScoredJourney) -> Bool {
+    nonisolated private static func isPreferred(_ lhs: ScoredJourney, over rhs: ScoredJourney) -> Bool {
         if abs(lhs.score - rhs.score) > 1e-6 {
             return lhs.score < rhs.score
         }
