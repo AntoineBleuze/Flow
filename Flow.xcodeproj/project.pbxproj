@@ -7,7 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
-		6E11040C30B11402007AE5B2 /* FlowNotificationContent.appex in Embed ExtensionKit Extensions */ = {isa = PBXBuildFile; fileRef = 6E11040530B11402007AE5B2 /* FlowNotificationContent.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		6E11040C30B11402007AE5B2 /* FlowNotificationContent.appex in Embed ExtensionKit Extensions */ = {isa = PBXBuildFile; fileRef = 6E11040530B11402007AE5B2 /* FlowNotificationContent.appex */; platformFilter = ios; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		6E1327DD2ED25FAE00A28845 /* WidgetKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 6E1327DC2ED25FAD00A28845 /* WidgetKit.framework */; };
 		6E1327DF2ED25FAE00A28845 /* SwiftUI.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 6E1327DE2ED25FAE00A28845 /* SwiftUI.framework */; };
 		6E1327F02ED25FB100A28845 /* FlowWidgetsExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 6E1327DA2ED25FAD00A28845 /* FlowWidgetsExtension.appex */; platformFilter = ios; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
@@ -402,6 +402,7 @@
 /* Begin PBXTargetDependency section */
 		6E11040B30B11402007AE5B2 /* PBXTargetDependency */ = {
 			isa = PBXTargetDependency;
+			platformFilter = ios;
 			target = 6E11040430B11402007AE5B2 /* FlowNotificationContent */;
 			targetProxy = 6E11040A30B11402007AE5B2 /* PBXContainerItemProxy */;
 		};

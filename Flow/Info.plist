@@ -2,22 +2,34 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>BGTaskSchedulerPermittedIdentifiers</key>
+	<array>
+		<string>com.antoinebleuze.flow.trafficRefresh</string>
+	</array>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>com.antoinebleuze.flow</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>flow</string>
+			</array>
+		</dict>
+	</array>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsArbitraryLoads</key>
 		<true/>
 	</dict>
+	<key>NSUserActivityTypes</key>
+	<array>
+		<string>com.antoinebleuze.flow.planItinerary</string>
+	</array>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>location</string>
+		<string>fetch</string>
 	</array>
-	<key>NSSupportsLiveActivities</key>
-	<true/>
-	<key>NSSupportsLiveActivitiesFrequentUpdates</key>
-	<true/>
-	<key>NSSpeechRecognitionUsageDescription</key>
-	<string>Flow utilise la reconnaissance vocale pour comprendre vos demandes d'itinéraires et commandes de transport.</string>
-	<key>NSMicrophoneUsageDescription</key>
-	<string>Flow a besoin de votre microphone pour la recherche vocale de trajets.</string>
 </dict>
 </plist>

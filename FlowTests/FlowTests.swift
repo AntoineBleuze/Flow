@@ -499,3 +499,201 @@ struct FlowPerformanceAuditTests {
         #expect(elapsed < .milliseconds(50))
     }
 }
+
+struct TransitTraceAberrantGeometryTests {
+    private let dupleix = CLLocationCoordinate2D(latitude: 48.850447, longitude: 2.293636)
+    private let etoile = CLLocationCoordinate2D(latitude: 48.873711, longitude: 2.294752)
+    private let metro6Intermediates: [CLLocationCoordinate2D] = [
+        CLLocationCoordinate2D(latitude: 48.853925, longitude: 2.289401), // Bir-Hakeim
+        CLLocationCoordinate2D(latitude: 48.857515, longitude: 2.285839), // Passy
+        CLLocationCoordinate2D(latitude: 48.863479, longitude: 2.287516), // Trocadéro
+        CLLocationCoordinate2D(latitude: 48.866848, longitude: 2.290033), // Boissière
+        CLLocationCoordinate2D(latitude: 48.871274, longitude: 2.293299)  // Kléber
+    ]
+
+    @Test("Détecte une géométrie aberrante Métro 6 passant par Sacré-Cœur et Nation")
+    func detectsAberrantMetro6Detour() {
+        let aberrantCoords: [CLLocationCoordinate2D] = [
+            dupleix,
+            CLLocationCoordinate2D(latitude: 48.8867, longitude: 2.3431), // Sacré-Cœur
+            CLLocationCoordinate2D(latitude: 48.8484, longitude: 2.3959), // Nation
+            etoile
+        ]
+
+        #expect(
+            TransitTraceService.shared.isGeometryAberrant(
+                aberrantCoords,
+                from: dupleix,
+                to: etoile,
+                intermediates: metro6Intermediates
+            ) == true
+        )
+    }
+
+    @Test("Accepte un tracé normal de la ligne 6 entre Dupleix et Étoile")
+    func acceptsNormalMetro6Geometry() {
+        let normalCoords = [dupleix] + metro6Intermediates + [etoile]
+
+        #expect(
+            TransitTraceService.shared.isGeometryAberrant(
+                normalCoords,
+                from: dupleix,
+                to: etoile,
+                intermediates: metro6Intermediates
+            ) == false
+        )
+    }
+
+    @Test("Accepte un long tronçon RER express avec courbe réaliste sans faux positif")
+    func acceptsLongExpressRERLegWithRealisticCurve() {
+        let gareDeLyon = CLLocationCoordinate2D(latitude: 48.8443, longitude: 2.3744)
+        let vertDeMaisons = CLLocationCoordinate2D(latitude: 48.7888, longitude: 2.4316)
+        let realisticCurve: [CLLocationCoordinate2D] = [
+            gareDeLyon,
+            CLLocationCoordinate2D(latitude: 48.8320, longitude: 2.3870),
+            CLLocationCoordinate2D(latitude: 48.8180, longitude: 2.4040),
+            CLLocationCoordinate2D(latitude: 48.8030, longitude: 2.4190),
+            vertDeMaisons
+        ]
+
+        #expect(
+            TransitTraceService.shared.isGeometryAberrant(
+                realisticCurve,
+                from: gareDeLyon,
+                to: vertDeMaisons,
+                intermediates: []
+            ) == false
+        )
+    }
+
+    @Test("enrichJourney remplace un GeoJSON Métro 6 aberrant de 300+ points")
+    func enrichJourneyReplacesAberrantMetro6GeoJSON() {
+        var aberrantGeoCoords: [[Double]] = [[dupleix.longitude, dupleix.latitude]]
+        // Simuler ~305 points effectuant une boucle par Montmartre et Nation
+        for i in 1...150 {
+            let t = Double(i) / 150.0
+            let lat = dupleix.latitude + (48.8867 - dupleix.latitude) * t
+            let lon = dupleix.longitude + (2.3431 - dupleix.longitude) * t
+            aberrantGeoCoords.append([lon, lat])
+        }
+        for i in 1...150 {
+            let t = Double(i) / 150.0
+            let lat = 48.8867 + (48.8484 - 48.8867) * t
+            let lon = 2.3431 + (2.3959 - 2.3431) * t
+            aberrantGeoCoords.append([lon, lat])
+        }
+        aberrantGeoCoords.append([etoile.longitude, etoile.latitude])
+
+        let allStopPoints: [(String, CLLocationCoordinate2D)] = [
+            ("Dupleix", dupleix),
+            ("Bir-Hakeim", metro6Intermediates[0]),
+            ("Passy", metro6Intermediates[1]),
+            ("Trocadéro", metro6Intermediates[2]),
+            ("Boissière", metro6Intermediates[3]),
+            ("Kléber", metro6Intermediates[4]),
+            ("Charles de Gaulle - Étoile", etoile)
+        ]
+
+        let stopDateTimes = allStopPoints.map { name, coord in
+            ItineraryStopDateTime(
+                stop_point: ItineraryPlace.StopPoint(
+                    name: name,
+                    id: nil,
+                    coord: ItineraryCoord(lat: String(coord.latitude), lon: String(coord.longitude))
+                ),
+                arrival_date_time: "20261127T085000",
+                departure_date_time: "20261127T085000"
+            )
+        }
+
+        let section = ItinerarySection(
+            id: "metro_6_test",
+            type: "public_transport",
+            mode: nil,
+            duration: 480,
+            from: ItineraryPlace(
+                name: "Dupleix",
+                id: "stop_area:IDFM:71000",
+                coord: ItineraryCoord(lat: String(dupleix.latitude), lon: String(dupleix.longitude)),
+                stop_point: nil
+            ),
+            to: ItineraryPlace(
+                name: "Charles de Gaulle - Étoile",
+                id: "stop_area:IDFM:71200",
+                coord: ItineraryCoord(lat: String(etoile.latitude), lon: String(etoile.longitude)),
+                stop_point: nil
+            ),
+            display_informations: DisplayInformation(
+                code: "6",
+                label: "6",
+                commercial_mode: "Métro",
+                physical_mode: "Metro"
+            ),
+            geojson: GeoJSON(type: "LineString", coordinates: aberrantGeoCoords),
+            stop_date_times: stopDateTimes
+        )
+
+        let journey = Journey(sections: [section])
+        let enriched = TransitTraceService.shared.enrichJourney(journey)
+        let coords = enriched.sections?.first?.geojson?.coordinates ?? []
+
+        #expect(coords.count >= 2)
+        #expect((coords.map { $0[1] }.max() ?? 90.0) <= 48.876)
+    }
+
+    @Test("LocalCSARoutingService calcule Sextius Michel -> Le Vert de Maisons sans géométrie aberrante")
+    func localCSARoutingServiceSextiusToVertDeMaisons() {
+        let from = CLLocationCoordinate2D(latitude: 48.8507, longitude: 2.2923)
+        let destStation = MapStation(
+            id: "stop_area:IDFM:vert_de_maisons",
+            name: "Le Vert de Maisons",
+            coordinate: CLLocationCoordinate2D(latitude: 48.7888, longitude: 2.4316),
+            platforms: [],
+            isHub: false,
+            mainType: .rer,
+            lines: [StationLine(name: "D", type: .rer)],
+            city: "Alfortville"
+        )
+
+        var components = DateComponents()
+        components.year = 2026
+        components.month = 11
+        components.day = 27
+        components.hour = 8
+        components.minute = 40
+        components.second = 0
+        components.timeZone = TimeZone(identifier: "Europe/Paris")
+        let departureDate = Calendar(identifier: .gregorian).date(from: components) ?? Date()
+
+        let journeys = LocalCSARoutingService.shared.searchItinerary(
+            from: from,
+            to: destStation,
+            date: departureDate
+        )
+
+        #expect(!journeys.isEmpty)
+        for journey in journeys {
+            let sections = journey.sections ?? []
+            let transitSections = sections.filter { $0.type == "public_transport" }
+            #expect(!transitSections.isEmpty)
+
+            for section in transitSections {
+                let coords = (section.geojson?.coordinates ?? []).compactMap { pt -> CLLocationCoordinate2D? in
+                    guard pt.count >= 2 else { return nil }
+                    return CLLocationCoordinate2D(latitude: pt[1], longitude: pt[0])
+                }
+                if let f = section.from?.coordinate, let t = section.to?.coordinate {
+                    let intermediates = section.stop_date_times?.compactMap { $0.stop_point.coordinate } ?? []
+                    #expect(
+                        TransitTraceService.shared.isGeometryAberrant(
+                            coords,
+                            from: f,
+                            to: t,
+                            intermediates: intermediates
+                        ) == false
+                    )
+                }
+            }
+        }
+    }
+}
