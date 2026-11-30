@@ -1,5 +1,6 @@
 mod elevators;
 mod itinerary;
+mod passkey;
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -10,9 +11,9 @@ use axum::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         Path as AxumPath, Query, State,
     },
-    http::{header, StatusCode},
-    response::IntoResponse,
-    routing::get,
+    http::{header, HeaderMap, StatusCode},
+    response::{Html, IntoResponse},
+    routing::{get, post},
     Json, Router,
 };
 use chrono::{Duration as ChronoDuration, Utc};
@@ -39,9 +40,12 @@ use tokio::sync::{broadcast, mpsc, Mutex, Notify, RwLock, Semaphore};
 use tower_http::cors::CorsLayer;
 
 const NAVITIA_BASE: &str = "https://prim.iledefrance-mobilites.fr/marketplace/v2/navitia";
-const TRAFFIC_REFRESH_INTERVAL_SECS: u64 = 30;
-const ACTIVE_REFRESH_INTERVAL_SECS: u64 = 20;
-const GLOBAL_RAIL_INTERVAL_SECS: u64 = 30;
+const SCREEN_MESSAGES_URL: &str =
+    "https://prim.iledefrance-mobilites.fr/marketplace/general-message?LineRef=ALL";
+const TRAFFIC_REFRESH_INTERVAL_SECS: u64 = 16;
+const ACTIVE_REFRESH_INTERVAL_SECS: u64 = 15;
+const GLOBAL_RAIL_INTERVAL_SECS: u64 = 20;
+const SCREEN_MESSAGES_INTERVAL_SECS: u64 = 30;
 const ELEVATORS_REFRESH_INTERVAL_SECS: u64 = 8 * 60 * 60;
 const CACHE_SAVE_INTERVAL_SECS: u64 = 10 * 60;
 const MAX_CONCURRENT_REQUESTS: usize = 6;
@@ -77,12 +81,60 @@ struct TrafficCache {
     last_full_update: Option<String>,
 }
 
+#[derive(Default)]
+struct ScreenMessagesCache {
+    messages: Vec<Value>,
+    serialized_rest: Option<Bytes>,
+    timestamp: u64,
+    last_update: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+struct RuntimeConfig {
+    traffic_refresh_secs: u64,
+    global_rail_interval_secs: u64,
+    active_refresh_secs: u64,
+    elevators_refresh_hours: u64,
+    screen_messages_interval_secs: u64,
+    traffic_enabled: bool,
+    global_rail_enabled: bool,
+    screen_messages_enabled: bool,
+}
+
+impl Default for RuntimeConfig {
+    fn default() -> Self {
+        Self {
+            traffic_refresh_secs: TRAFFIC_REFRESH_INTERVAL_SECS,
+            global_rail_interval_secs: GLOBAL_RAIL_INTERVAL_SECS,
+            active_refresh_secs: ACTIVE_REFRESH_INTERVAL_SECS,
+            elevators_refresh_hours: ELEVATORS_REFRESH_INTERVAL_SECS / 3600,
+            screen_messages_interval_secs: SCREEN_MESSAGES_INTERVAL_SECS,
+            traffic_enabled: true,
+            global_rail_enabled: true,
+            screen_messages_enabled: true,
+        }
+    }
+}
+
 struct AppState {
     http: Client,
     api_key: String,
+    admin_key: Option<String>,
+    rp_id: String,
+    rp_origin: String,
+    passkeys: RwLock<Vec<passkey::StoredPasskey>>,
+    passkeys_file: PathBuf,
+    pending_challenges: Mutex<HashMap<String, u64>>,
+    admin_sessions: RwLock<HashMap<String, u64>>,
+    config: RwLock<RuntimeConfig>,
+    config_notify: Notify,
+    config_file: PathBuf,
     navitia_sem: Arc<Semaphore>,
     traffic: RwLock<TrafficCache>,
+    screen_messages: RwLock<ScreenMessagesCache>,
     is_refreshing_traffic: AtomicBool,
+    is_refreshing_screens: AtomicBool,
     departures: RwLock<HashMap<String, DepartureCacheEntry>>,
     in_flight_stops: Mutex<HashMap<String, Arc<Notify>>>,
     active_stop_counts: Mutex<HashMap<String, usize>>,
@@ -390,6 +442,120 @@ async fn auto_refresh(state: Arc<AppState>) {
 
     let _ = state.traffic_tx.send(push_payload);
     state.is_refreshing_traffic.store(false, Ordering::SeqCst);
+}
+
+fn extract_line_code_from_gm(item: &Value) -> Option<String> {
+    if let Some(lines) = item.pointer("/Content/LineRef").and_then(|v| v.as_array()) {
+        for l in lines {
+            if let Some(s) = l.get("value").and_then(|v| v.as_str()) {
+                if let Some(code) = s.split("::").nth(1) {
+                    return Some(code.trim_end_matches(':').to_string());
+                }
+            }
+        }
+    }
+    if let Some(id_str) = item.get("ItemIdentifier").and_then(|v| v.as_str()) {
+        for part in id_str.split('.') {
+            if part.starts_with('C') && part.len() == 6 && part[1..].chars().all(|c| c.is_ascii_digit()) {
+                return Some(part.to_string());
+            }
+        }
+    }
+    None
+}
+
+async fn refresh_screen_messages(state: Arc<AppState>) {
+    if state
+        .is_refreshing_screens
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+
+    let res = state
+        .http
+        .get(SCREEN_MESSAGES_URL)
+        .header("apiKey", &state.api_key)
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await;
+
+    match res {
+        Ok(resp) if resp.status().is_success() => {
+            if let Ok(json_val) = resp.json::<Value>().await {
+                let mut parsed = Vec::new();
+                if let Some(deliveries) = json_val
+                    .pointer("/Siri/ServiceDelivery/GeneralMessageDelivery")
+                    .and_then(|v| v.as_array())
+                {
+                    for del in deliveries {
+                        if let Some(infos) = del.get("InfoMessage").and_then(|v| v.as_array()) {
+                            for item in infos {
+                                let id = item
+                                    .pointer("/InfoMessageIdentifier/value")
+                                    .or_else(|| item.get("ItemIdentifier"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or_default();
+                                let channel = item
+                                    .pointer("/InfoChannelRef/value")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("Information");
+                                let text = item
+                                    .pointer("/Content/Message/0/MessageText/value")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or_default();
+                                if text.is_empty() {
+                                    continue;
+                                }
+                                let line_id = extract_line_code_from_gm(item);
+                                parsed.push(json!({
+                                    "id": id,
+                                    "lineId": line_id,
+                                    "channel": channel,
+                                    "recordedAt": item.get("RecordedAtTime"),
+                                    "validUntil": item.get("ValidUntilTime"),
+                                    "text": text,
+                                }));
+                            }
+                        }
+                    }
+                }
+                let count = parsed.len();
+                let now_iso = Utc::now().to_rfc3339();
+                let bytes = Bytes::from(
+                    serde_json::to_vec(&json!({
+                        "timestamp": now_iso,
+                        "count": count,
+                        "messages": &parsed,
+                    }))
+                    .unwrap_or_default(),
+                );
+                {
+                    let mut sc = state.screen_messages.write().await;
+                    sc.messages = parsed;
+                    sc.serialized_rest = Some(bytes);
+                    sc.timestamp = now_ms();
+                    sc.last_update = Some(now_iso);
+                }
+                state
+                    .log("INFO", &format!("📺 [Écrans] {} messages récupérés", count))
+                    .await;
+            }
+        }
+        Ok(resp) => {
+            state
+                .log("WARN", &format!("⚠️ [Écrans] HTTP {}", resp.status()))
+                .await;
+        }
+        Err(e) => {
+            state
+                .log("WARN", &format!("⚠️ [Écrans] Erreur réseau: {}", e))
+                .await;
+        }
+    }
+
+    state.is_refreshing_screens.store(false, Ordering::SeqCst);
 }
 
 // ============================================================
@@ -752,13 +918,14 @@ async fn refresh_active_stops(state: Arc<AppState>) {
     }
 
     let now = now_ms();
+    let active_ttl_ms = state.config.read().await.active_refresh_secs * 1000;
     let expired: Vec<String> = {
         let cache = state.departures.read().await;
         active_ids
             .into_iter()
             .filter(|id| match cache.get(id) {
                 None => true,
-                Some(c) => now.saturating_sub(c.timestamp) > 20_000 || c.source == "global",
+                Some(c) => now.saturating_sub(c.timestamp) > active_ttl_ms || c.source == "global",
             })
             .collect()
     };
@@ -1244,11 +1411,12 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
 
 async fn trigger_expired_stops(state: &Arc<AppState>, stop_ids: &[String]) {
     let now = now_ms();
+    let active_ttl_ms = state.config.read().await.active_refresh_secs * 1000;
     let cache = state.departures.read().await;
     for id in stop_ids {
         let expired = match cache.get(id) {
             None => true,
-            Some(c) => now.saturating_sub(c.timestamp) > 15_000 || c.source == "global",
+            Some(c) => now.saturating_sub(c.timestamp) > active_ttl_ms || c.source == "global",
         };
         if expired {
             let st = Arc::clone(state);
@@ -1271,6 +1439,7 @@ async fn get_logs(State(state): State<Arc<AppState>>) -> Json<Value> {
 
 async fn get_health(State(state): State<Arc<AppState>>) -> Json<Value> {
     let tc = state.traffic.read().await;
+    let cfg = state.config.read().await.clone();
     let cache_age = if tc.timestamp > 0 {
         format!("{}s", (now_ms().saturating_sub(tc.timestamp)) / 1000)
     } else {
@@ -1283,9 +1452,399 @@ async fn get_health(State(state): State<Arc<AppState>>) -> Json<Value> {
         "connectedClients": state.connected_clients.load(Ordering::SeqCst),
         "lastUpdate": tc.last_full_update.clone().unwrap_or_else(|| "pas encore".to_string()),
         "cacheAge": cache_age,
-        "trafficInterval": format!("{}s", TRAFFIC_REFRESH_INTERVAL_SECS),
-        "activeRefreshInterval": format!("{}s", ACTIVE_REFRESH_INTERVAL_SECS),
+        "trafficInterval": format!("{}s", cfg.traffic_refresh_secs),
+        "globalRailInterval": format!("{}s", cfg.global_rail_interval_secs),
+        "activeRefreshInterval": format!("{}s", cfg.active_refresh_secs),
     }))
+}
+
+// ============================================================
+// Admin Web Server & API (verrouillé par ADMIN_ACCESS_KEY)
+// ============================================================
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+async fn check_admin_auth(state: &AppState, headers: &HeaderMap) -> Result<(), (StatusCode, Json<Value>)> {
+    let provided = headers
+        .get("x-admin-key")
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| {
+            headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.strip_prefix("Bearer "))
+        });
+
+    let Some(token) = provided else {
+        if state.admin_key.as_deref().filter(|s| !s.is_empty()).is_none() {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "ADMIN_ACCESS_KEY non configurée sur le serveur" })),
+            ));
+        }
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "Clé d'accès manquante" })),
+        ));
+    };
+
+    if let Some(expected) = state.admin_key.as_deref().filter(|s| !s.is_empty()) {
+        if constant_time_eq(token.as_bytes(), expected.as_bytes()) {
+            return Ok(());
+        }
+    }
+
+    let now = passkey::now_secs();
+    let sessions = state.admin_sessions.read().await;
+    if sessions.get(token).is_some_and(|&exp| exp > now) {
+        return Ok(());
+    }
+
+    Err((
+        StatusCode::UNAUTHORIZED,
+        Json(json!({ "error": "Clé d'accès ou session invalide" })),
+    ))
+}
+
+async fn load_runtime_config(path: &PathBuf) -> RuntimeConfig {
+    match tokio::fs::read_to_string(path).await {
+        Ok(content) => serde_json::from_str::<RuntimeConfig>(&content).unwrap_or_default(),
+        Err(_) => RuntimeConfig::default(),
+    }
+}
+
+async fn save_runtime_config(path: &PathBuf, cfg: &RuntimeConfig) -> Result<(), String> {
+    let data = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
+    tokio::fs::write(path, data)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+async fn get_admin_page() -> Html<&'static str> {
+    Html(include_str!("admin.html"))
+}
+
+async fn get_admin_status(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_admin_auth(&state, &headers).await?;
+
+    let cfg = state.config.read().await.clone();
+    let tc = state.traffic.read().await;
+    let cache_age = if tc.timestamp > 0 {
+        format!("{}s", (now_ms().saturating_sub(tc.timestamp)) / 1000)
+    } else {
+        "empty".to_string()
+    };
+    let disruptions_count = tc.disruptions.len();
+    drop(tc);
+
+    let cached_stops = state.departures.read().await.len();
+    let screen_messages_count = state.screen_messages.read().await.messages.len();
+    let active_subscriptions = state.active_stop_counts.lock().await.len();
+    let elevators_total = state.elevators.read().await.total_lifts;
+    let logs: Vec<String> = state.logs.lock().await.iter().cloned().collect();
+    let passkeys: Vec<Value> = state
+        .passkeys
+        .read()
+        .await
+        .iter()
+        .map(|p| json!({ "id": p.id, "label": p.label, "created_at": p.created_at }))
+        .collect();
+
+    Ok(Json(json!({
+        "config": cfg,
+        "passkeys": passkeys,
+        "stats": {
+            "connected_clients": state.connected_clients.load(Ordering::SeqCst),
+            "disruptions_count": disruptions_count,
+            "cached_stops": cached_stops,
+            "screen_messages_count": screen_messages_count,
+            "active_subscriptions": active_subscriptions,
+            "elevators_total": elevators_total,
+            "cache_age": cache_age,
+        },
+        "logs": logs,
+    })))
+}
+
+async fn post_admin_config(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(payload): Json<RuntimeConfig>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_admin_auth(&state, &headers).await?;
+
+    if !(5..=3600).contains(&payload.traffic_refresh_secs)
+        || !(5..=3600).contains(&payload.global_rail_interval_secs)
+        || !(5..=300).contains(&payload.active_refresh_secs)
+        || !(5..=3600).contains(&payload.screen_messages_interval_secs)
+        || !(1..=72).contains(&payload.elevators_refresh_hours)
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Valeurs hors limites autorisées (trafic/global: 5-3600s, actifs: 5-300s, ascenseurs: 1-72h)" })),
+        ));
+    }
+
+    {
+        let mut cfg = state.config.write().await;
+        *cfg = payload.clone();
+    }
+    if let Err(e) = save_runtime_config(&state.config_file, &payload).await {
+        state
+            .log("ERROR", &format!("❌ [Admin] Erreur sauvegarde config: {}", e))
+            .await;
+    }
+
+    state.config_notify.notify_waiters();
+    state
+        .log(
+            "INFO",
+            &format!(
+                "⚙️ [Admin] Config mise à jour: trafic={}s (on={}), global={}s (on={}), actifs={}s, ascenseurs={}h",
+                payload.traffic_refresh_secs,
+                payload.traffic_enabled,
+                payload.global_rail_interval_secs,
+                payload.global_rail_enabled,
+                payload.active_refresh_secs,
+                payload.elevators_refresh_hours
+            ),
+        )
+        .await;
+
+    Ok(Json(json!({ "ok": true, "config": payload })))
+}
+
+async fn post_admin_trigger(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(action): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_admin_auth(&state, &headers).await?;
+
+    let st = Arc::clone(&state);
+    let msg = match action.as_str() {
+        "traffic" => {
+            tokio::spawn(async move { auto_refresh(st).await });
+            "Refresh trafic déclenché"
+        }
+        "screen_messages" => {
+            tokio::spawn(async move { refresh_screen_messages(st).await });
+            "Refresh messages écrans déclenché"
+        }
+        "global_rail" => {
+            tokio::spawn(async move { refresh_all_global_rail_departures(st).await });
+            "Refresh départs globaux déclenché"
+        }
+        "elevators" => {
+            tokio::spawn(async move { refresh_elevators_from_api(&st).await });
+            "Refresh ascenseurs déclenché"
+        }
+        "save_cache" => {
+            tokio::spawn(async move { save_persistent_cache(&st).await });
+            "Sauvegarde du cache déclenchée"
+        }
+        _ => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "Action inconnue" })),
+            ));
+        }
+    };
+
+    state.log("INFO", &format!("⚡ [Admin] {}", msg)).await;
+    Ok(Json(json!({ "ok": true, "message": msg })))
+}
+
+async fn post_passkey_register_start(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_admin_auth(&state, &headers).await?;
+
+    let challenge = passkey::random_b64url(32);
+    {
+        let mut challenges = state.pending_challenges.lock().await;
+        challenges.insert(challenge.clone(), passkey::now_secs() + 300);
+    }
+
+    let exclude: Vec<Value> = state
+        .passkeys
+        .read()
+        .await
+        .iter()
+        .map(|p| json!({ "type": "public-key", "id": p.id }))
+        .collect();
+
+    Ok(Json(json!({
+        "challenge": challenge,
+        "rp": { "id": state.rp_id, "name": "FlowServer Admin" },
+        "user": {
+            "id": "Zmxvdy1hZG1pbg",
+            "name": format!("admin@{}", state.rp_id),
+            "displayName": "FlowServer Admin"
+        },
+        "pubKeyCredParams": [{ "type": "public-key", "alg": -7 }],
+        "timeout": 60000,
+        "excludeCredentials": exclude,
+        "authenticatorSelection": {
+            "residentKey": "required",
+            "requireResidentKey": true,
+            "userVerification": "preferred",
+            "authenticatorAttachment": "platform"
+        },
+        "attestation": "none"
+    })))
+}
+
+async fn post_passkey_register_finish(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(payload): Json<passkey::RegisterFinishPayload>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_admin_auth(&state, &headers).await?;
+
+    let stored = {
+        let mut challenges = state.pending_challenges.lock().await;
+        passkey::verify_registration(&payload, &state.rp_id, &state.rp_origin, &mut challenges)
+    }
+    .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))))?;
+
+    {
+        let mut keys = state.passkeys.write().await;
+        keys.retain(|k| k.id != stored.id);
+        keys.push(stored.clone());
+        let _ = passkey::save_passkeys(&state.passkeys_file, &keys).await;
+    }
+
+    state
+        .log("INFO", &format!("🔑 [Admin] Passkey enregistrée ({})", stored.label))
+        .await;
+    Ok(Json(json!({ "ok": true, "id": stored.id, "label": stored.label })))
+}
+
+async fn post_passkey_login_start(
+    State(state): State<Arc<AppState>>,
+) -> Json<Value> {
+    let challenge = passkey::random_b64url(32);
+    {
+        let mut challenges = state.pending_challenges.lock().await;
+        challenges.insert(challenge.clone(), passkey::now_secs() + 300);
+    }
+
+    Json(json!({
+        "challenge": challenge,
+        "rpId": state.rp_id,
+        "allowCredentials": [],
+        "userVerification": "preferred",
+        "timeout": 60000
+    }))
+}
+
+async fn post_passkey_login_finish(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<passkey::LoginFinishPayload>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let mut keys = state.passkeys.write().await;
+    let Some(stored) = keys.iter_mut().find(|k| k.id == payload.id) else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Passkey inconnue sur ce serveur" })),
+        ));
+    };
+
+    {
+        let mut challenges = state.pending_challenges.lock().await;
+        passkey::verify_assertion(
+            &payload,
+            stored,
+            &state.rp_id,
+            &state.rp_origin,
+            &mut challenges,
+        )
+    }
+    .map_err(|e| (StatusCode::UNAUTHORIZED, Json(json!({ "error": e }))))?;
+
+    let _ = passkey::save_passkeys(&state.passkeys_file, &keys).await;
+    drop(keys);
+
+    let token = passkey::random_hex(32);
+    let now = passkey::now_secs();
+    {
+        let mut sessions = state.admin_sessions.write().await;
+        sessions.retain(|_, exp| *exp > now);
+        sessions.insert(token.clone(), now + 24 * 3600);
+    }
+
+    state.log("INFO", "🔓 [Admin] Connexion par Passkey réussie").await;
+    Ok(Json(json!({ "ok": true, "token": token })))
+}
+
+async fn delete_passkey(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    check_admin_auth(&state, &headers).await?;
+
+    let mut keys = state.passkeys.write().await;
+    let before = keys.len();
+    keys.retain(|k| k.id != id);
+    if keys.len() == before {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Passkey introuvable" })),
+        ));
+    }
+    let _ = passkey::save_passkeys(&state.passkeys_file, &keys).await;
+    state.log("INFO", "🗑️ [Admin] Passkey supprimée").await;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct ScreenMessagesQuery {
+    #[serde(rename = "lineId")]
+    line_id: Option<String>,
+}
+
+async fn get_screen_messages(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<ScreenMessagesQuery>,
+) -> impl IntoResponse {
+    let sc = state.screen_messages.read().await;
+    if let Some(filter) = query.line_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let norm = filter.trim_start_matches("line:IDFM:").trim_end_matches(':');
+        let filtered: Vec<&Value> = sc
+            .messages
+            .iter()
+            .filter(|m| m.get("lineId").and_then(|v| v.as_str()) == Some(norm))
+            .collect();
+        return Json(json!({
+            "timestamp": sc.last_update,
+            "count": filtered.len(),
+            "messages": filtered,
+        }))
+        .into_response();
+    }
+    if let Some(bytes) = &sc.serialized_rest {
+        return (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json")],
+            bytes.clone(),
+        )
+            .into_response();
+    }
+    Json(json!({ "count": 0, "messages": [] })).into_response()
 }
 
 async fn get_traffic(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -1565,6 +2124,18 @@ async fn main() {
         .and_then(|p| p.parse().ok())
         .unwrap_or(3001);
     let api_key = std::env::var("IDFM_API_KEY").expect("IDFM_API_KEY manquante");
+    let admin_key = std::env::var("ADMIN_ACCESS_KEY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let rp_id = std::env::var("WEBAUTHN_RP_ID")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "apiflow.hd.free.fr".to_string());
+    let rp_origin = std::env::var("WEBAUTHN_ORIGIN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("https://{}", rp_id));
 
     let cache_dir = PathBuf::from("cache");
     let _ = tokio::fs::create_dir_all(&cache_dir).await;
@@ -1573,18 +2144,34 @@ async fn main() {
     let (stop_update_tx, _) = broadcast::channel(4096);
 
     let cache_file = cache_dir.join("cache_departures.json");
+    let config_file = cache_dir.join("admin_config.json");
+    let passkeys_file = cache_dir.join("admin_passkeys.json");
     let elevators_file = PathBuf::from("etat-des-ascenseurs.csv");
     let elevators_cache_file = cache_dir.join("cache_etat_des_ascenseurs.csv");
 
+    let initial_config = load_runtime_config(&config_file).await;
+    let initial_passkeys = passkey::load_passkeys(&passkeys_file).await;
     let initial_elevators =
         load_elevators_from_disk(&elevators_cache_file, &elevators_file).unwrap_or_default();
 
     let state = Arc::new(AppState {
         http: Client::new(),
         api_key,
+        admin_key,
+        rp_id,
+        rp_origin,
+        passkeys: RwLock::new(initial_passkeys),
+        passkeys_file,
+        pending_challenges: Mutex::new(HashMap::new()),
+        admin_sessions: RwLock::new(HashMap::new()),
+        config: RwLock::new(initial_config),
+        config_notify: Notify::new(),
+        config_file,
         navitia_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
         traffic: RwLock::new(TrafficCache::default()),
+        screen_messages: RwLock::new(ScreenMessagesCache::default()),
         is_refreshing_traffic: AtomicBool::new(false),
+        is_refreshing_screens: AtomicBool::new(false),
         departures: RwLock::new(HashMap::new()),
         in_flight_stops: Mutex::new(HashMap::new()),
         active_stop_counts: Mutex::new(HashMap::new()),
@@ -1609,41 +2196,84 @@ async fn main() {
         )
         .await;
 
-    // Tâches en arrière-plan
+    // Tâches en arrière-plan (intervalles dynamiques)
     {
         let st = Arc::clone(&state);
         tokio::spawn(async move {
-            auto_refresh(Arc::clone(&st)).await;
-            let mut interval =
-                tokio::time::interval(Duration::from_secs(TRAFFIC_REFRESH_INTERVAL_SECS));
-            interval.tick().await;
-            loop {
-                interval.tick().await;
+            if st.config.read().await.traffic_enabled {
                 auto_refresh(Arc::clone(&st)).await;
             }
-        });
-    }
-    {
-        let st = Arc::clone(&state);
-        tokio::spawn(async move {
-            refresh_all_global_rail_departures(Arc::clone(&st)).await;
-            let mut interval =
-                tokio::time::interval(Duration::from_secs(GLOBAL_RAIL_INTERVAL_SECS));
-            interval.tick().await;
             loop {
-                interval.tick().await;
-                refresh_all_global_rail_departures(Arc::clone(&st)).await;
+                let (secs, enabled) = {
+                    let c = st.config.read().await;
+                    (c.traffic_refresh_secs, c.traffic_enabled)
+                };
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(secs)) => {
+                        if enabled {
+                            auto_refresh(Arc::clone(&st)).await;
+                        }
+                    }
+                    _ = st.config_notify.notified() => {}
+                }
             }
         });
     }
     {
         let st = Arc::clone(&state);
         tokio::spawn(async move {
-            let mut interval =
-                tokio::time::interval(Duration::from_secs(ACTIVE_REFRESH_INTERVAL_SECS));
+            if st.config.read().await.global_rail_enabled {
+                refresh_all_global_rail_departures(Arc::clone(&st)).await;
+            }
             loop {
-                interval.tick().await;
-                refresh_active_stops(Arc::clone(&st)).await;
+                let (secs, enabled) = {
+                    let c = st.config.read().await;
+                    (c.global_rail_interval_secs, c.global_rail_enabled)
+                };
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(secs)) => {
+                        if enabled {
+                            refresh_all_global_rail_departures(Arc::clone(&st)).await;
+                        }
+                    }
+                    _ = st.config_notify.notified() => {}
+                }
+            }
+        });
+    }
+    {
+        let st = Arc::clone(&state);
+        tokio::spawn(async move {
+            loop {
+                let secs = st.config.read().await.active_refresh_secs;
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(secs)) => {
+                        refresh_active_stops(Arc::clone(&st)).await;
+                    }
+                    _ = st.config_notify.notified() => {}
+                }
+            }
+        });
+    }
+    {
+        let st = Arc::clone(&state);
+        tokio::spawn(async move {
+            if st.config.read().await.screen_messages_enabled {
+                refresh_screen_messages(Arc::clone(&st)).await;
+            }
+            loop {
+                let (secs, enabled) = {
+                    let c = st.config.read().await;
+                    (c.screen_messages_interval_secs, c.screen_messages_enabled)
+                };
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(secs)) => {
+                        if enabled {
+                            refresh_screen_messages(Arc::clone(&st)).await;
+                        }
+                    }
+                    _ = st.config_notify.notified() => {}
+                }
             }
         });
     }
@@ -1652,12 +2282,14 @@ async fn main() {
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(5)).await;
             refresh_elevators_from_api(&st).await;
-            let mut interval =
-                tokio::time::interval(Duration::from_secs(ELEVATORS_REFRESH_INTERVAL_SECS));
-            interval.tick().await;
             loop {
-                interval.tick().await;
-                refresh_elevators_from_api(&st).await;
+                let hours = st.config.read().await.elevators_refresh_hours;
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(hours * 3600)) => {
+                        refresh_elevators_from_api(&st).await;
+                    }
+                    _ = st.config_notify.notified() => {}
+                }
             }
         });
     }
@@ -1676,9 +2308,19 @@ async fn main() {
     let app = Router::new()
         .route("/", get(ws_handler))
         .route("/ws", get(ws_handler))
+        .route("/admin", get(get_admin_page))
+        .route("/api/admin/status", get(get_admin_status))
+        .route("/api/admin/config", post(post_admin_config))
+        .route("/api/admin/trigger/:action", post(post_admin_trigger))
+        .route("/api/admin/passkey/register/start", post(post_passkey_register_start))
+        .route("/api/admin/passkey/register/finish", post(post_passkey_register_finish))
+        .route("/api/admin/passkey/login/start", post(post_passkey_login_start))
+        .route("/api/admin/passkey/login/finish", post(post_passkey_login_finish))
+        .route("/api/admin/passkey/:id", axum::routing::delete(delete_passkey))
         .route("/api/logs", get(get_logs))
         .route("/api/health", get(get_health))
         .route("/api/traffic", get(get_traffic))
+        .route("/api/screen-messages", get(get_screen_messages))
         .route("/api/departures/:stationId", get(get_departures))
         .route("/api/itinerary", get(get_itinerary))
         .route("/api/elevators/:stationId", get(get_elevators))

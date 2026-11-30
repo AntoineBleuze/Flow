@@ -17,6 +17,11 @@ regex = "1"
 dotenvy = "0.15"
 futures-util = "0.3"
 mimalloc = { version = "0.1", default-features = false }
+p256 = { version = "0.13", features = ["ecdsa"] }
+sha2 = "0.10"
+ciborium = "0.2"
+base64 = "0.22"
+rand = "0.8"
 
 [profile.release]
 opt-level = 3

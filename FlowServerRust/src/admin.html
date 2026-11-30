@@ -1,0 +1,837 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <title>FlowServer — Administration</title>
+  <style>
+    :root {
+      --bg-light: #f4f6f9;
+      --bg-dark: #0e1116;
+      --card-light: #ffffff;
+      --card-dark: #161b22;
+      --border-light: #d0d7de;
+      --border-dark: #30363d;
+      --text-light: #1f2328;
+      --text-dark: #e6edf3;
+      --muted-light: #59636e;
+      --muted-dark: #8b949e;
+      --accent-light: #0969da;
+      --accent-dark: #4493f8;
+      --ok-light: #1a7f37;
+      --ok-dark: #3fb950;
+      --warn-light: #9a6700;
+      --warn-dark: #d29922;
+      --err-light: #cf222e;
+      --err-dark: #f85149;
+
+      --bg: var(--bg-light);
+      --card: var(--card-light);
+      --border: var(--border-light);
+      --text: var(--text-light);
+      --muted: var(--muted-light);
+      --accent: var(--accent-light);
+      --ok: var(--ok-light);
+      --warn: var(--warn-light);
+      --err: var(--err-light);
+
+      color-scheme: light dark;
+      accent-color: var(--accent);
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: var(--bg-dark);
+        --card: var(--card-dark);
+        --border: var(--border-dark);
+        --text: var(--text-dark);
+        --muted: var(--muted-dark);
+        --accent: var(--accent-dark);
+        --ok: var(--ok-dark);
+        --warn: var(--warn-dark);
+        --err: var(--err-dark);
+      }
+    }
+
+    @supports (color: light-dark(white, black)) {
+      :root {
+        --bg: light-dark(var(--bg-light), var(--bg-dark));
+        --card: light-dark(var(--card-light), var(--card-dark));
+        --border: light-dark(var(--border-light), var(--border-dark));
+        --text: light-dark(var(--text-light), var(--text-dark));
+        --muted: light-dark(var(--muted-light), var(--muted-dark));
+        --accent: light-dark(var(--accent-light), var(--accent-dark));
+        --ok: light-dark(var(--ok-light), var(--ok-dark));
+        --warn: light-dark(var(--warn-light), var(--warn-dark));
+        --err: light-dark(var(--err-light), var(--err-dark));
+      }
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+      padding: 1.25rem;
+    }
+
+    .container {
+      max-width: 960px;
+      margin: 0 auto;
+    }
+
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 0.75rem;
+      margin-bottom: 1.5rem;
+    }
+
+    h1 {
+      margin: 0;
+      font-size: 1.5rem;
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+    }
+
+    .badge {
+      font-size: 0.75rem;
+      padding: 0.2rem 0.55rem;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      color: var(--muted);
+      font-weight: 600;
+    }
+
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 1.25rem;
+      margin-bottom: 1.25rem;
+    }
+
+    .card h2 {
+      margin: 0 0 1rem 0;
+      font-size: 1.1rem;
+    }
+
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 0.9rem;
+    }
+
+    .stat {
+      padding: 0.75rem;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+    }
+
+    .stat-label {
+      font-size: 0.8rem;
+      color: var(--muted);
+    }
+
+    .stat-value {
+      font-size: 1.35rem;
+      font-weight: 700;
+      margin-top: 0.2rem;
+    }
+
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 0.35rem;
+      margin-bottom: 1rem;
+    }
+
+    label {
+      font-weight: 600;
+      font-size: 0.92rem;
+    }
+
+    .hint {
+      font-size: 0.82rem;
+      color: var(--muted);
+    }
+
+    .input-row {
+      display: flex;
+      gap: 0.5rem;
+      align-items: center;
+    }
+
+    input[type="password"],
+    input[type="text"],
+    input[type="number"] {
+      font: inherit;
+      font-size: max(1rem, 1em);
+      padding: 0.6rem 0.75rem;
+      min-height: 44px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--bg);
+      color: var(--text);
+      width: 100%;
+    }
+
+    input:focus-visible,
+    button:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    .checkbox-row {
+      display: flex;
+      align-items: center;
+      gap: 0.6rem;
+      min-height: 44px;
+    }
+
+    input[type="checkbox"] {
+      width: 1.15rem;
+      height: 1.15rem;
+    }
+
+    button {
+      font: inherit;
+      font-weight: 600;
+      min-height: 44px;
+      padding: 0.55rem 1rem;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--text);
+      cursor: pointer;
+    }
+
+    button.primary {
+      background: var(--accent);
+      color: #fff;
+      border-color: var(--accent);
+    }
+
+    button:disabled {
+      opacity: 0.6;
+      cursor: not-allowed;
+    }
+
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.6rem;
+      margin-top: 0.75rem;
+    }
+
+    .quota-bar-wrap {
+      margin-top: 0.5rem;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      height: 10px;
+      overflow: hidden;
+    }
+
+    .quota-bar {
+      height: 100%;
+      background: var(--accent);
+      transition: width 0.2s ease;
+    }
+
+    .quota-bar.warn { background: var(--warn); }
+    .quota-bar.err { background: var(--err); }
+
+    .status-msg {
+      margin-top: 0.75rem;
+      font-size: 0.9rem;
+      font-weight: 600;
+    }
+
+    .status-msg.ok { color: var(--ok); }
+    .status-msg.err { color: var(--err); }
+
+    pre.logs {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.85rem;
+      font-size: 0.8rem;
+      overflow-x: auto;
+      max-height: 360px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+      margin: 0;
+    }
+
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1>FlowServer <span class="badge">Admin Rust</span></h1>
+      <div class="actions" style="margin-top:0">
+        <button type="button" id="refresh-btn" hidden>Rafraîchir</button>
+        <button type="button" id="logout-btn" hidden>Déconnexion</button>
+      </div>
+    </header>
+
+    <section id="login-section" class="card">
+      <h2>Accès verrouillé</h2>
+      <div class="actions" style="margin-top:0;margin-bottom:1rem;">
+        <button type="button" class="primary" id="passkey-login-btn" hidden>Se connecter avec Passkey (iCloud Keychain)</button>
+      </div>
+      <form id="login-form">
+        <div class="field">
+          <label for="access-key">Clé d'accès serveur</label>
+          <div class="input-row">
+            <input
+              type="password"
+              id="access-key"
+              name="access_key"
+              autocomplete="current-password webauthn"
+              autocorrect="off"
+              autocapitalize="none"
+              spellcheck="false"
+              required
+            >
+            <button type="button" id="toggle-key" aria-pressed="false">Afficher</button>
+          </div>
+          <span class="hint">Saisis la clé ADMIN_ACCESS_KEY ou utilise ta Passkey iCloud Keychain.</span>
+        </div>
+        <button type="submit" id="login-submit">Déverrouiller avec la clé</button>
+        <div id="login-status" class="status-msg" role="status" aria-live="polite"></div>
+      </form>
+    </section>
+
+    <main id="dashboard-section" hidden>
+      <section class="card">
+        <h2>État en direct</h2>
+        <div class="grid">
+          <div class="stat">
+            <div class="stat-label">Clients WS connectés</div>
+            <div class="stat-value" id="st-clients">—</div>
+          </div>
+          <div class="stat">
+            <div class="stat-label">Perturbations en cache</div>
+            <div class="stat-value" id="st-disruptions">—</div>
+          </div>
+          <div class="stat">
+            <div class="stat-label">Arrêts en cache</div>
+            <div class="stat-value" id="st-stops">—</div>
+          </div>
+          <div class="stat">
+            <div class="stat-label">Âge cache trafic</div>
+            <div class="stat-value" id="st-age">—</div>
+          </div>
+          <div class="stat">
+            <div class="stat-label">Messages écrans</div>
+            <div class="stat-value" id="st-screens">—</div>
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>Configuration des intervalles &amp; Quotas IDFM</h2>
+        <form id="config-form">
+          <div class="grid">
+            <div class="field">
+              <label for="cfg-traffic">Intervalle Trafic (sec)</label>
+              <input type="number" id="cfg-traffic" name="traffic_refresh_secs" min="5" max="3600" required>
+              <span class="hint">5 requêtes/cycle (Info Trafic v2, quota 30 000/j)</span>
+            </div>
+            <div class="field">
+              <label for="cfg-global">Intervalle Départs Globaux (sec)</label>
+              <input type="number" id="cfg-global" name="global_rail_interval_secs" min="5" max="3600" required>
+              <span class="hint">4 requêtes/cycle (Accès générique v2, quota 20 000/j)</span>
+            </div>
+            <div class="field">
+              <label for="cfg-active">Intervalle Arrêts Actifs (sec)</label>
+              <input type="number" id="cfg-active" name="active_refresh_secs" min="5" max="300" required>
+              <span class="hint">Rafraîchissement des arrêts observés</span>
+            </div>
+            <div class="field">
+              <label for="cfg-elevators">Intervalle Ascenseurs (heures)</label>
+              <input type="number" id="cfg-elevators" name="elevators_refresh_hours" min="1" max="72" required>
+              <span class="hint">Mise à jour OpenData ascenseurs</span>
+            </div>
+            <div class="field">
+              <label for="cfg-screens">Intervalle Messages Écrans (sec)</label>
+              <input type="number" id="cfg-screens" name="screen_messages_interval_secs" min="5" max="3600" required>
+              <span class="hint">1 requête/cycle (Écrans SIRI, quota 20 000/j)</span>
+            </div>
+          </div>
+
+          <div class="grid">
+            <div class="checkbox-row">
+              <input type="checkbox" id="cfg-traffic-en" name="traffic_enabled">
+              <label for="cfg-traffic-en">Auto-refresh Trafic activé</label>
+            </div>
+            <div class="checkbox-row">
+              <input type="checkbox" id="cfg-global-en" name="global_rail_enabled">
+              <label for="cfg-global-en">Auto-refresh Départs Globaux activé</label>
+            </div>
+            <div class="checkbox-row">
+              <input type="checkbox" id="cfg-screens-en" name="screen_messages_enabled">
+              <label for="cfg-screens-en">Auto-refresh Écrans activé</label>
+            </div>
+          </div>
+
+          <div class="card" style="margin-top:0.75rem;margin-bottom:0.75rem;">
+            <div class="stat-label" id="est-traffic-label">Info Trafic (v2) : —</div>
+            <div class="quota-bar-wrap"><div class="quota-bar" id="est-traffic-bar" style="width:0%"></div></div>
+            <div class="stat-label" style="margin-top:0.75rem;" id="est-generic-label">Accès générique (v2) : —</div>
+            <div class="quota-bar-wrap"><div class="quota-bar" id="est-generic-bar" style="width:0%"></div></div>
+          </div>
+
+          <div class="actions">
+            <button type="button" data-preset="16,20,15">Preset 90% (16s / 20s / 15s)</button>
+            <button type="button" data-preset="30,30,20">Preset Éco (30s / 30s / 20s)</button>
+            <button type="button" data-preset="12,15,10">Preset Max (12s / 15s / 10s)</button>
+          </div>
+
+          <div class="actions">
+            <button type="submit" class="primary" id="save-btn">Enregistrer et appliquer</button>
+          </div>
+          <div id="config-status" class="status-msg" role="status" aria-live="polite"></div>
+        </form>
+      </section>
+
+      <section class="card">
+        <h2>Actions manuelles</h2>
+        <div class="actions" style="margin-top:0">
+          <button type="button" data-trigger="traffic">Forcer refresh Trafic</button>
+          <button type="button" data-trigger="screen_messages">Forcer refresh Écrans</button>
+          <button type="button" data-trigger="global_rail">Forcer refresh Départs</button>
+          <button type="button" data-trigger="elevators">Forcer refresh Ascenseurs</button>
+          <button type="button" data-trigger="save_cache">Sauvegarder cache disque</button>
+        </div>
+        <div id="trigger-status" class="status-msg" role="status" aria-live="polite"></div>
+      </section>
+
+      <section class="card">
+        <h2>Passkeys (iCloud Keychain)</h2>
+        <div class="field" style="max-width:360px;">
+          <label for="passkey-label">Nom de l'appareil (optionnel)</label>
+          <input type="text" id="passkey-label" placeholder="ex: MacBook / iPhone">
+        </div>
+        <div class="actions" style="margin-top:0">
+          <button type="button" class="primary" id="passkey-register-btn">Enregistrer une Passkey iCloud</button>
+        </div>
+        <div id="passkey-list" style="margin-top:0.85rem;"></div>
+        <div id="passkey-status" class="status-msg" role="status" aria-live="polite"></div>
+      </section>
+
+      <section class="card">
+        <h2>Logs récents</h2>
+        <pre class="logs" id="logs-box">Chargement...</pre>
+      </section>
+    </main>
+  </div>
+
+  <script>
+    const STORAGE_KEY = 'flow_admin_key';
+    let adminKey = sessionStorage.getItem(STORAGE_KEY) || '';
+
+    const loginSection = document.getElementById('login-section');
+    const dashboardSection = document.getElementById('dashboard-section');
+    const refreshBtn = document.getElementById('refresh-btn');
+    const logoutBtn = document.getElementById('logout-btn');
+    const loginForm = document.getElementById('login-form');
+    const accessKeyInput = document.getElementById('access-key');
+    const toggleKeyBtn = document.getElementById('toggle-key');
+    const loginStatus = document.getElementById('login-status');
+    const configForm = document.getElementById('config-form');
+    const configStatus = document.getElementById('config-status');
+    const triggerStatus = document.getElementById('trigger-status');
+    const passkeyLoginBtn = document.getElementById('passkey-login-btn');
+    const passkeyRegisterBtn = document.getElementById('passkey-register-btn');
+    const passkeyStatus = document.getElementById('passkey-status');
+    const passkeyList = document.getElementById('passkey-list');
+    let conditionalAbort = new AbortController();
+
+    const cfgTraffic = document.getElementById('cfg-traffic');
+    const cfgGlobal = document.getElementById('cfg-global');
+    const cfgActive = document.getElementById('cfg-active');
+    const cfgElevators = document.getElementById('cfg-elevators');
+    const cfgScreens = document.getElementById('cfg-screens');
+    const cfgTrafficEn = document.getElementById('cfg-traffic-en');
+    const cfgGlobalEn = document.getElementById('cfg-global-en');
+    const cfgScreensEn = document.getElementById('cfg-screens-en');
+
+    toggleKeyBtn.addEventListener('click', () => {
+      const shown = accessKeyInput.type === 'text';
+      accessKeyInput.type = shown ? 'password' : 'text';
+      toggleKeyBtn.setAttribute('aria-pressed', String(!shown));
+      toggleKeyBtn.textContent = shown ? 'Afficher' : 'Masquer';
+    });
+
+    function setStatus(el, msg, kind) {
+      el.textContent = msg;
+      el.className = 'status-msg' + (kind ? ' ' + kind : '');
+    }
+
+    async function apiFetch(path, options = {}) {
+      const headers = Object.assign({}, options.headers || {}, {
+        'X-Admin-Key': adminKey,
+      });
+      if (options.body) {
+        headers['Content-Type'] = 'application/json';
+      }
+      const res = await fetch(path, Object.assign({}, options, { headers }));
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || ('HTTP ' + res.status));
+      }
+      return data;
+    }
+
+    function updateQuotaPreview() {
+      const tSec = Math.max(5, Number(cfgTraffic.value) || 16);
+      const gSec = Math.max(5, Number(cfgGlobal.value) || 20);
+      const tReq = cfgTrafficEn.checked ? Math.round((86400 / tSec) * 5) : 0;
+      const gReq = cfgGlobalEn.checked ? Math.round((86400 / gSec) * 4) : 0;
+      const tPct = Math.round((tReq / 30000) * 1000) / 10;
+      const gPct = Math.round((gReq / 20000) * 1000) / 10;
+
+      document.getElementById('est-traffic-label').textContent =
+        `Info Trafic (v2) estimé : ${tReq.toLocaleString('fr-FR')} / 30 000 req/j (${tPct}%)`;
+      const tBar = document.getElementById('est-traffic-bar');
+      tBar.style.width = Math.min(100, tPct) + '%';
+      tBar.className = 'quota-bar' + (tPct > 95 ? ' err' : tPct > 85 ? ' warn' : '');
+
+      document.getElementById('est-generic-label').textContent =
+        `Accès générique (v2) base estimée : ${gReq.toLocaleString('fr-FR')} / 20 000 req/j (${gPct}% + arrêts actifs/itinéraires)`;
+      const gBar = document.getElementById('est-generic-bar');
+      gBar.style.width = Math.min(100, gPct) + '%';
+      gBar.className = 'quota-bar' + (gPct > 92 ? ' err' : gPct > 82 ? ' warn' : '');
+    }
+
+    [cfgTraffic, cfgGlobal, cfgTrafficEn, cfgGlobalEn].forEach((el) => {
+      el.addEventListener('input', updateQuotaPreview);
+      el.addEventListener('change', updateQuotaPreview);
+    });
+
+    async function loadDashboard() {
+      const data = await apiFetch('/api/admin/status');
+      loginSection.hidden = true;
+      dashboardSection.hidden = false;
+      refreshBtn.hidden = false;
+      logoutBtn.hidden = false;
+
+      document.getElementById('st-clients').textContent = data.stats.connected_clients;
+      document.getElementById('st-disruptions').textContent = data.stats.disruptions_count;
+      document.getElementById('st-stops').textContent = data.stats.cached_stops;
+      document.getElementById('st-age').textContent = data.stats.cache_age;
+      document.getElementById('st-screens').textContent = data.stats.screen_messages_count ?? '—';
+
+      cfgTraffic.value = data.config.traffic_refresh_secs;
+      cfgGlobal.value = data.config.global_rail_interval_secs;
+      cfgActive.value = data.config.active_refresh_secs;
+      cfgElevators.value = data.config.elevators_refresh_hours;
+      cfgScreens.value = data.config.screen_messages_interval_secs ?? 30;
+      cfgTrafficEn.checked = data.config.traffic_enabled;
+      cfgGlobalEn.checked = data.config.global_rail_enabled;
+      cfgScreensEn.checked = data.config.screen_messages_enabled ?? true;
+      updateQuotaPreview();
+
+      document.getElementById('logs-box').textContent = (data.logs || []).slice(-80).join('\n');
+      renderPasskeys(data.passkeys || []);
+    }
+
+    function renderPasskeys(keys) {
+      passkeyList.textContent = '';
+      if (!keys.length) {
+        const empty = document.createElement('span');
+        empty.className = 'hint';
+        empty.textContent = 'Aucune Passkey enregistrée pour le moment.';
+        passkeyList.appendChild(empty);
+        return;
+      }
+      keys.forEach((pk) => {
+        const row = document.createElement('div');
+        row.className = 'input-row';
+        row.style.marginTop = '0.5rem';
+        const info = document.createElement('span');
+        info.textContent = `${pk.label} (${pk.id.slice(0, 12)}…)`;
+        info.style.flex = '1';
+        const del = document.createElement('button');
+        del.type = 'button';
+        del.textContent = 'Supprimer';
+        del.addEventListener('click', async () => {
+          try {
+            await apiFetch('/api/admin/passkey/' + encodeURIComponent(pk.id), { method: 'DELETE' });
+            setStatus(passkeyStatus, 'Passkey supprimée.', 'ok');
+            await loadDashboard();
+          } catch (err) {
+            setStatus(passkeyStatus, 'Erreur : ' + err.message, 'err');
+          }
+        });
+        row.appendChild(info);
+        row.appendChild(del);
+        passkeyList.appendChild(row);
+      });
+    }
+
+    async function getPasskeyCapabilities() {
+      if (!window.PublicKeyCredential) return { passkeyPlatformAuthenticator: false, conditionalGet: false };
+      if (typeof PublicKeyCredential.getClientCapabilities === 'function') {
+        try { return await PublicKeyCredential.getClientCapabilities(); } catch (_) {}
+      }
+      const platform = typeof PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable === 'function'
+        ? await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable().catch(() => false)
+        : false;
+      const cond = typeof PublicKeyCredential.isConditionalMediationAvailable === 'function'
+        ? await PublicKeyCredential.isConditionalMediationAvailable().catch(() => false)
+        : false;
+      return { passkeyPlatformAuthenticator: platform, conditionalGet: cond };
+    }
+
+    function parseCreationOpts(json) {
+      if (typeof PublicKeyCredential.parseCreationOptionsFromJSON === 'function') {
+        return PublicKeyCredential.parseCreationOptionsFromJSON(json);
+      }
+      const b64ToBuf = (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
+      return {
+        ...json,
+        challenge: b64ToBuf(json.challenge),
+        user: { ...json.user, id: b64ToBuf(json.user.id) },
+        excludeCredentials: (json.excludeCredentials || []).map(c => ({ ...c, id: b64ToBuf(c.id) })),
+      };
+    }
+
+    function parseRequestOpts(json) {
+      if (typeof PublicKeyCredential.parseRequestOptionsFromJSON === 'function') {
+        return PublicKeyCredential.parseRequestOptionsFromJSON(json);
+      }
+      const b64ToBuf = (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
+      return {
+        ...json,
+        challenge: b64ToBuf(json.challenge),
+        allowCredentials: (json.allowCredentials || []).map(c => ({ ...c, id: b64ToBuf(c.id) })),
+      };
+    }
+
+    function credToJSON(cred) {
+      if (typeof cred.toJSON === 'function') return cred.toJSON();
+      const bufToB64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf)))
+        .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+      const r = cred.response;
+      return {
+        id: cred.id,
+        rawId: bufToB64(cred.rawId),
+        type: cred.type,
+        response: {
+          clientDataJSON: bufToB64(r.clientDataJSON),
+          ...(r.attestationObject ? { attestationObject: bufToB64(r.attestationObject) } : {}),
+          ...(r.authenticatorData ? { authenticatorData: bufToB64(r.authenticatorData) } : {}),
+          ...(r.signature ? { signature: bufToB64(r.signature) } : {}),
+        },
+      };
+    }
+
+    async function completePasskeyLogin(credential, rpId) {
+      const encoded = credToJSON(credential);
+      const res = await fetch('/api/admin/passkey/login/finish', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(encoded),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (res.status === 404 && PublicKeyCredential.signalUnknownCredential) {
+          await PublicKeyCredential.signalUnknownCredential({ rpId, credentialId: encoded.id }).catch(() => {});
+        }
+        throw new Error(data.error || ('HTTP ' + res.status));
+      }
+      adminKey = data.token;
+      sessionStorage.setItem(STORAGE_KEY, adminKey);
+      await loadDashboard();
+      setStatus(loginStatus, '', '');
+    }
+
+    async function initPasskeyLoginUI() {
+      if (!window.PublicKeyCredential) return;
+      const caps = await getPasskeyCapabilities();
+      if (caps.passkeyPlatformAuthenticator || caps.conditionalGet) {
+        passkeyLoginBtn.hidden = false;
+      }
+      if (caps.conditionalGet && !adminKey) {
+        try {
+          const optsJson = await fetch('/api/admin/passkey/login/start', { method: 'POST' }).then(r => r.json());
+          const publicKey = parseRequestOpts(optsJson);
+          const cred = await navigator.credentials.get({
+            publicKey,
+            signal: conditionalAbort.signal,
+            mediation: 'conditional',
+          });
+          if (cred) await completePasskeyLogin(cred, publicKey.rpId);
+        } catch (err) {
+          if (!['NotAllowedError', 'AbortError'].includes(err.name)) {
+            console.error('Conditional passkey error:', err);
+          }
+        }
+      }
+    }
+
+    passkeyLoginBtn.addEventListener('click', async () => {
+      conditionalAbort.abort();
+      conditionalAbort = new AbortController();
+      setStatus(loginStatus, 'Authentification Passkey...', '');
+      try {
+        const optsJson = await fetch('/api/admin/passkey/login/start', { method: 'POST' }).then(r => r.json());
+        const publicKey = parseRequestOpts(optsJson);
+        const cred = await navigator.credentials.get({ publicKey, signal: conditionalAbort.signal });
+        await completePasskeyLogin(cred, publicKey.rpId);
+      } catch (err) {
+        if (err.name === 'NotAllowedError' || err.name === 'AbortError') {
+          setStatus(loginStatus, 'Authentification annulée.', '');
+          return;
+        }
+        setStatus(loginStatus, 'Erreur Passkey : ' + err.message, 'err');
+      }
+    });
+
+    passkeyRegisterBtn.addEventListener('click', async () => {
+      setStatus(passkeyStatus, 'Création de la Passkey iCloud Keychain...', '');
+      try {
+        const optsJson = await apiFetch('/api/admin/passkey/register/start', { method: 'POST' });
+        const publicKey = parseCreationOpts(optsJson);
+        const cred = await navigator.credentials.create({ publicKey });
+        const encoded = credToJSON(cred);
+        encoded.label = document.getElementById('passkey-label').value.trim() || 'iCloud Keychain';
+        try {
+          await apiFetch('/api/admin/passkey/register/finish', {
+            method: 'POST',
+            body: JSON.stringify(encoded),
+          });
+          setStatus(passkeyStatus, 'Passkey enregistrée dans iCloud Keychain !', 'ok');
+          await loadDashboard();
+        } catch (verifyErr) {
+          if (PublicKeyCredential.signalUnknownCredential) {
+            await PublicKeyCredential.signalUnknownCredential({
+              rpId: publicKey.rp.id,
+              credentialId: encoded.id,
+            }).catch(() => {});
+          }
+          throw verifyErr;
+        }
+      } catch (err) {
+        if (err.name === 'NotAllowedError' || err.name === 'AbortError') {
+          setStatus(passkeyStatus, 'Création annulée.', '');
+          return;
+        }
+        setStatus(passkeyStatus, 'Erreur : ' + err.message, 'err');
+      }
+    });
+
+    initPasskeyLoginUI();
+
+    loginForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      adminKey = accessKeyInput.value.trim();
+      setStatus(loginStatus, 'Vérification...', '');
+      try {
+        await loadDashboard();
+        sessionStorage.setItem(STORAGE_KEY, adminKey);
+        setStatus(loginStatus, '', '');
+      } catch (err) {
+        adminKey = '';
+        sessionStorage.removeItem(STORAGE_KEY);
+        setStatus(loginStatus, 'Accès refusé : ' + err.message, 'err');
+      }
+    });
+
+    logoutBtn.addEventListener('click', () => {
+      adminKey = '';
+      sessionStorage.removeItem(STORAGE_KEY);
+      dashboardSection.hidden = true;
+      refreshBtn.hidden = true;
+      logoutBtn.hidden = true;
+      loginSection.hidden = false;
+      accessKeyInput.value = '';
+      accessKeyInput.focus();
+    });
+
+    refreshBtn.addEventListener('click', async () => {
+      try {
+        await loadDashboard();
+        setStatus(configStatus, 'Données actualisées.', 'ok');
+      } catch (err) {
+        setStatus(configStatus, err.message, 'err');
+      }
+    });
+
+    configForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const saveBtn = document.getElementById('save-btn');
+      saveBtn.disabled = true;
+      setStatus(configStatus, 'Enregistrement...', '');
+      try {
+        const payload = {
+          traffic_refresh_secs: Number(cfgTraffic.value),
+          global_rail_interval_secs: Number(cfgGlobal.value),
+          active_refresh_secs: Number(cfgActive.value),
+          elevators_refresh_hours: Number(cfgElevators.value),
+          screen_messages_interval_secs: Number(cfgScreens.value),
+          traffic_enabled: cfgTrafficEn.checked,
+          global_rail_enabled: cfgGlobalEn.checked,
+          screen_messages_enabled: cfgScreensEn.checked,
+        };
+        await apiFetch('/api/admin/config', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+        setStatus(configStatus, 'Configuration enregistrée et appliquée en direct.', 'ok');
+        await loadDashboard();
+      } catch (err) {
+        setStatus(configStatus, 'Erreur : ' + err.message, 'err');
+      } finally {
+        saveBtn.disabled = false;
+      }
+    });
+
+    document.querySelectorAll('[data-preset]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const [t, g, a] = btn.dataset.preset.split(',').map(Number);
+        cfgTraffic.value = t;
+        cfgGlobal.value = g;
+        cfgActive.value = a;
+        cfgTrafficEn.checked = true;
+        cfgGlobalEn.checked = true;
+        updateQuotaPreview();
+      });
+    });
+
+    document.querySelectorAll('[data-trigger]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const action = btn.dataset.trigger;
+        setStatus(triggerStatus, 'Exécution...', '');
+        try {
+          const res = await apiFetch('/api/admin/trigger/' + action, { method: 'POST' });
+          setStatus(triggerStatus, res.message || 'Action lancée.', 'ok');
+          setTimeout(() => loadDashboard().catch(() => {}), 1500);
+        } catch (err) {
+          setStatus(triggerStatus, 'Erreur : ' + err.message, 'err');
+        }
+      });
+    });
+
+    if (adminKey) {
+      loadDashboard().catch(() => {
+        adminKey = '';
+        sessionStorage.removeItem(STORAGE_KEY);
+      });
+    }
+  </script>
+</body>
+</html>
