@@ -14,6 +14,13 @@ services:
       - PORT=3001
       - IDFM_API_KEY=${IDFM_API_KEY}
       - ADMIN_ACCESS_KEY=${ADMIN_ACCESS_KEY}
+      # Clés optionnelles multi-villes & SNCF (lues automatiquement depuis .env si définies) :
+      # - SNCF_API_KEY=${SNCF_API_KEY}
+      # - TISSEO_API_KEY=${TISSEO_API_KEY}
+      # - CTS_API_KEY=${CTS_API_KEY}
+      # - TCL_API_KEY=${TCL_API_KEY}
+      # - STAR_API_KEY=${STAR_API_KEY}
+      # - DATAGOUV_API_KEY=${DATAGOUV_API_KEY}
     env_file:
       - .env
     volumes:

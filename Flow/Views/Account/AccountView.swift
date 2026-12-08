@@ -101,8 +101,12 @@ struct AccountView: View {
     @ObservedObject private var favoritesService = FavoritesService.shared
     @ObservedObject private var historyManager = SearchHistoryManager.shared
     @ObservedObject private var serverService = FlowServerService.shared
+    @ObservedObject private var cityManager = CityManager.shared
+    @ObservedObject private var keyStore = APIKeyStore.shared
 
     @State private var pickingPlaceTarget: PlaceTarget?
+    @State private var showCityPicker = false
+    @State private var showAPIKeysSheet = false
 
     private var appVersionLabel: String {
         let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
@@ -133,6 +137,7 @@ struct AccountView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 20) {
                         profileSection
+                        cityAndNetworkSection
                         savedPlacesSection
                         itineraryPreferencesSection
                         appearanceSection
@@ -158,6 +163,12 @@ struct AccountView: View {
                         preferences.workPlace = selectedPlace
                     }
                 }
+            }
+            .sheet(isPresented: $showCityPicker) {
+                CityPickerSheet()
+            }
+            .sheet(isPresented: $showAPIKeysSheet) {
+                DeveloperAPIKeysSheet()
             }
         }
         .liquidGlassSheet()
@@ -236,6 +247,115 @@ struct AccountView: View {
                 }
             }
             .padding(16)
+        }
+    }
+
+    // MARK: - 1b. Ville & Réseau
+    private var cityAndNetworkSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            AccountSectionHeader(title: "Ville & Réseau", systemImage: "location.circle.fill")
+
+            AccountSectionGroup {
+                Button {
+                    preferences.triggerHapticImpact()
+                    showCityPicker = true
+                } label: {
+                    HStack(spacing: 12) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(cityManager.activeCity.accentColor.opacity(0.16))
+                                .frame(width: 32, height: 32)
+                            Text(cityManager.activeCity.shortNetworkBadge)
+                                .font(.system(size: 10, weight: .heavy, design: .rounded))
+                                .foregroundStyle(cityManager.activeCity.accentColor)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.6)
+                                .padding(.horizontal, 2)
+                        }
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(cityManager.activeCity.displayName)
+                                .font(.system(.subheadline, design: .rounded).weight(.semibold))
+                                .foregroundStyle(.primary)
+                            Text(cityManager.activeCity.networkName)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+
+                        Spacer()
+
+                        Text("Changer")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.blue)
+
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.secondary.opacity(0.6))
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 13)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                Divider().padding(.leading, 56)
+
+                Toggle(isOn: Binding(
+                    get: { preferences.autoDetectCity },
+                    set: { enabled in
+                        preferences.triggerHapticImpact()
+                        cityManager.setAutoDetect(enabled)
+                    }
+                )) {
+                    iconTitleLabel(
+                        icon: "location.fill",
+                        color: .blue,
+                        title: "Détection automatique",
+                        subtitle: cityManager.detectedGPSCity.map { "Position détectée : \($0.shortName)" } ?? "Adapte le réseau selon votre GPS"
+                    )
+                }
+                .tint(.blue)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+
+                Divider().padding(.leading, 56)
+
+                Button {
+                    preferences.triggerHapticImpact()
+                    showAPIKeysSheet = true
+                } label: {
+                    HStack(spacing: 12) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(Color.indigo.opacity(0.16))
+                                .frame(width: 30, height: 30)
+                            Image(systemName: "key.fill")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(.indigo)
+                        }
+
+                        let configuredCount = FlowAPIKeyIdentifier.allCases.filter { keyStore.hasKey(for: $0) }.count
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Clés API & Open Data")
+                                .font(.system(.subheadline, design: .rounded).weight(.medium))
+                                .foregroundStyle(.primary)
+                            Text(configuredCount > 0 ? "\(configuredCount) clé(s) configurée(s) • SNCF & réseaux" : "SNCF, Tisséo, CTS, TCL, data.gouv.fr")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+
+                        Spacer()
+
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.secondary.opacity(0.6))
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 13)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
         }
     }
 
@@ -647,6 +767,22 @@ struct AccountView: View {
                 .tint(.blue)
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
+
+                #if DEBUG
+                Divider().padding(.leading, 56)
+
+                Toggle(isOn: $preferences.simulateLiveTrains) {
+                    iconTitleLabel(
+                        icon: "wand.and.stars",
+                        color: .orange,
+                        title: "Mode simulation trains (debug)",
+                        subtitle: "Demande au serveur d'inventer des trains (utile la nuit)"
+                    )
+                }
+                .tint(.orange)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+                #endif
 
                 #if canImport(UIKit)
                 Divider().padding(.leading, 56)

@@ -32,7 +32,16 @@ class NavigationCoordinator: ObservableObject {
     @Published var duoOuterSheetHeight: CGFloat = 372
     @Published var mapHeading: CLLocationDirection = 0
     @Published var userTrackingMode: MKUserTrackingMode = .none
-    @Published var selectedStation: MapStation?
+    @Published var selectedStation: MapStation? {
+        didSet {
+            if selectedStation != nil && selectedLiveVehicle != nil {
+                selectedLiveVehicle = nil
+                isFollowingLiveVehicle = false
+            }
+        }
+    }
+    @Published var selectedLiveVehicle: LiveVehicle? = nil
+    @Published var isFollowingLiveVehicle: Bool = false
     @Published var recenterTrigger: Bool = false
     @Published var previewJourney: Journey? = nil
     @Published var focusedLinePreview: FocusedLinePreview? = nil
@@ -41,6 +50,10 @@ class NavigationCoordinator: ObservableObject {
     @Published var aiSheetDetent: PresentationDetent = .large
     @Published var showAccountSheet: Bool = false
     @Published var focusedSectionId: String? = nil
+    @Published var cityCameraTarget: MKCoordinateRegion? = nil
+    @Published var cityCameraTrigger: Int = 0
+    @Published var highlightedStationPlatform: HighlightedStationPlatform? = nil
+    @Published var platformCameraTrigger: Int = 0
     @Published var incomingPlannedItinerary: PlannedItineraryPayload? = nil
     @Published var itineraryToSendToPhone: PlannedItineraryPayload? = nil
     
@@ -67,6 +80,8 @@ class NavigationCoordinator: ObservableObject {
         showAccountSheet = false
         selectedTab = "Explore"
         selectedStation = nil
+        selectedLiveVehicle = nil
+        isFollowingLiveVehicle = false
         focusedLinePreview = nil
         previewJourney = nil
         isAIPreviewActive = false
@@ -80,6 +95,8 @@ class NavigationCoordinator: ObservableObject {
     func showLinePreview(_ preview: FocusedLinePreview) {
         selectedTab = "Explore"
         selectedStation = nil
+        selectedLiveVehicle = nil
+        isFollowingLiveVehicle = false
         previewJourney = nil
         isAIPreviewActive = false
         exploreSheetDetent = Self.collapsedSheetDetent
@@ -95,10 +112,48 @@ class NavigationCoordinator: ObservableObject {
         }
     }
 
+    /// Déplace la caméra carte sur la métropole choisie.
+    func focusCityRegion(_ city: FlowCityId) {
+        userTrackingMode = .none
+        cityCameraTarget = city.defaultRegion
+        cityCameraTrigger &+= 1
+    }
+
+    /// Affiche le plan des quais d'une gare SNCF sur la carte et met en avant la voie demandée.
+    func focusOnPlatform(_ payload: HighlightedStationPlatform) {
+        selectedTab = "Explore"
+        userTrackingMode = .none
+        highlightedStationPlatform = payload
+        platformCameraTrigger &+= 1
+    }
+
+    func clearHighlightedPlatform() {
+        highlightedStationPlatform = nil
+    }
+
+    /// Sélectionne un véhicule temps réel cliqué sur la carte et ouvre son aperçu.
+    func selectLiveVehicle(_ vehicle: LiveVehicle) {
+        selectedTab = "Explore"
+        selectedStation = nil
+        isFollowingLiveVehicle = false
+        selectedLiveVehicle = vehicle
+        if exploreSheetDetent == Self.collapsedSheetDetent {
+            exploreSheetDetent = .medium
+        }
+    }
+
+    /// Ferme l'aperçu temps réel du véhicule sélectionné.
+    func clearLiveVehicle() {
+        selectedLiveVehicle = nil
+        isFollowingLiveVehicle = false
+    }
+
     /// Affiche un aperçu exclusif d'itinéraire sur la carte Explore (masque les autres lignes)
     func showItineraryPreview(journey: Journey) {
         selectedTab = "Explore"
         selectedStation = nil
+        selectedLiveVehicle = nil
+        isFollowingLiveVehicle = false
         focusedLinePreview = nil
         if exploreSheetDetent == Self.collapsedSheetDetent {
             exploreSheetDetent = .medium
@@ -130,6 +185,8 @@ class NavigationCoordinator: ObservableObject {
         
         // 2. Réinitialiser les panneaux d'aperçu
         selectedStation = nil
+        selectedLiveVehicle = nil
+        isFollowingLiveVehicle = false
         previewJourney = nil
         focusedLinePreview = nil
         isAIPreviewActive = false

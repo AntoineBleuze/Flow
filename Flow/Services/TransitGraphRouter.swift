@@ -41,7 +41,7 @@ struct TransitRoute: Sendable {
     let numberOfTransfers: Int
 }
 
-final class TransitGraphRouter: @unchecked Sendable {
+nonisolated final class TransitGraphRouter: @unchecked Sendable {
     static let shared = TransitGraphRouter()
     static let gpeLineNames: Set<String> = ["15", "16", "17", "18"]
     private static let walkTransferLine = "WALK_TRANSFER"
@@ -65,7 +65,59 @@ final class TransitGraphRouter: @unchecked Sendable {
         let isWalkTransfer: Bool
     }
 
+    private struct MinHeap<Element: Comparable> {
+        private var storage: [Element] = []
+        var isEmpty: Bool { storage.isEmpty }
+
+        mutating func push(_ element: Element) {
+            storage.append(element)
+            siftUp(from: storage.count - 1)
+        }
+
+        mutating func popMin() -> Element? {
+            guard !storage.isEmpty else { return nil }
+            if storage.count == 1 { return storage.removeLast() }
+            let minVal = storage[0]
+            storage[0] = storage.removeLast()
+            siftDown(from: 0)
+            return minVal
+        }
+
+        private mutating func siftUp(from index: Int) {
+            var child = index
+            var parent = (child - 1) >> 1
+            while child > 0 && storage[child] < storage[parent] {
+                storage.swapAt(child, parent)
+                child = parent
+                parent = (child - 1) >> 1
+            }
+        }
+
+        private mutating func siftDown(from index: Int) {
+            var parent = index
+            let count = storage.count
+            while true {
+                let left = (parent << 1) + 1
+                let right = left + 1
+                var candidate = parent
+                if left < count && storage[left] < storage[candidate] { candidate = left }
+                if right < count && storage[right] < storage[candidate] { candidate = right }
+                if candidate == parent { return }
+                storage.swapAt(parent, candidate)
+                parent = candidate
+            }
+        }
+    }
+
+    private static func approxMetersDistance(_ a: CLLocationCoordinate2D, _ b: CLLocationCoordinate2D) -> Double {
+        let latMid = (a.latitude + b.latitude) * 0.5 * .pi / 180.0
+        let dLon = (b.longitude - a.longitude) * cos(latMid) * 111_319.5
+        let dLat = (b.latitude - a.latitude) * 111_319.5
+        return sqrt(dLon * dLon + dLat * dLat)
+    }
+
     private var adjacency: [String: [GraphEdge]] = [:]
+    private var cachedStationLookup: [String: MapStation] = [:]
     private var isInitialized = false
     private var builtWithGPE = false
     private let lock = NSLock()
@@ -88,12 +140,18 @@ final class TransitGraphRouter: @unchecked Sendable {
 
         // Build station map by normalized name
         var stationByName: [String: MapStation] = [:]
+        stationByName.reserveCapacity(stations.count)
+        var stationsByLine: [String: [MapStation]] = [:]
         for station in stations {
             let key = Self.normalizeKey(station.name)
             if stationByName[key] == nil {
                 stationByName[key] = station
             }
+            for line in station.lines where !Self.gpeLineNames.contains(line.name) {
+                stationsByLine[line.name, default: []].append(station)
+            }
         }
+        self.cachedStationLookup = stationByName
 
         // 1. Traverse all existing lines from LocalDataService
         if let network = LocalDataService.shared.networkData {
@@ -132,18 +190,15 @@ final class TransitGraphRouter: @unchecked Sendable {
         for station in stations {
             let sNorm = Self.normalizeKey(station.name)
             for line in station.lines where !Self.gpeLineNames.contains(line.name) {
-                let siblings = stations.filter { s in
-                    s.lines.contains(where: { $0.name == line.name })
-                }
-                let sLoc = CLLocation(latitude: station.latitude, longitude: station.longitude)
+                let siblings = stationsByLine[line.name] ?? []
                 let sortedSiblings = siblings.filter { $0.id != station.id }.sorted {
-                    sLoc.distance(from: CLLocation(latitude: $0.latitude, longitude: $0.longitude)) <
-                    sLoc.distance(from: CLLocation(latitude: $1.latitude, longitude: $1.longitude))
+                    Self.approxMetersDistance(station.coordinate, $0.coordinate) <
+                    Self.approxMetersDistance(station.coordinate, $1.coordinate)
                 }
 
                 for close in sortedSiblings.prefix(2) {
                     let cNorm = Self.normalizeKey(close.name)
-                    let distMeters = sLoc.distance(from: CLLocation(latitude: close.latitude, longitude: close.longitude))
+                    let distMeters = Self.approxMetersDistance(station.coordinate, close.coordinate)
                     if distMeters < 2500 {
                         let weight = max(80, Int(distMeters / 11.0))
                         addEdge(from: sNorm, to: cNorm, line: line.name, type: line.type, weight: weight, isGPE: false)
@@ -336,13 +391,11 @@ final class TransitGraphRouter: @unchecked Sendable {
             )
         }
 
-        var stationLookup: [String: MapStation] = [:]
-        for s in allStations {
-            let k = Self.normalizeKey(s.name)
-            if stationLookup[k] == nil {
-                stationLookup[k] = s
-            }
-        }
+        let (graphAdjacency, stationLookup): ([String: [GraphEdge]], [String: MapStation]) = {
+            lock.lock()
+            defer { lock.unlock() }
+            return (self.adjacency, self.cachedStationLookup)
+        }()
 
         struct PathStep {
             let stationName: String
@@ -377,17 +430,17 @@ final class TransitGraphRouter: @unchecked Sendable {
         var bestPath: [PathStep]?
         var bestDuration = 999999
 
-        var queue = [
+        var queue = MinHeap<QueueItem>()
+        queue.push(
             QueueItem(stationName: startKey, score: 0, actualDuration: 0, transfers: 0, currentLine: nil, lastWasWalk: false, path: [])
-        ]
+        )
 
         var iterations = 0
         let maxIterations = 8000
 
         while !queue.isEmpty && iterations < maxIterations {
             iterations += 1
-            queue.sort()
-            let current = queue.removeFirst()
+            guard let current = queue.popMin() else { break }
 
             if current.stationName == endKey {
                 bestPath = current.path
@@ -401,7 +454,7 @@ final class TransitGraphRouter: @unchecked Sendable {
             }
             visitedMinScore[stateKey] = current.score
 
-            guard let edges = adjacency[current.stationName] else { continue }
+            guard let edges = graphAdjacency[current.stationName] else { continue }
 
             for edge in edges {
                 if !includeGPE && edge.isGPE { continue }
@@ -433,7 +486,7 @@ final class TransitGraphRouter: @unchecked Sendable {
                     isWalkTransfer: edge.isWalkTransfer
                 ))
 
-                queue.append(
+                queue.push(
                     QueueItem(
                         stationName: edge.toStationName,
                         score: nextScore,
@@ -570,15 +623,14 @@ final class TransitGraphRouter: @unchecked Sendable {
     ) -> [Journey] {
         buildGraphIfNeeded(stations: allStations)
 
-        let startLoc = CLLocation(latitude: startCoord.latitude, longitude: startCoord.longitude)
         let sortedOrigins = allStations.sorted {
-            startLoc.distance(from: CLLocation(latitude: $0.latitude, longitude: $0.longitude)) <
-            startLoc.distance(from: CLLocation(latitude: $1.latitude, longitude: $1.longitude))
+            Self.approxMetersDistance(startCoord, $0.coordinate) <
+            Self.approxMetersDistance(startCoord, $1.coordinate)
         }
 
         var originCandidates: [MapStation] = []
         for s in sortedOrigins.prefix(8) {
-            let d = startLoc.distance(from: CLLocation(latitude: s.latitude, longitude: s.longitude))
+            let d = Self.approxMetersDistance(startCoord, s.coordinate)
             if originCandidates.isEmpty || d <= 1200 {
                 originCandidates.append(s)
             }
@@ -587,25 +639,24 @@ final class TransitGraphRouter: @unchecked Sendable {
         if let nearestGPEOrigin = allStations
             .filter({ $0.lines.contains(where: { Self.gpeLineNames.contains($0.name) }) })
             .min(by: {
-                startLoc.distance(from: CLLocation(latitude: $0.latitude, longitude: $0.longitude)) <
-                startLoc.distance(from: CLLocation(latitude: $1.latitude, longitude: $1.longitude))
+                Self.approxMetersDistance(startCoord, $0.coordinate) <
+                Self.approxMetersDistance(startCoord, $1.coordinate)
             }) {
-            let d = startLoc.distance(from: CLLocation(latitude: nearestGPEOrigin.latitude, longitude: nearestGPEOrigin.longitude))
+            let d = Self.approxMetersDistance(startCoord, nearestGPEOrigin.coordinate)
             if d <= 1800, !originCandidates.contains(where: { $0.id == nearestGPEOrigin.id }) {
                 originCandidates.append(nearestGPEOrigin)
             }
         }
         guard !originCandidates.isEmpty else { return [] }
 
-        let destLoc = CLLocation(latitude: destination.latitude, longitude: destination.longitude)
         var destinationCandidates: [MapStation] = [destination]
         if let nearestGPEDest = allStations
             .filter({ $0.lines.contains(where: { Self.gpeLineNames.contains($0.name) }) })
             .min(by: {
-                destLoc.distance(from: CLLocation(latitude: $0.latitude, longitude: $0.longitude)) <
-                destLoc.distance(from: CLLocation(latitude: $1.latitude, longitude: $1.longitude))
+                Self.approxMetersDistance(destination.coordinate, $0.coordinate) <
+                Self.approxMetersDistance(destination.coordinate, $1.coordinate)
             }) {
-            let d = destLoc.distance(from: CLLocation(latitude: nearestGPEDest.latitude, longitude: nearestGPEDest.longitude))
+            let d = Self.approxMetersDistance(destination.coordinate, nearestGPEDest.coordinate)
             if d <= 1500, Self.normalizeKey(nearestGPEDest.name) != Self.normalizeKey(destination.name) {
                 destinationCandidates.append(nearestGPEDest)
             }
@@ -613,47 +664,44 @@ final class TransitGraphRouter: @unchecked Sendable {
 
         let avoidedNames = Set(avoidedStations.map { Self.normalizeKey($0.name) })
 
-        var candidateRoutes: [TransitRoute] = []
-
+        // Exécuter toutes les combinaisons (origin, dest, preferGPE) en parallèle sur plusieurs cœurs
+        var searchTasks: [(origin: MapStation, dest: MapStation, preferGPE: Bool)] = []
+        searchTasks.reserveCapacity(originCandidates.count * destinationCandidates.count * 2)
         for origin in originCandidates {
             for destCandidate in destinationCandidates {
-                if let standard = findOptimalRoute(
-                    from: origin,
-                    to: destCandidate,
-                    allStations: allStations,
-                    includeGPE: true,
-                    preferGPE: false,
-                    avoidedLines: avoidedLines,
-                    avoidedModes: avoidedModes,
-                    avoidedStationNames: avoidedNames
-                ) {
-                    candidateRoutes.append(standard)
-                }
-
-                if let gpePreferred = findOptimalRoute(
-                    from: origin,
-                    to: destCandidate,
-                    allStations: allStations,
-                    includeGPE: true,
-                    preferGPE: true,
-                    avoidedLines: avoidedLines,
-                    avoidedModes: avoidedModes,
-                    avoidedStationNames: avoidedNames
-                ) {
-                    candidateRoutes.append(gpePreferred)
-                }
+                searchTasks.append((origin, destCandidate, false))
+                searchTasks.append((origin, destCandidate, true))
             }
         }
 
+        let taskResults = Array<TransitRoute?>(unsafeUninitializedCapacity: searchTasks.count) { buffer, initializedCount in
+            DispatchQueue.concurrentPerform(iterations: searchTasks.count) { idx in
+                let task = searchTasks[idx]
+                let route = self.findOptimalRoute(
+                    from: task.origin,
+                    to: task.dest,
+                    allStations: allStations,
+                    includeGPE: true,
+                    preferGPE: task.preferGPE,
+                    avoidedLines: avoidedLines,
+                    avoidedModes: avoidedModes,
+                    avoidedStationNames: avoidedNames
+                )
+                buffer.initializeElement(at: idx, to: route)
+            }
+            initializedCount = searchTasks.count
+        }
+        let candidateRoutes = taskResults.compactMap { $0 }
+
         // Déduplication par séquence de lignes + tri par durée totale (incluant marche initiale et finale)
         var seenSignatures = Set<String>()
-        var uniqueJourneys: [Journey] = []
+        var topRoutes: [TransitRoute] = []
 
         let sortedRoutes = candidateRoutes.sorted { lhs, rhs in
-            let lhsStartWalk = Int(startLoc.distance(from: CLLocation(latitude: lhs.originStation.latitude, longitude: lhs.originStation.longitude)) / 1.3)
-            let lhsEndWalk = Int(destLoc.distance(from: CLLocation(latitude: lhs.destinationStation.latitude, longitude: lhs.destinationStation.longitude)) / 1.3)
-            let rhsStartWalk = Int(startLoc.distance(from: CLLocation(latitude: rhs.originStation.latitude, longitude: rhs.originStation.longitude)) / 1.3)
-            let rhsEndWalk = Int(destLoc.distance(from: CLLocation(latitude: rhs.destinationStation.latitude, longitude: rhs.destinationStation.longitude)) / 1.3)
+            let lhsStartWalk = Int(Self.approxMetersDistance(startCoord, lhs.originStation.coordinate) / 1.3)
+            let lhsEndWalk = Int(Self.approxMetersDistance(destination.coordinate, lhs.destinationStation.coordinate) / 1.3)
+            let rhsStartWalk = Int(Self.approxMetersDistance(startCoord, rhs.originStation.coordinate) / 1.3)
+            let rhsEndWalk = Int(Self.approxMetersDistance(destination.coordinate, rhs.destinationStation.coordinate) / 1.3)
             return (lhs.totalDurationSeconds + lhsStartWalk + lhsEndWalk) < (rhs.totalDurationSeconds + rhsStartWalk + rhsEndWalk)
         }
 
@@ -661,17 +709,37 @@ final class TransitGraphRouter: @unchecked Sendable {
             let sig = route.legs.filter { !$0.isWalkTransfer }.map { "\($0.lineName):\($0.fromStation.name)->\($0.toStation.name)" }.joined(separator: "|")
             guard !sig.isEmpty, !seenSignatures.contains(sig) else { continue }
             seenSignatures.insert(sig)
+            topRoutes.append(route)
+            if topRoutes.count >= 4 { break }
+        }
 
-            let journey = buildJourney(
-                from: route,
-                startCoord: startCoord,
-                endCoord: destination.coordinate,
-                endName: destination.name,
-                referenceDate: departureDate,
-                isArrival: isArrival
-            )
-            uniqueJourneys.append(journey)
-            if uniqueJourneys.count >= 4 { break }
+        let uniqueJourneys: [Journey]
+        if topRoutes.count > 1 {
+            uniqueJourneys = Array<Journey>(unsafeUninitializedCapacity: topRoutes.count) { buffer, initializedCount in
+                DispatchQueue.concurrentPerform(iterations: topRoutes.count) { idx in
+                    let journey = self.buildJourney(
+                        from: topRoutes[idx],
+                        startCoord: startCoord,
+                        endCoord: destination.coordinate,
+                        endName: destination.name,
+                        referenceDate: departureDate,
+                        isArrival: isArrival
+                    )
+                    buffer.initializeElement(at: idx, to: journey)
+                }
+                initializedCount = topRoutes.count
+            }
+        } else {
+            uniqueJourneys = topRoutes.map { route in
+                buildJourney(
+                    from: route,
+                    startCoord: startCoord,
+                    endCoord: destination.coordinate,
+                    endName: destination.name,
+                    referenceDate: departureDate,
+                    isArrival: isArrival
+                )
+            }
         }
 
         // Mettre en avant les itinéraires empruntant le Grand Paris Express

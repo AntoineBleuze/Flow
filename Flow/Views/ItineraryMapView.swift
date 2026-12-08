@@ -139,7 +139,12 @@ struct ItineraryMapViewRepresentable: UIViewRepresentable {
             if !routeCoordinates.isEmpty {
                 if isTransit {
                     let finalCoordinates = usedTransitTrace
-                        ? routeCoordinates
+                        ? MapDataService.gaussianSmoothArcLength(
+                            routeCoordinates,
+                            sigmaMeters: 70.0,
+                            stepMeters: 12.0,
+                            simplifyToleranceMeters: 0.25
+                        )
                         : MapDataService.smoothCoordinates(routeCoordinates, passes: 1, maxCornerOffsetMeters: 18.0)
                     allCoordinates.append(contentsOf: finalCoordinates)
                     let hexColor = section.display_informations?.color ?? "007AFF"

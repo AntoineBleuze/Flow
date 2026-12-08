@@ -25,6 +25,7 @@ enum DataResetService {
     private static let transportDatabaseFlagKeys = [
         "cached_data_version",
         "cached_traces_version",
+        "cached_build_stamp",
         "didImportBusStops_SwiftData_v2",
         "didImportBusStops_SwiftData_v3",
         "didMigrateToJSONStations_SwiftData_v1"

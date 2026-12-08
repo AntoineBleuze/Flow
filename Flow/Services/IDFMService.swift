@@ -28,6 +28,21 @@ class IDFMService {
     private let baseURL = "https://prim.iledefrance-mobilites.fr/marketplace/v2/navitia"
 
     func fetchDepartures(for stationId: String, force: Bool = false) -> AnyPublisher<[Departure], Error> {
+        if stationId.hasPrefix("regional:") {
+            let parts = stationId.split(separator: ":", maxSplits: 2)
+            if parts.count == 3, let city = FlowCityId(rawValue: String(parts[1])) {
+                let rawStopId = String(parts[2])
+                return Future<[Departure], Error> { promise in
+                    Task {
+                        let deps = await RegionalTransitService.shared.fetchDepartures(city: city, stopIds: [rawStopId])
+                        promise(.success(deps))
+                    }
+                }
+                .receive(on: DispatchQueue.main)
+                .eraseToAnyPublisher()
+            }
+        }
+
         // Mode serveur : passer par FlowServer si activé
         if FlowServerService.shared.isEnabled {
             print("📡 [Server Mode] Departures via FlowServer for \(stationId) (force: \(force))")
@@ -121,4 +136,88 @@ class IDFMService {
             .receive(on: DispatchQueue.main)
             .eraseToAnyPublisher()
     }
+
+    func fetchVehicleJourney(id: String) async -> VehicleJourneyResponse? {
+        if FlowServerService.shared.isEnabled {
+            return await FlowServerService.shared.fetchVehicleJourney(id: id)
+        }
+
+        guard !apiKey.isEmpty else { return nil }
+        guard let encodedId = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+              let url = URL(string: "\(baseURL)/vehicle_journeys/\(encodedId)?disable_geojson=true") else {
+            return nil
+        }
+
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 8.0
+        request.setValue(apiKey, forHTTPHeaderField: "apiKey")
+
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                return nil
+            }
+            let raw = try JSONDecoder().decode(NavitiaVehicleJourneysRawResponse.self, from: data)
+            guard let vj = raw.vehicle_journeys?.first else { return nil }
+            let stops: [VehicleJourneyStop] = (vj.stop_times ?? []).compactMap { st in
+                guard let sp = st.stop_point, let spId = sp.id, let spName = sp.name else { return nil }
+                return VehicleJourneyStop(
+                    id: spId,
+                    stopAreaId: sp.stop_area?.id,
+                    name: spName,
+                    lat: sp.coord?.lat.flatMap(Double.init),
+                    lon: sp.coord?.lon.flatMap(Double.init),
+                    arrivalTime: st.arrival_time,
+                    departureTime: st.departure_time,
+                    baseArrivalTime: st.base_arrival_time,
+                    baseDepartureTime: st.base_departure_time,
+                    skippedStop: st.skipped_stop
+                )
+            }
+            return VehicleJourneyResponse(
+                id: vj.id ?? id,
+                name: vj.name,
+                headsign: vj.headsign,
+                stops: stops
+            )
+        } catch {
+            return nil
+        }
+    }
+}
+
+private nonisolated struct NavitiaVehicleJourneysRawResponse: Decodable {
+    let vehicle_journeys: [NavitiaVehicleJourneyRaw]?
+}
+
+private nonisolated struct NavitiaVehicleJourneyRaw: Decodable {
+    let id: String?
+    let name: String?
+    let headsign: String?
+    let stop_times: [NavitiaStopTimeRaw]?
+}
+
+private nonisolated struct NavitiaStopTimeRaw: Decodable {
+    let stop_point: NavitiaVJStopPointRaw?
+    let arrival_time: String?
+    let departure_time: String?
+    let base_arrival_time: String?
+    let base_departure_time: String?
+    let skipped_stop: Bool?
+}
+
+private nonisolated struct NavitiaVJStopPointRaw: Decodable {
+    let id: String?
+    let name: String?
+    let stop_area: NavitiaVJStopAreaRaw?
+    let coord: NavitiaVJCoordRaw?
+}
+
+private nonisolated struct NavitiaVJStopAreaRaw: Decodable {
+    let id: String?
+}
+
+private nonisolated struct NavitiaVJCoordRaw: Decodable {
+    let lat: String?
+    let lon: String?
 }

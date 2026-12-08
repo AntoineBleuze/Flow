@@ -7,11 +7,11 @@ struct ContentView: View {
     @StateObject private var coordinator = NavigationCoordinator.shared
     @ObservedObject private var navigationManager = NavigationManager.shared
     @ObservedObject private var routeManager = RouteNavigationManager.shared
-    @ObservedObject private var mapData = MapDataService.shared
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.colorScheme) private var colorScheme
     @State private var searchText = ""
     @State private var showLoading: Bool
+    @State private var hasStartedPrewarm = false
     @AppStorage("hasSeenWelcomeSplash") private var hasSeenWelcomeSplash = false
     #if os(macOS)
     @State private var isMacSidebarVisible: Bool = true
@@ -61,6 +61,18 @@ struct ContentView: View {
                 }
             }
         }
+        .task(priority: .utility) {
+            guard !hasStartedPrewarm else { return }
+            hasStartedPrewarm = true
+            await Task.detached(priority: .utility) {
+                await withTaskGroup(of: Void.self) { group in
+                    group.addTask { TransitTraceService.shared.loadGraphsIfNeeded() }
+                    group.addTask { LocalCSARoutingService.shared.preloadAsync() }
+                    group.addTask { StationExitsService.shared.preloadAsync() }
+                    group.addTask { CrowdAffluenceService.shared.preloadAsync() }
+                }
+            }.value
+        }
         #else
         ZStack {
             GeometryReader { geometry in
@@ -101,6 +113,18 @@ struct ContentView: View {
                     }
                 }
             }
+        }
+        .task(priority: .utility) {
+            guard !hasStartedPrewarm else { return }
+            hasStartedPrewarm = true
+            await Task.detached(priority: .utility) {
+                await withTaskGroup(of: Void.self) { group in
+                    group.addTask { TransitTraceService.shared.loadGraphsIfNeeded() }
+                    group.addTask { LocalCSARoutingService.shared.preloadAsync() }
+                    group.addTask { StationExitsService.shared.preloadAsync() }
+                    group.addTask { CrowdAffluenceService.shared.preloadAsync() }
+                }
+            }.value
         }
         #endif
     }
@@ -217,6 +241,14 @@ struct ContentView: View {
                 }
             }
         }
+        .onChange(of: coordinator.selectedLiveVehicle?.id) { _, newId in
+            if newId != nil {
+                withAnimation(.spring(response: 0.36, dampingFraction: 0.84)) {
+                    coordinator.selectedTab = "Explore"
+                    isMacSidebarVisible = true
+                }
+            }
+        }
     }
     #endif
 
@@ -325,6 +357,14 @@ struct ContentView: View {
                 }
             }
             .onChange(of: coordinator.selectedStation?.id) { _, newId in
+                if newId != nil {
+                    withAnimation(.spring(response: 0.38, dampingFraction: 0.82)) {
+                        coordinator.selectedTab = "Explore"
+                        coordinator.exploreSheetDetent = .medium
+                    }
+                }
+            }
+            .onChange(of: coordinator.selectedLiveVehicle?.id) { _, newId in
                 if newId != nil {
                     withAnimation(.spring(response: 0.38, dampingFraction: 0.82)) {
                         coordinator.selectedTab = "Explore"
@@ -537,6 +577,11 @@ struct ContentView: View {
                         coordinator.selectedStation = nil
                     }
                 }
+                if coordinator.selectedLiveVehicle != nil {
+                    withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
+                        coordinator.clearLiveVehicle()
+                    }
+                }
                 #if canImport(UIKit)
                 UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
                 #endif
@@ -606,6 +651,15 @@ struct ContentView: View {
                     selectedDetent: $coordinator.exploreSheetDetent
                 )
             }
+        } else if let liveVehicle = coordinator.selectedLiveVehicle {
+            LiveVehicleDetailSheet(
+                initialVehicle: liveVehicle,
+                onDismiss: {
+                    withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
+                        coordinator.clearLiveVehicle()
+                    }
+                }
+            )
         } else if let previewJourney = coordinator.previewJourney {
             DuoJourneyPreviewPanel(journey: previewJourney)
         } else {
@@ -657,6 +711,15 @@ struct ContentView: View {
                     selectedDetent: $coordinator.exploreSheetDetent
                 )
             }
+        } else if let liveVehicle = coordinator.selectedLiveVehicle {
+            LiveVehicleDetailSheet(
+                initialVehicle: liveVehicle,
+                onDismiss: {
+                    withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
+                        coordinator.clearLiveVehicle()
+                    }
+                }
+            )
         } else if let previewJourney = coordinator.previewJourney {
             DuoJourneyPreviewPanel(journey: previewJourney)
         } else {

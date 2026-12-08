@@ -1063,7 +1063,7 @@ struct JourneyRow: View {
                 let isBus = display.commercial_mode?.lowercased().contains("bus") == true || display.physical_mode?.lowercased().contains("bus") == true
                 if isBus || label.count > 3 {
                     Text(label)
-                        .font(.system(size: 10, weight: .bold, design: .rounded))
+                        .font(isBus ? .custom("IDFVoyageur-Medium", size: 10) : .system(size: 10, weight: .bold, design: .rounded))
                         .foregroundColor(Color(hex: display.text_color ?? "FFFFFF"))
                         .padding(.horizontal, 6)
                         .frame(minWidth: 26)
@@ -1164,7 +1164,7 @@ struct SectionDetailView: View {
                             let isBus = display.commercial_mode?.lowercased().contains("bus") == true || display.physical_mode?.lowercased().contains("bus") == true
                             if isBus || label.count > 3 {
                                 Text(label)
-                                    .font(.system(size: 12, weight: .bold, design: .rounded))
+                                    .font(isBus ? .custom("IDFVoyageur-Medium", size: 12) : .system(size: 12, weight: .bold, design: .rounded))
                                     .foregroundColor(Color(hex: display.text_color ?? "FFFFFF"))
                                     .padding(.horizontal, 8)
                                     .frame(minWidth: 32)

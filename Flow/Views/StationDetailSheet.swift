@@ -41,6 +41,12 @@ struct StationDetailSheet: View {
     @State private var bufferTask: Task<Void, Never>?
     @State private var wsTimeoutTask: Task<Void, Never>?
 
+    // SNCF TER / TGV / Intercités + Plans des quais
+    @State private var sncfStation: SNCFStationInfo? = nil
+    @State private var sncfDepartures: [Departure] = []
+    @State private var isLoadingSNCF: Bool = false
+    @State private var stationPlatforms: [StationPlatformGeometry] = []
+
     @Environment(\.dismiss) var dismiss
     @Environment(\.colorScheme) var colorScheme
     @Environment(\.duoPosture) var duoPosture
@@ -63,10 +69,19 @@ struct StationDetailSheet: View {
         var resumeTime: String? = nil  // nil = service actif, sinon "HH:mm" du premier train
     }
 
+    struct DepartureSlot: Hashable {
+        let time: String
+        let missionCode: String?
+    }
+
     struct DirectionGroup: Identifiable {
         let id: String
         let direction: String
-        var times: [String]
+        var slots: [DepartureSlot]
+
+        var times: [String] {
+            slots.map(\.time)
+        }
     }
 
     @ViewBuilder
@@ -86,7 +101,7 @@ struct StationDetailSheet: View {
                         .foregroundColor(.gray)
                 }
             }
-        } else if departures.isEmpty && !hasActiveLines && gpeLines.isEmpty && !isLoading {
+        } else if departures.isEmpty && !hasActiveLines && gpeLines.isEmpty && !isLoading && sncfStation == nil && sncfDepartures.isEmpty {
             Text("Aucun départ trouvé.")
                 .foregroundColor(.secondary)
         } else {
@@ -134,7 +149,8 @@ struct StationDetailSheet: View {
                         mainType: currentMerged.mainType,
                         lines: updatedLines,
                         city: currentMerged.city,
-                        prioritizedLine: newPrio
+                        prioritizedLine: newPrio,
+                        uicCode: currentMerged.uicCode
                     )
                 } else {
                     mergedStation = station
@@ -434,6 +450,17 @@ struct StationDetailSheet: View {
                     
                     // Departures / Line Group rows
                     VStack(spacing: 20) {
+                        // Section SNCF Grandes Lignes & TER + Plan des quais
+                        if let activeSncfStation = sncfStation {
+                            sncfTrainsAndPlatformsSection(for: activeSncfStation)
+                        }
+
+                        // Bandeau clé API optionnelle pour Lyon / Strasbourg si non configurée
+                        if (CityManager.shared.activeCity == .lyon && !APIKeyStore.shared.hasKey(for: .tcl))
+                            || (CityManager.shared.activeCity == .strasbourg && !APIKeyStore.shared.hasKey(for: .cts)) {
+                            regionalAPIKeyHintBanner(for: CityManager.shared.activeCity)
+                        }
+
                         let filteredGroups = groups.filter { group in
                             if selectedMode == "Tout" { return true }
                             return group.mode?.lowercased().contains(selectedMode.lowercased()) ?? false
@@ -677,6 +704,8 @@ struct StationDetailSheet: View {
     private func setupStation() {
         self.errorMessage = nil
         self.departures = []
+        self.sncfDepartures = []
+        self.stationPlatforms = []
         self.mergedStation = station
         self.recomputeDepartureGroups()
         
@@ -689,18 +718,28 @@ struct StationDetailSheet: View {
             loadDepartures(for: station)
             return
         }
+
+        let matchedSNCF = SNCFTrainService.shared.matchingStation(for: station)
+        self.sncfStation = matchedSNCF
+        if let matchedSNCF {
+            loadSNCFData(for: matchedSNCF, force: false)
+        }
         
-        // Charger immédiatement les départs pour la station d'origine (Métro / RER)
+        // Charger immédiatement les départs pour la station d'origine (Métro / RER / réseau régional)
         let hasActiveLines = station.lines.contains { !["15", "16", "17", "18"].contains($0.name) }
         if hasActiveLines {
             loadDepartures(for: station)
         }
         
-        // Lancer la recherche des bus proches et la fusion en arrière-plan
+        // Lancer la recherche des bus proches et la fusion en arrière-plan (Paris/IDFM uniquement)
         loadNearbyBusesAndMerge()
         
-        // Charger l'état des ascenseurs
-        fetchElevators()
+        // Charger l'état des ascenseurs (Paris/IDFM uniquement)
+        if CityManager.shared.activeCity == .paris {
+            fetchElevators()
+        } else {
+            self.elevatorStatus = nil
+        }
     }
     
     private func fetchElevators() {
@@ -713,8 +752,238 @@ struct StationDetailSheet: View {
             }
     }
 
+    private func loadSNCFData(for info: SNCFStationInfo, force: Bool) {
+        isLoadingSNCF = true
+        let targetUIC = info.uicCode
+        Task { @MainActor in
+            async let fetchedDeps = SNCFTrainService.shared.fetchTrainDepartures(for: info, force: force)
+            async let fetchedPlatforms = StationPlatformService.shared.platforms(for: info)
+            let (deps, platforms) = await (fetchedDeps, fetchedPlatforms)
+            guard self.sncfStation?.uicCode == targetUIC else { return }
+            self.sncfDepartures = deps
+            self.stationPlatforms = platforms
+            self.isLoadingSNCF = false
+        }
+    }
+
+    private func focusPlatformOnMap(trackRef: String?) {
+        guard let info = sncfStation else { return }
+        preferences.triggerHapticImpact(1)
+        Task { @MainActor in
+            let platforms = stationPlatforms.isEmpty
+                ? await StationPlatformService.shared.platforms(for: info)
+                : stationPlatforms
+            if stationPlatforms.isEmpty {
+                stationPlatforms = platforms
+            }
+            let payload = HighlightedStationPlatform(
+                stationName: info.name,
+                uicCode: info.uicCode,
+                stationCoordinate: info.coordinate,
+                selectedTrackRef: trackRef,
+                platforms: platforms
+            )
+            NavigationCoordinator.shared.focusOnPlatform(payload)
+            selectedDetent?.wrappedValue = NavigationCoordinator.compactRouteSheetDetent
+        }
+    }
+
+    @ViewBuilder
+    private func sncfTrainsAndPlatformsSection(for info: SNCFStationInfo) -> some View {
+        let labeledRefs: [String] = {
+            var seen = Set<String>()
+            var out: [String] = []
+            for plat in stationPlatforms {
+                for ref in plat.refs where !ref.isEmpty && seen.insert(ref).inserted {
+                    out.append(ref)
+                }
+            }
+            return out
+        }()
+
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("TRAINS GRANDES LIGNES & TER")
+                    .font(.system(.caption, design: .rounded))
+                    .fontWeight(.bold)
+                    .foregroundColor(.secondary)
+
+                Spacer()
+
+                if !stationPlatforms.isEmpty {
+                    Button {
+                        focusPlatformOnMap(trackRef: nil)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "map.fill")
+                                .font(.caption2.weight(.bold))
+                            Text("Plan des quais")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .foregroundColor(.blue)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.blue.opacity(0.14), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 10)
+
+            if !labeledRefs.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(labeledRefs.prefix(24), id: \.self) { ref in
+                            let isSelected = NavigationCoordinator.shared.highlightedStationPlatform?.uicCode == info.uicCode
+                                && NavigationCoordinator.shared.highlightedStationPlatform?.selectedTrackRef == ref
+                            Button {
+                                focusPlatformOnMap(trackRef: ref)
+                            } label: {
+                                Text("Voie \(ref)")
+                                    .font(.system(size: 11, weight: .bold, design: .rounded))
+                                    .foregroundColor(isSelected ? .white : .primary)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 5)
+                                    .background(
+                                        isSelected ? Color.blue : Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.07),
+                                        in: Capsule()
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 20)
+                }
+            }
+
+            if isLoadingSNCF && sncfDepartures.isEmpty {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Chargement des TGV & TER...")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+                .padding(.horizontal, 20)
+            } else if sncfDepartures.isEmpty {
+                LiquidGlassCard(cornerRadius: 16, padding: 14) {
+                    Text("Aucun départ TGV / TER imminent sur les 3 prochaines heures.")
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(.horizontal)
+            } else {
+                LiquidGlassCard(cornerRadius: 18, padding: 12) {
+                    VStack(spacing: 0) {
+                        let visibleTrains = Array(sncfDepartures.prefix(12))
+                        ForEach(Array(visibleTrains.enumerated()), id: \.element.id) { idx, dep in
+                            let di = dep.displayInformations
+                            let sdt = dep.stopDateTime
+                            let brandLabel = di.label ?? "TER"
+                            let brandColor = Color(hex: di.color ?? "004494")
+                            let timeStr = DateFormat.formatTime(from: sdt.departureDateTime)
+                            let remStr = DateFormat.timeRemaining(from: sdt.departureDateTime)
+
+                            HStack(spacing: 10) {
+                                LineIcon(type: .train, lineId: brandLabel, size: 28, customColor: brandColor)
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(di.direction ?? "Destination")
+                                            .font(.system(.subheadline, design: .rounded).weight(.semibold))
+                                            .foregroundColor(.primary)
+                                            .lineLimit(1)
+
+                                        if let num = sdt.trainNumber, !num.isEmpty {
+                                            Text("n°\(num)")
+                                                .font(.caption2.weight(.medium))
+                                                .foregroundColor(.secondary)
+                                        }
+                                    }
+
+                                    HStack(spacing: 6) {
+                                        Text(timeStr)
+                                            .font(.caption.weight(.bold))
+                                            .foregroundColor(.primary)
+                                        if !remStr.isEmpty {
+                                            Text("• \(remStr)")
+                                                .font(.caption)
+                                                .foregroundColor(.secondary)
+                                        }
+                                        if sdt.isCancelled == true {
+                                            Text("Supprimé")
+                                                .font(.caption2.weight(.bold))
+                                                .foregroundColor(.red)
+                                        } else if let delay = sdt.delayMinutes, delay > 0 {
+                                            Text("+\(delay) min")
+                                                .font(.caption2.weight(.bold))
+                                                .foregroundColor(.orange)
+                                        }
+                                    }
+                                }
+
+                                Spacer()
+
+                                if let track = sdt.platform, !track.isEmpty {
+                                    Button {
+                                        focusPlatformOnMap(trackRef: track)
+                                    } label: {
+                                        HStack(spacing: 3) {
+                                            Image(systemName: "mappin.and.ellipse")
+                                                .font(.system(size: 10, weight: .bold))
+                                            Text(track.lowercased().contains("hall") ? track : "Voie \(track)")
+                                                .font(.system(size: 11, weight: .heavy, design: .rounded))
+                                        }
+                                        .foregroundColor(.white)
+                                        .padding(.horizontal, 9)
+                                        .padding(.vertical, 6)
+                                        .background(Color.blue, in: Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.vertical, 8)
+
+                            if idx < visibleTrains.count - 1 {
+                                Divider()
+                            }
+                        }
+
+                        Text("Données SNCF (ODbL), via Train Nomade")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .trailing)
+                            .padding(.top, 6)
+                    }
+                }
+                .padding(.horizontal)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func regionalAPIKeyHintBanner(for city: FlowCityId) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "key.fill")
+                .font(.subheadline)
+                .foregroundColor(.indigo)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Clé API optionnelle (\(city.shortNetworkBadge))")
+                    .font(.caption.weight(.bold))
+                Text("Ajoutez votre clé gratuite dans Mon Compte → Clés API pour le temps réel urbain \(city.shortName).")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+            }
+            Spacer()
+        }
+        .padding(12)
+        .background(Color.indigo.opacity(0.10), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .padding(.horizontal)
+    }
+
     private func loadNearbyBusesAndMerge() {
-        if isRunningForPreviews || station.mainType == .bus {
+        if isRunningForPreviews || station.mainType == .bus || CityManager.shared.activeCity != .paris {
             self.mergedStation = station
             return
         }
@@ -819,7 +1088,8 @@ struct StationDetailSheet: View {
                     mainType: stationMainType,
                     lines: existingLines,
                     city: stationCity,
-                    prioritizedLine: stationPrioritizedLine
+                    prioritizedLine: stationPrioritizedLine,
+                    uicCode: self.station.uicCode
                 )
                 
                 await MainActor.run {
@@ -915,16 +1185,32 @@ struct StationDetailSheet: View {
             let timeStr = "\(minutesAway) min"
 
             let dirName = info.direction ?? "Inconnue"
+            let rawHeadsign = info.headsign?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .uppercased()
+            let missionCode: String? = {
+                guard type == .rer || type == .transilien || type == .train else { return nil }
+                if let hs = rawHeadsign, hs.count >= 3 && hs.count <= 6 {
+                    return hs
+                }
+                return MissionCodeCatalog.missionCode(
+                    forLine: label,
+                    type: type,
+                    originName: currentStation.name,
+                    terminusName: dirName
+                )
+            }()
+            let slot = DepartureSlot(time: timeStr, missionCode: missionCode)
             if var group = groups[lineKey],
                 let dirIndex = group.directions.firstIndex(where: { $0.direction == dirName })
             {
-                if group.directions[dirIndex].times.count < 2 {
-                    group.directions[dirIndex].times.append(timeStr)
+                if group.directions[dirIndex].slots.count < 2 {
+                    group.directions[dirIndex].slots.append(slot)
                     groups[lineKey] = group
                 }
             } else {
                 groups[lineKey]?.directions.append(
-                    DirectionGroup(id: "\(lineKey)-\(dirName)", direction: dirName, times: [timeStr]))
+                    DirectionGroup(id: "\(lineKey)-\(dirName)", direction: dirName, slots: [slot]))
             }
         }
 
@@ -990,8 +1276,13 @@ struct StationDetailSheet: View {
                     continue
                 }
                 
-                let colorHex = MapDataService.shared.lineColorCache[localLine.name]?.toHex() 
-                    ?? resolveLineColor(localLine.name, type: localLine.type).toHex() 
+                let busIdHint = localLine.type == .bus
+                    ? station.platforms.first(where: { $0.type == .bus && $0.lineName == localLine.name })?.stopAreaId
+                    : nil
+                let colorHex = (localLine.type == .bus
+                    ? MapDataService.shared.busColorHex(forName: localLine.name, lineIdHint: busIdHint)
+                    : nil)
+                    ?? resolveLineColor(localLine.name, type: localLine.type, lineIdHint: busIdHint).toHex()
                     ?? "000000"
                 
                 let hour = Calendar.current.component(.hour, from: Date())
@@ -1207,6 +1498,29 @@ struct StationDetailSheet: View {
 
         isLoading = true
         errorMessage = nil
+
+        if force, let activeSncfStation = sncfStation {
+            loadSNCFData(for: activeSncfStation, force: true)
+        }
+
+        // Réseaux régionaux hors Paris ("regional:<cityId>:<stopId>")
+        let regionalPlatforms = activeStation.platforms.filter { $0.id.hasPrefix("regional:") }
+        if !regionalPlatforms.isEmpty, CityManager.shared.activeCity != .paris {
+            let activeCity = CityManager.shared.activeCity
+            let rawStopIds = Array(Set(regionalPlatforms.map { RegionalTransitService.stripRegionalPrefix($0.id) }))
+            Task { @MainActor in
+                let regionalDeps = await RegionalTransitService.shared.fetchDepartures(
+                    city: activeCity,
+                    stopIds: rawStopIds,
+                    stationName: activeStation.name
+                )
+                guard self.currentStation.id == activeStation.id else { return }
+                self.departures = regionalDeps
+                self.isLoading = false
+                self.recomputeDepartureGroups()
+            }
+            return
+        }
 
         var queryIds = Set<String>()
         var queryIdTypes = [String: TransportType]()
@@ -1563,7 +1877,7 @@ private struct LineGroupRowSheet: View {
     private var lineHeader: some View {
         HStack(spacing: 10) {
             let assetName = TransportType.getAssetName(mode: group.mode, label: group.label)
-            if AssetPresenceCache.exists(assetName) {
+            if MapDataService.shared.currentActiveCityCode == .paris, AssetPresenceCache.exists(assetName) {
                 Image(assetName)
                     .resizable()
                     .scaledToFit()
@@ -1574,7 +1888,7 @@ private struct LineGroupRowSheet: View {
                 
                 if group.mode == "RER" || group.mode == "Train" || isBus || group.label.count > 3 {
                     Text(group.label)
-                        .font(.subheadline).bold()
+                        .font(isBus ? .custom("IDFVoyageur-Medium", size: 15) : .subheadline.bold())
                         .foregroundColor(Color(hex: group.text_color ?? "FFFFFF"))
                         .padding(.horizontal, (isBus || group.label.count > 3) ? 8 : 4)
                         .frame(minWidth: isBus ? 45 : 36)
@@ -1729,7 +2043,8 @@ private struct LineGroupRowSheet: View {
                             let val = Int(String(parts.first ?? "0")) ?? 0
                             return val > 59
                         }
-                        ForEach(Array(direction.times.enumerated()), id: \.offset) { tIndex, time in
+                        ForEach(Array(direction.slots.enumerated()), id: \.offset) { tIndex, slot in
+                            let time = slot.time
                             let parts = time.split(separator: " ", maxSplits: 1)
                             let minuteValue = Int(String(parts.first ?? "0")) ?? 0
                             let suffix = parts.count > 1 ? " \(parts.last!)" : ""
@@ -1737,16 +2052,26 @@ private struct LineGroupRowSheet: View {
                             let displayStr = isLongWait ? (minuteValue % 60 == 0 ? "dans \(minuteValue / 60)h" : "dans \(minuteValue / 60)h\(String(format: "%02d", minuteValue % 60))") : "\(minuteValue)\(suffix)"
                             let currentColor = isLongWait ? Color.secondary : timeColor
                             
-                            HStack(spacing: 0) {
+                            HStack(spacing: 4) {
+                                if let mission = slot.missionCode, !mission.isEmpty {
+                                    Text(mission)
+                                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                        .foregroundColor(.primary)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1.5)
+                                        .background(Color.primary.opacity(0.09), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                                }
                                 Text(displayStr)
                                     .contentTransition(.numericText())
                                     .animation(.spring(duration: 0.2), value: minuteValue)
-                                if tIndex < direction.times.count - 1 {
-                                    Text(", ")
+                                    .font(.subheadline).bold()
+                                    .foregroundColor(currentColor)
+                                if tIndex < direction.slots.count - 1 {
+                                    Text("·")
+                                        .font(.subheadline).bold()
+                                        .foregroundColor(.secondary)
                                 }
                             }
-                            .font(.subheadline).bold()
-                            .foregroundColor(currentColor)
                         }
                         Image(systemName: "wifi")
                             .font(.caption2)

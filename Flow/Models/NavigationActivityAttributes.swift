@@ -15,6 +15,7 @@ nonisolated struct NavigationActivityAttributes: ActivityAttributes {
         var progress: Double?  // 0.0 to 1.0
         var stops: [String]?
         var currentLegIndex: Int?
+        var fontStyle: String?
     }
 
     // Fixed properties

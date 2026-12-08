@@ -17,8 +17,6 @@ struct LineIcon: View {
         self.size = size
         if let hex = line.colorHex, !hex.isEmpty {
             self.customColor = Color(hex: hex)
-        } else if line.type == .bus {
-            self.customColor = MapDataService.shared.lineColorCache[line.lineId] ?? resolveLineColor(line.lineId, type: line.type)
         } else {
             self.customColor = resolveLineColor(line.lineId, type: line.type)
         }
@@ -31,8 +29,6 @@ struct LineIcon: View {
         self.size = size
         if let customColor {
             self.customColor = customColor
-        } else if type == .bus {
-            self.customColor = MapDataService.shared.lineColorCache[lineId] ?? resolveLineColor(lineId, type: type)
         } else {
             self.customColor = resolveLineColor(lineId, type: type)
         }
@@ -97,20 +93,21 @@ struct LineIcon: View {
                 .frame(width: size, height: size)
                 
             case .rer, .transilien, .train:
-                // Carré arrondi pour RER et Transiliens (rx = 0.225 officiel)
                 let cornerRadius = size * 0.225
                 let offset = opticalOffset(for: clean, size: size)
+                let isLongTrainBrand = clean.count > 2
                 ZStack {
                     RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                         .fill(effectiveBg)
                     Text(clean)
-                        .font(.system(size: size * 0.58, weight: .bold, design: .default))
+                        .font(.system(size: isLongTrainBrand ? size * 0.36 : size * 0.58, weight: .bold, design: .default))
                         .foregroundColor(textColor)
                         .lineLimit(1)
-                        .minimumScaleFactor(0.5)
+                        .minimumScaleFactor(0.45)
+                        .padding(.horizontal, isLongTrainBrand ? 4 : 0)
                         .offset(x: offset.x, y: offset.y)
                 }
-                .frame(width: size, height: size)
+                .frame(width: isLongTrainBrand ? max(size * 1.35, CGFloat(clean.count) * size * 0.34 + size * 0.35) : size, height: size)
                 
             case .tram:
                 // Charte Tramway inspirée des logos .SVG (fond blanc, 2 barres couleur, texte sombre #25303B)
@@ -157,7 +154,9 @@ struct LineIcon: View {
                     RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                         .fill(effectiveBg)
                     Text(clean)
-                        .font(.system(size: isLong ? size * 0.34 : (clean.count > 2 ? size * 0.40 : size * 0.48), weight: .bold, design: .default))
+                        .font(type == .bus
+                            ? .custom("IDFVoyageur-Medium", size: isLong ? size * 0.34 : (clean.count > 2 ? size * 0.40 : size * 0.48))
+                            : .system(size: isLong ? size * 0.34 : (clean.count > 2 ? size * 0.40 : size * 0.48), weight: .bold, design: .default))
                         .foregroundColor(textColor)
                         .lineLimit(1)
                         .minimumScaleFactor(0.5)
@@ -179,6 +178,12 @@ struct LineIcon: View {
     }
 
     private var resolvedAssetName: String? {
+        let upperClean = cleanLineId.uppercased()
+        let isNationalTrain = ["TGV", "OUIGO", "TER", "IC", "LYRIA", "TGV INOUI", "INTERCITES", "INTERCITÉS"].contains(upperClean)
+        guard !isNationalTrain, MapDataService.shared.currentActiveCityCode == .paris else {
+            return nil
+        }
+
         let primary = self.assetName
         if AssetPresenceCache.exists(primary) {
             return primary

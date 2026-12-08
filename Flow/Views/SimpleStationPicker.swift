@@ -176,8 +176,8 @@ struct SimpleStationPicker: View {
         searchResults = immediateRanked
 
         let tokenVariants = StationSuggestionEngine.accentVariants(for: tokens[0])
-        let parisCenter = CLLocationCoordinate2D(latitude: 48.8566, longitude: 2.3522)
-        let searchCenter = userLoc ?? parisCenter
+        let activeCityCenter = CityManager.shared.activeCity.defaultCenter
+        let searchCenter = userLoc ?? activeCityCenter
         let container = SwiftDataStack.shared.container
 
         searchTask = Task {

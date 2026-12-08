@@ -26,6 +26,12 @@
 	<array>
 		<string>com.antoinebleuze.flow.planItinerary</string>
 	</array>
+	<key>UIAppFonts</key>
+	<array>
+		<string>IDFVoyageur-Regular.otf</string>
+		<string>IDFVoyageur-Medium.otf</string>
+		<string>IDFVoyageur-Bold.otf</string>
+	</array>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>location</string>

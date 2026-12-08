@@ -1300,7 +1300,8 @@ class NavigationManager: NSObject, ObservableObject {
             remainingTime: nil,
             progress: nil,
             stops: nil,
-            currentLegIndex: nil
+            currentLegIndex: nil,
+            fontStyle: UserDefaults(suiteName: "group.AntoineBleuze.Flow")?.string(forKey: "liveActivityFontStyle")
         )
 
         do {
@@ -1361,7 +1362,8 @@ class NavigationManager: NSObject, ObservableObject {
             remainingTime: remainingTime,
             progress: progress,
             stops: stopsList,
-            currentLegIndex: legIdx
+            currentLegIndex: legIdx,
+            fontStyle: UserDefaults(suiteName: "group.AntoineBleuze.Flow")?.string(forKey: "liveActivityFontStyle")
         )
 
         Task {

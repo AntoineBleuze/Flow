@@ -312,7 +312,7 @@ struct WidgetLineLogo: View {
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .fill(bgFillColor)
                 Text(display)
-                    .font(.system(size: isLong ? size * 0.34 : (display.count > 2 ? size * 0.40 : size * 0.48), weight: .bold, design: .default))
+                    .font(LiveActivityFont.font(size: isLong ? size * 0.34 : (display.count > 2 ? size * 0.40 : size * 0.48), weight: .medium, style: LiveActivityFontStyle.idfVoyageur.rawValue))
                     .foregroundColor(textFillColor)
                     .lineLimit(1)
                     .minimumScaleFactor(0.5)

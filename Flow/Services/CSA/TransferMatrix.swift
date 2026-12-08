@@ -16,7 +16,7 @@ nonisolated struct TransferKey: Hashable, Sendable, Codable {
 }
 
 /// Caractéristiques physiques et de confort d'une correspondance intra-station.
-struct TransferSpec: Sendable, Equatable, Codable {
+nonisolated struct TransferSpec: Sendable, Equatable, Codable {
     /// Temps physique de marche quai-à-quai (secondes) utilisé pour la faisabilité horaire CSA.
     let walkTimeSeconds: Int32
     /// Malus additionnel d'inconfort (secondes équivalentes : longs tapis roulants, escaliers, foule).
@@ -29,7 +29,7 @@ struct TransferSpec: Sendable, Equatable, Codable {
 }
 
 /// Pôle d'échange multi-gares connecté par couloirs souterrains (ex: Châtelet <-> Châtelet - Les Halles).
-struct InterStationPoleLink: Sendable, Equatable {
+nonisolated struct InterStationPoleLink: Sendable, Equatable {
     let fromStationId: Int32
     let fromLine: Int32
     let toStationId: Int32
@@ -38,7 +38,7 @@ struct InterStationPoleLink: Sendable, Equatable {
 }
 
 /// Matrice des temps de correspondance intra-station et inter-pôles pour le moteur CSA.
-struct TransferMatrix: Sendable, Equatable {
+nonisolated struct TransferMatrix: Sendable, Equatable {
     /// Durée par défaut appliquée lorsqu'aucune règle spécifique n'est définie (3 minutes = 180s).
     let defaultTransferSeconds: Int32
     private(set) var rules: [TransferKey: TransferSpec]

@@ -72,6 +72,44 @@ actor TransportDataImporter {
         }
     }
     
+    private nonisolated static let importerLock = NSLock()
+    private nonisolated(unsafe) static var cachedBackgroundImporter: TransportDataImporter?
+
+    private nonisolated static func backgroundImporter(for container: ModelContainer) -> TransportDataImporter {
+        importerLock.lock()
+        defer { importerLock.unlock() }
+        if let existing = cachedBackgroundImporter {
+            return existing
+        }
+        let created = TransportDataImporter(modelContainer: container)
+        cachedBackgroundImporter = created
+        return created
+    }
+
+    /// Exécute la requête SwiftData et la conversion en `[MapStation]` hors du `@MainActor`.
+    nonisolated static func fetchBusStationsBackground(
+        container: ModelContainer,
+        minLat: Double,
+        maxLat: Double,
+        minLon: Double,
+        maxLon: Double
+    ) async -> [MapStation] {
+        await Task.detached(priority: .userInitiated) {
+            let importer = backgroundImporter(for: container)
+            do {
+                return try await importer.fetchBusStations(
+                    minLat: minLat,
+                    maxLat: maxLat,
+                    minLon: minLon,
+                    maxLon: maxLon
+                )
+            } catch {
+                print("❌ [Bus Fetch] Error: \(error)")
+                return []
+            }
+        }.value
+    }
+
     /// Effectue un fetch ciblé géographique pour les bus afin d'éviter le chargement sur le MainActor
     func fetchBusStops(minLat: Double, maxLat: Double, minLon: Double, maxLon: Double) throws -> [StopPointModel] {
         let fetchDescriptor = FetchDescriptor<StopPointModel>(
@@ -82,6 +120,50 @@ actor TransportDataImporter {
             }
         )
         return try modelContext.fetch(fetchDescriptor)
+    }
+
+    /// Fetch + conversion complète en modèles `Sendable` `[MapStation]` à l'intérieur du `@ModelActor`.
+    func fetchBusStations(minLat: Double, maxLat: Double, minLon: Double, maxLon: Double) throws -> [MapStation] {
+        let entities = try fetchBusStops(minLat: minLat, maxLat: maxLat, minLon: minLon, maxLon: maxLon)
+        let groupedByStopId = Dictionary(grouping: entities) { $0.physicalStopId }
+
+        var busStations: [MapStation] = []
+        busStations.reserveCapacity(groupedByStopId.count)
+
+        for (stopId, stopEntities) in groupedByStopId {
+            guard let first = stopEntities.first else { continue }
+            let exactCoordinate = CLLocationCoordinate2D(latitude: first.latitude, longitude: first.longitude)
+
+            let platforms: [StopPoint] = stopEntities.map { entity in
+                StopPoint(
+                    id: entity.physicalStopId,
+                    stopAreaId: entity.stopAreaId,
+                    name: entity.name,
+                    coordinate: CLLocationCoordinate2D(latitude: entity.latitude, longitude: entity.longitude),
+                    type: .bus,
+                    lineName: entity.lineName
+                )
+            }
+
+            let uniqueLines = Set(stopEntities.map { StationLine(name: $0.lineName, type: .bus) })
+            let sortedLines = Array(uniqueLines).sorted {
+                $0.name.localizedStandardCompare($1.name) == .orderedAscending
+            }
+
+            busStations.append(
+                MapStation(
+                    id: "bus__\(stopId)",
+                    name: first.name,
+                    coordinate: exactCoordinate,
+                    platforms: platforms,
+                    isHub: false,
+                    mainType: .bus,
+                    lines: sortedLines,
+                    city: first.city.isEmpty ? nil : first.city
+                )
+            )
+        }
+        return busStations
     }
 
     /// Recherche asynchrone des arrêts SwiftData hors du `@MainActor` et retourne des modèles `StopPoint` `Sendable`.

@@ -1,6 +1,8 @@
 mod elevators;
+mod gtfs_rt;
 mod itinerary;
 mod passkey;
+mod regional;
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -16,7 +18,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use chrono::{Duration as ChronoDuration, Utc};
+use chrono::{Duration as ChronoDuration, Timelike, Utc};
 use chrono_tz::Europe::Paris;
 use elevators::{
     get_distance_meters, load_elevators_from_disk, normalize_string, parse_elevators_csv,
@@ -89,6 +91,18 @@ struct ScreenMessagesCache {
     last_update: Option<String>,
 }
 
+#[derive(Clone)]
+struct VehicleJourneyCacheEntry {
+    timestamp: u64,
+    data: Value,
+}
+
+#[derive(Clone, Default)]
+struct LiveTrainsCache {
+    timestamp: u64,
+    data: Value,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 struct RuntimeConfig {
@@ -136,6 +150,8 @@ struct AppState {
     is_refreshing_traffic: AtomicBool,
     is_refreshing_screens: AtomicBool,
     departures: RwLock<HashMap<String, DepartureCacheEntry>>,
+    vehicle_journeys: RwLock<HashMap<String, VehicleJourneyCacheEntry>>,
+    live_trains: RwLock<LiveTrainsCache>,
     in_flight_stops: Mutex<HashMap<String, Arc<Notify>>>,
     active_stop_counts: Mutex<HashMap<String, usize>>,
     elevators: RwLock<ElevatorsDb>,
@@ -145,6 +161,7 @@ struct AppState {
     logs: Mutex<VecDeque<String>>,
     cache_file: PathBuf,
     elevators_cache_file: PathBuf,
+    regional: Arc<regional::RegionalState>,
 }
 
 impl AppState {
@@ -568,10 +585,18 @@ struct NavitiaDeparturesResponse {
 }
 
 #[derive(Deserialize)]
+struct RawLink {
+    id: Option<String>,
+    #[serde(rename = "type")]
+    link_type: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct RawDeparture {
     display_informations: Option<RawDisplayInformations>,
     stop_date_time: Option<RawStopDateTime>,
     stop_point: Option<RawStopPoint>,
+    links: Option<Vec<RawLink>>,
 }
 
 #[derive(Deserialize)]
@@ -584,11 +609,13 @@ struct RawDisplayInformations {
     network: Option<String>,
     text_color: Option<String>,
     name: Option<String>,
+    headsign: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct RawStopDateTime {
     departure_date_time: Option<String>,
+    base_departure_date_time: Option<String>,
     stop_point: Option<RawStopPointRef>,
 }
 
@@ -623,6 +650,7 @@ fn raw_to_slim_value(dep: RawDeparture) -> Value {
                 "network": info.network,
                 "text_color": info.text_color,
                 "name": info.name,
+                "headsign": info.headsign,
             })
         })
         .unwrap_or(Value::Null);
@@ -633,6 +661,9 @@ fn raw_to_slim_value(dep: RawDeparture) -> Value {
             let mut obj = serde_json::Map::new();
             if let Some(dt) = s.departure_date_time {
                 obj.insert("departure_date_time".to_string(), Value::String(dt));
+            }
+            if let Some(bdt) = s.base_departure_date_time {
+                obj.insert("base_departure_date_time".to_string(), Value::String(bdt));
             }
             if let Some(sp) = s.stop_point.filter(|p| p.id.is_some()) {
                 obj.insert(
@@ -663,6 +694,16 @@ fn raw_to_slim_value(dep: RawDeparture) -> Value {
             sp_obj.insert("stop_area".to_string(), json!({ "id": sa_id }));
         }
         root.insert("stop_point".to_string(), Value::Object(sp_obj));
+    }
+
+    if let Some(vj_id) = dep
+        .links
+        .into_iter()
+        .flatten()
+        .find(|l| l.link_type.as_deref() == Some("vehicle_journey"))
+        .and_then(|l| l.id)
+    {
+        root.insert("vehicle_journey_id".to_string(), Value::String(vj_id));
     }
 
     Value::Object(root)
@@ -1918,6 +1959,592 @@ async fn get_departures(
     Json(json!({ "departures": [] }))
 }
 
+#[derive(Deserialize, Default)]
+struct VehicleJourneyQuery {
+    force: Option<bool>,
+}
+
+async fn fetch_or_get_vehicle_journey(state: &Arc<AppState>, vj_id: &str, force: bool) -> Option<Value> {
+    let now = now_ms();
+    let ttl_ms = if force { 15_000 } else { 120_000 };
+    {
+        let cache = state.vehicle_journeys.read().await;
+        if let Some(entry) = cache.get(vj_id) {
+            if now.saturating_sub(entry.timestamp) <= ttl_ms {
+                return Some(entry.data.clone());
+            }
+        }
+    }
+
+    let encoded_id: String = vj_id
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{:02X}", b),
+        })
+        .collect();
+    let url = format!(
+        "{}/vehicle_journeys/{}?disable_geojson=true",
+        NAVITIA_BASE, encoded_id
+    );
+
+    match navitia_fetch_typed::<Value>(state, &url).await {
+        Ok(raw) => {
+            let vj = raw
+                .get("vehicle_journeys")
+                .and_then(|v| v.as_array())
+                .and_then(|arr| arr.first());
+
+            let mut stops = Vec::new();
+            if let Some(stop_times) = vj.and_then(|j| j.get("stop_times")).and_then(|s| s.as_array()) {
+                for st in stop_times {
+                    let sp = st.get("stop_point");
+                    let id = sp
+                        .and_then(|p| p.get("id"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let name = sp
+                        .and_then(|p| p.get("name"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let stop_area_id = sp
+                        .and_then(|p| p.get("stop_area"))
+                        .and_then(|sa| sa.get("id"))
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    let lat = sp
+                        .and_then(|p| p.get("coord"))
+                        .and_then(|c| c.get("lat"))
+                        .and_then(|v| v.as_str().and_then(|s| s.parse::<f64>().ok()).or_else(|| v.as_f64()));
+                    let lon = sp
+                        .and_then(|p| p.get("coord"))
+                        .and_then(|c| c.get("lon"))
+                        .and_then(|v| v.as_str().and_then(|s| s.parse::<f64>().ok()).or_else(|| v.as_f64()));
+
+                    stops.push(json!({
+                        "id": id,
+                        "stop_area_id": stop_area_id,
+                        "name": name,
+                        "lat": lat,
+                        "lon": lon,
+                        "arrival_time": st.get("arrival_time").and_then(|v| v.as_str()),
+                        "departure_time": st.get("departure_time").and_then(|v| v.as_str()),
+                        "base_arrival_time": st.get("base_arrival_time").and_then(|v| v.as_str()),
+                        "base_departure_time": st.get("base_departure_time").and_then(|v| v.as_str()),
+                        "skipped_stop": st.get("skipped_stop").and_then(|v| v.as_bool()),
+                    }));
+                }
+            }
+
+            let result = json!({
+                "id": vj.and_then(|j| j.get("id")).and_then(|v| v.as_str()).unwrap_or(vj_id),
+                "name": vj.and_then(|j| j.get("name")).and_then(|v| v.as_str()),
+                "headsign": vj.and_then(|j| j.get("headsign")).and_then(|v| v.as_str()),
+                "stops": stops,
+            });
+
+            {
+                let mut cache = state.vehicle_journeys.write().await;
+                if cache.len() > 600 {
+                    cache.retain(|_, v| now.saturating_sub(v.timestamp) <= 180_000);
+                }
+                cache.insert(
+                    vj_id.to_string(),
+                    VehicleJourneyCacheEntry {
+                        timestamp: now,
+                        data: result.clone(),
+                    },
+                );
+            }
+
+            Some(result)
+        }
+        Err(err) => {
+            state
+                .log("WARN", &format!("vehicle_journey {} error: {}", vj_id, err))
+                .await;
+            let cache = state.vehicle_journeys.read().await;
+            cache.get(vj_id).map(|e| e.data.clone())
+        }
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct LiveTrainsQuery {
+    simulate: Option<bool>,
+}
+
+async fn get_vehicle_journey(
+    AxumPath(raw_id): AxumPath<String>,
+    Query(query): Query<VehicleJourneyQuery>,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    let vj_id = raw_id.trim().to_string();
+    if vj_id.is_empty() {
+        return Json(json!({ "id": vj_id, "stops": [] }));
+    }
+    if vj_id.starts_with("sim_") {
+        let sim_payload = build_simulated_live_trains();
+        if let Some(trains) = sim_payload.get("trains").and_then(|v| v.as_array()) {
+            if let Some(found) = trains.iter().find(|t| t.get("id").and_then(|v| v.as_str()) == Some(vj_id.as_str())) {
+                let stops = found.get("stops").cloned().unwrap_or_else(|| json!([]));
+                return Json(json!({ "id": vj_id, "stops": stops }));
+            }
+        }
+        return Json(json!({ "id": vj_id, "stops": [] }));
+    }
+    if let Some(data) = fetch_or_get_vehicle_journey(&state, &vj_id, query.force.unwrap_or(false)).await {
+        return Json(data);
+    }
+    Json(json!({ "id": vj_id, "stops": [] }))
+}
+
+fn parse_hhmmss_secs(raw: Option<&str>) -> Option<i32> {
+    let s = raw?;
+    let digits: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.len() < 6 {
+        return None;
+    }
+    let h: i32 = digits[0..2].parse().ok()?;
+    let m: i32 = digits[2..4].parse().ok()?;
+    let sec: i32 = digits[4..6].parse().ok()?;
+    Some(h * 3600 + m * 60 + sec)
+}
+
+fn current_paris_secs() -> i32 {
+    let paris_now = Utc::now().with_timezone(&Paris);
+    (paris_now.hour() as i32) * 3600 + (paris_now.minute() as i32) * 60 + (paris_now.second() as i32)
+}
+
+fn classify_transport_type(mode_raw: &str) -> Option<&'static str> {
+    let lower = mode_raw.to_lowercase();
+    if lower.contains("bus") {
+        return None;
+    }
+    if lower.contains("metro") || lower.contains("métro") || lower.contains("subway") {
+        return Some("metro");
+    }
+    if lower.contains("rer") || lower.contains("rapidtransit") {
+        return Some("rer");
+    }
+    if lower.contains("tram") {
+        return Some("tram");
+    }
+    if lower.contains("train") || lower.contains("transilien") || lower.contains("localtrain") {
+        return Some("transilien");
+    }
+    if lower.contains("cable") || lower.contains("câble") || lower.contains("funicular") {
+        return Some("cable");
+    }
+    None
+}
+
+fn format_hhmmss_from_secs(total_secs: i32) -> String {
+    let normalized = total_secs.rem_euclid(86_400);
+    let h = normalized / 3600;
+    let m = (normalized % 3600) / 60;
+    let s = normalized % 60;
+    format!("{:02}{:02}{:02}", h, m, s)
+}
+
+fn build_simulated_live_trains() -> Value {
+    struct SimStopSpec {
+        name: &'static str,
+        lat: f64,
+        lon: f64,
+        offset_secs: i32,
+        delay_secs: i32,
+        skipped: bool,
+    }
+    struct SimTrainSpec {
+        id: &'static str,
+        line_code: &'static str,
+        transport_type: &'static str,
+        color_hex: &'static str,
+        mission_code: Option<&'static str>,
+        direction: &'static str,
+        stops: &'static [SimStopSpec],
+    }
+
+    let now_sec = current_paris_secs();
+    let specs: &[SimTrainSpec] = &[
+        SimTrainSpec {
+            id: "sim_m1_ladefense",
+            line_code: "1",
+            transport_type: "metro",
+            color_hex: "#FFCD00",
+            mission_code: None,
+            direction: "La Défense",
+            stops: &[
+                SimStopSpec { name: "Château de Vincennes", lat: 48.8444, lon: 2.4398, offset_secs: -660, delay_secs: 0, skipped: false },
+                SimStopSpec { name: "Nation", lat: 48.8483, lon: 2.3959, offset_secs: -480, delay_secs: 0, skipped: false },
+                SimStopSpec { name: "Gare de Lyon", lat: 48.8443, lon: 2.3744, offset_secs: -330, delay_secs: 0, skipped: false },
+                SimStopSpec { name: "Bastille", lat: 48.8531, lon: 2.3692, offset_secs: -240, delay_secs: 0, skipped: false },
+                SimStopSpec { name: "Châtelet", lat: 48.8584, lon: 2.3470, offset_secs: -120, delay_secs: 0, skipped: false },
+                SimStopSpec { name: "Louvre - Rivoli", lat: 48.8608, lon: 2.3409, offset_secs: -30, delay_secs: 0, skipped: false },
+                SimStopSpec { name: "Concorde", lat: 48.8655, lon: 2.3214, offset_secs: 120, delay_secs: 0, skipped: false },
+                SimStopSpec { name: "Franklin D. Roosevelt", lat: 48.8691, lon: 2.3095, offset_secs: 240, delay_secs: 0, skipped: false },
+                SimStopSpec { name: "Charles de Gaulle - Étoile", lat: 48.8738, lon: 2.2950, offset_secs: 390, delay_secs: 0, skipped: false },
+                SimStopSpec { name: "Porte Maillot", lat: 48.8780, lon: 2.2825, offset_secs: 540, delay_secs: 0, skipped: false },
+                SimStopSpec { name: "Pont de Neuilly", lat: 48.8848, lon: 2.2591, offset_secs: 720, delay_secs: 0, skipped: false },
+                SimStopSpec { name: "La Défense", lat: 48.8918, lon: 2.2384, offset_secs: 900, delay_secs: 0, skipped: false },
+            ],
+        },
+        SimTrainSpec {
+            id: "sim_m14_pleyel",
+            line_code: "14",
+            transport_type: "metro",
+            color_hex: "#62259D",
+            mission_code: None,
+            direction: "Saint-Denis - Pleyel",
+            stops: &[
+                SimStopSpec { name: "Aéroport d'Orly", lat: 48.7290, lon: 2.3614, offset_secs: -960, delay_secs: 0, skipped: false },
+                SimStopSpec { name: "Villejuif - Gustave Roussy", lat: 48.7933, lon: 2.3489, offset_secs: -660, delay_secs: 0, skipped: false },
+                SimStopSpec { name: "Olympiades", lat: 48.8268, lon: 2.3673, offset_secs: -420, delay_secs: 0, skipped: false },
+                SimStopSpec { name: "Bibliothèque François Mitterrand", lat: 48.8297, lon: 2.3760, offset_secs: -300, delay_secs: 0, skipped: false },
+                SimStopSpec { name: "Bercy", lat: 48.8402, lon: 2.3794, offset_secs: -180, delay_secs: 0, skipped: false },
+                SimStopSpec { name: "Gare de Lyon", lat: 48.8443, lon: 2.3744, offset_secs: -60, delay_secs: 0, skipped: false },
+                SimStopSpec { name: "Châtelet", lat: 48.8584, lon: 2.3470, offset_secs: 90, delay_secs: 0, skipped: false },
+                SimStopSpec { name: "Pyramides", lat: 48.8668, lon: 2.3338, offset_secs: 210, delay_secs: 0, skipped: false },
+                SimStopSpec { name: "Madeleine", lat: 48.8700, lon: 2.3249, offset_secs: 300, delay_secs: 0, skipped: false },
+                SimStopSpec { name: "Saint-Lazare", lat: 48.8756, lon: 2.3256, offset_secs: 420, delay_secs: 0, skipped: false },
+                SimStopSpec { name: "Pont Cardinet", lat: 48.8878, lon: 2.3137, offset_secs: 540, delay_secs: 0, skipped: false },
+                SimStopSpec { name: "Porte de Clichy", lat: 48.8944, lon: 2.3130, offset_secs: 660, delay_secs: 0, skipped: false },
+                SimStopSpec { name: "Mairie de Saint-Ouen", lat: 48.9116, lon: 2.3339, offset_secs: 800, delay_secs: 0, skipped: false },
+                SimStopSpec { name: "Saint-Denis - Pleyel", lat: 48.9182, lon: 2.3463, offset_secs: 960, delay_secs: 0, skipped: false },
+            ],
+        },
+        SimTrainSpec {
+            id: "sim_rera_chessy",
+            line_code: "A",
+            transport_type: "rer",
+            color_hex: "#E3051C",
+            mission_code: Some("ZEUS"),
+            direction: "Marne-la-Vallée Chessy",
+            stops: &[
+                SimStopSpec { name: "Saint-Germain-en-Laye", lat: 48.8986, lon: 2.0947, offset_secs: -1140, delay_secs: 0, skipped: false },
+                SimStopSpec { name: "Nanterre-Préfecture", lat: 48.8959, lon: 2.2230, offset_secs: -660, delay_secs: 0, skipped: false },
+                SimStopSpec { name: "La Défense", lat: 48.8918, lon: 2.2384, offset_secs: -540, delay_secs: 0, skipped: false },
+                SimStopSpec { name: "Charles de Gaulle - Étoile", lat: 48.8738, lon: 2.2950, offset_secs: -360, delay_secs: 0, skipped: false },
+                SimStopSpec { name: "Auber", lat: 48.8722, lon: 2.3292, offset_secs: -180, delay_secs: 0, skipped: false },
+                SimStopSpec { name: "Châtelet - Les Halles", lat: 48.8619, lon: 2.3470, offset_secs: 60, delay_secs: 180, skipped: false },
+                SimStopSpec { name: "Gare de Lyon", lat: 48.8443, lon: 2.3744, offset_secs: 240, delay_secs: 180, skipped: false },
+                SimStopSpec { name: "Nation", lat: 48.8483, lon: 2.3959, offset_secs: 420, delay_secs: 180, skipped: false },
+                SimStopSpec { name: "Vincennes", lat: 48.8473, lon: 2.4329, offset_secs: 600, delay_secs: 180, skipped: false },
+                SimStopSpec { name: "Val de Fontenay", lat: 48.8543, lon: 2.4888, offset_secs: 840, delay_secs: 180, skipped: false },
+                SimStopSpec { name: "Torcy", lat: 48.8398, lon: 2.6548, offset_secs: 1320, delay_secs: 180, skipped: false },
+                SimStopSpec { name: "Marne-la-Vallée Chessy", lat: 48.8698, lon: 2.7826, offset_secs: 1800, delay_secs: 180, skipped: false },
+            ],
+        },
+        SimTrainSpec {
+            id: "sim_rerb_cdg2",
+            line_code: "B",
+            transport_type: "rer",
+            color_hex: "#5291CE",
+            mission_code: Some("ELBA"),
+            direction: "Aéroport Charles de Gaulle 2",
+            stops: &[
+                SimStopSpec { name: "Saint-Rémy-lès-Chevreuse", lat: 48.7027, lon: 2.0714, offset_secs: -1560, delay_secs: 0, skipped: false },
+                SimStopSpec { name: "Massy - Palaiseau", lat: 48.7255, lon: 2.2587, offset_secs: -960, delay_secs: 0, skipped: false },
+                SimStopSpec { name: "Bourg-la-Reine", lat: 48.7802, lon: 2.3125, offset_secs: -660, delay_secs: 0, skipped: false },
+                SimStopSpec { name: "Denfert-Rochereau", lat: 48.8339, lon: 2.3324, offset_secs: -300, delay_secs: 0, skipped: false },
+                SimStopSpec { name: "Saint-Michel Notre-Dame", lat: 48.8534, lon: 2.3444, offset_secs: -90, delay_secs: 0, skipped: false },
+                SimStopSpec { name: "Châtelet - Les Halles", lat: 48.8619, lon: 2.3470, offset_secs: 90, delay_secs: 0, skipped: false },
+                SimStopSpec { name: "Gare du Nord", lat: 48.8809, lon: 2.3553, offset_secs: 270, delay_secs: 0, skipped: false },
+                SimStopSpec { name: "La Plaine Stade de France", lat: 48.9182, lon: 2.3623, offset_secs: 450, delay_secs: 0, skipped: true },
+                SimStopSpec { name: "Aulnay-sous-Bois", lat: 48.9321, lon: 2.4956, offset_secs: 840, delay_secs: 0, skipped: false },
+                SimStopSpec { name: "Parc des Expositions", lat: 48.9735, lon: 2.5149, offset_secs: 1140, delay_secs: 0, skipped: false },
+                SimStopSpec { name: "Aéroport Charles de Gaulle 2", lat: 49.0041, lon: 2.5712, offset_secs: 1500, delay_secs: 0, skipped: false },
+            ],
+        },
+        SimTrainSpec {
+            id: "sim_rerc_sqy",
+            line_code: "C",
+            transport_type: "rer",
+            color_hex: "#F3D03E",
+            mission_code: Some("SARA"),
+            direction: "Saint-Quentin-en-Yvelines",
+            stops: &[
+                SimStopSpec { name: "Gare d'Austerlitz", lat: 48.8423, lon: 2.3652, offset_secs: -480, delay_secs: 0, skipped: false },
+                SimStopSpec { name: "Saint-Michel Notre-Dame", lat: 48.8534, lon: 2.3444, offset_secs: -300, delay_secs: 0, skipped: false },
+                SimStopSpec { name: "Invalides", lat: 48.8623, lon: 2.3143, offset_secs: -120, delay_secs: 0, skipped: false },
+                SimStopSpec { name: "Champ de Mars - Tour Eiffel", lat: 48.8558, lon: 2.2892, offset_secs: 120, delay_secs: 0, skipped: false },
+                SimStopSpec { name: "Issy-Val de Seine", lat: 48.8303, lon: 2.2640, offset_secs: 360, delay_secs: 0, skipped: false },
+                SimStopSpec { name: "Viroflay-Rive-Gauche", lat: 48.8007, lon: 2.1715, offset_secs: 780, delay_secs: 0, skipped: false },
+                SimStopSpec { name: "Versailles-Chantiers", lat: 48.7955, lon: 2.1355, offset_secs: 1020, delay_secs: 0, skipped: false },
+                SimStopSpec { name: "Saint-Quentin-en-Yvelines", lat: 48.7875, lon: 2.0445, offset_secs: 1380, delay_secs: 0, skipped: false },
+            ],
+        },
+        SimTrainSpec {
+            id: "sim_transilienj_gisors",
+            line_code: "J",
+            transport_type: "transilien",
+            color_hex: "#D5C900",
+            mission_code: Some("GISO"),
+            direction: "Gisors",
+            stops: &[
+                SimStopSpec { name: "Gare Saint-Lazare", lat: 48.8763, lon: 2.3252, offset_secs: -600, delay_secs: 0, skipped: false },
+                SimStopSpec { name: "Argenteuil", lat: 48.9470, lon: 2.2579, offset_secs: -240, delay_secs: 0, skipped: false },
+                SimStopSpec { name: "Herblay", lat: 48.9903, lon: 2.1620, offset_secs: 120, delay_secs: 0, skipped: false },
+                SimStopSpec { name: "Conflans-Sainte-Honorine", lat: 48.9968, lon: 2.0990, offset_secs: 360, delay_secs: 0, skipped: false },
+                SimStopSpec { name: "Pontoise", lat: 49.0468, lon: 2.0956, offset_secs: 720, delay_secs: 0, skipped: false },
+                SimStopSpec { name: "Gisors", lat: 49.2849, lon: 1.7847, offset_secs: 1920, delay_secs: 0, skipped: false },
+            ],
+        },
+        SimTrainSpec {
+            id: "sim_t2_bezons",
+            line_code: "T2",
+            transport_type: "tram",
+            color_hex: "#C04191",
+            mission_code: None,
+            direction: "Pont de Bezons",
+            stops: &[
+                SimStopSpec { name: "Porte de Versailles", lat: 48.8323, lon: 2.2877, offset_secs: -420, delay_secs: 0, skipped: false },
+                SimStopSpec { name: "Suzanne Lenglen", lat: 48.8336, lon: 2.2797, offset_secs: -300, delay_secs: 0, skipped: false },
+                SimStopSpec { name: "Issy-Val de Seine", lat: 48.8303, lon: 2.2640, offset_secs: -120, delay_secs: 0, skipped: false },
+                SimStopSpec { name: "Jacques-Henri Lartigue", lat: 48.8249, lon: 2.2584, offset_secs: 60, delay_secs: 0, skipped: false },
+                SimStopSpec { name: "Les Moulineaux", lat: 48.8213, lon: 2.2512, offset_secs: 200, delay_secs: 0, skipped: false },
+                SimStopSpec { name: "Musée de Sèvres", lat: 48.8280, lon: 2.2255, offset_secs: 420, delay_secs: 0, skipped: false },
+                SimStopSpec { name: "Parc de Saint-Cloud", lat: 48.8424, lon: 2.2221, offset_secs: 600, delay_secs: 0, skipped: false },
+                SimStopSpec { name: "Suresnes Longchamp", lat: 48.8675, lon: 2.2216, offset_secs: 840, delay_secs: 0, skipped: false },
+                SimStopSpec { name: "La Défense", lat: 48.8918, lon: 2.2384, offset_secs: 1140, delay_secs: 0, skipped: false },
+                SimStopSpec { name: "Pont de Bezons", lat: 48.9233, lon: 2.2179, offset_secs: 1500, delay_secs: 0, skipped: false },
+            ],
+        },
+    ];
+
+    let trains: Vec<Value> = specs
+        .iter()
+        .map(|spec| {
+            let origin_name = spec.stops.first().map(|s| s.name).unwrap_or(spec.direction);
+            let terminus_name = spec.stops.last().map(|s| s.name).unwrap_or(spec.direction);
+            let stops_json: Vec<Value> = spec
+                .stops
+                .iter()
+                .enumerate()
+                .map(|(idx, st)| {
+                    let base_secs = now_sec + st.offset_secs;
+                    let rt_secs = base_secs + st.delay_secs;
+                    let base_str = format_hhmmss_from_secs(base_secs);
+                    let rt_str = format_hhmmss_from_secs(rt_secs);
+                    json!({
+                        "id": format!("{}_s{}", spec.id, idx),
+                        "name": st.name,
+                        "arrival_time": rt_str,
+                        "departure_time": rt_str,
+                        "base_arrival_time": base_str,
+                        "base_departure_time": base_str,
+                        "skipped_stop": st.skipped,
+                        "lat": st.lat,
+                        "lon": st.lon
+                    })
+                })
+                .collect();
+
+            json!({
+                "id": spec.id,
+                "vehicle_journey_id": spec.id,
+                "line_code": spec.line_code,
+                "transport_type": spec.transport_type,
+                "color_hex": spec.color_hex,
+                "mission_code": spec.mission_code,
+                "origin_name": origin_name,
+                "terminus_name": terminus_name,
+                "stops": stops_json
+            })
+        })
+        .collect();
+
+    json!({
+        "updated_at": now_ms(),
+        "trains": trains,
+        "count": trains.len(),
+        "simulated": true
+    })
+}
+
+async fn get_live_trains(
+    Query(query): Query<LiveTrainsQuery>,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    if query.simulate.unwrap_or(false) {
+        return Json(build_simulated_live_trains());
+    }
+    let now = now_ms();
+    {
+        let cached = state.live_trains.read().await;
+        if now.saturating_sub(cached.timestamp) <= 20_000 && !cached.data.is_null() {
+            return Json(cached.data.clone());
+        }
+    }
+
+    #[derive(Clone)]
+    struct CandidateTrain {
+        vj_id: String,
+        line_code: String,
+        transport_type: &'static str,
+        color_hex: String,
+        mission_code: Option<String>,
+        direction: String,
+    }
+
+    let mut candidates: HashMap<String, CandidateTrain> = HashMap::new();
+    {
+        let deps_cache = state.departures.read().await;
+        for entry in deps_cache.values() {
+            if now.saturating_sub(entry.timestamp) > 600_000 {
+                continue;
+            }
+            for dep in &entry.data {
+                let Some(vj_id) = dep.get("vehicle_journey_id").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                if candidates.contains_key(vj_id) {
+                    continue;
+                }
+                let di = dep.get("display_informations");
+                let mode_str = di.and_then(|d| d.get("commercial_mode")).and_then(|v| v.as_str()).unwrap_or("");
+                let Some(t_type) = classify_transport_type(mode_str) else {
+                    continue;
+                };
+                let label = di.and_then(|d| d.get("label")).and_then(|v| v.as_str()).unwrap_or("").trim();
+                if label.is_empty() || matches!(label, "15" | "16" | "17" | "18") {
+                    continue;
+                }
+                let color = di.and_then(|d| d.get("color")).and_then(|v| v.as_str()).unwrap_or("0055C8").to_string();
+                let direction = di.and_then(|d| d.get("direction")).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let headsign = di.and_then(|d| d.get("headsign")).and_then(|v| v.as_str()).map(|s| s.to_string());
+
+                candidates.insert(
+                    vj_id.to_string(),
+                    CandidateTrain {
+                        vj_id: vj_id.to_string(),
+                        line_code: label.to_string(),
+                        transport_type: t_type,
+                        color_hex: color,
+                        mission_code: headsign,
+                        direction,
+                    },
+                );
+            }
+        }
+    }
+
+    let mut cached_candidates = Vec::new();
+    let mut uncached_candidates = Vec::new();
+    {
+        let vj_cache = state.vehicle_journeys.read().await;
+        for cand in candidates.into_values() {
+            if vj_cache.contains_key(&cand.vj_id) {
+                cached_candidates.push(cand);
+            } else {
+                uncached_candidates.push(cand);
+            }
+        }
+    }
+    uncached_candidates.truncate(40);
+    cached_candidates.extend(uncached_candidates);
+    cached_candidates.truncate(160);
+
+    let fetches = cached_candidates.into_iter().map(|cand| {
+        let st = Arc::clone(&state);
+        async move {
+            let vj = fetch_or_get_vehicle_journey(&st, &cand.vj_id, false).await?;
+            Some((cand, vj))
+        }
+    });
+    let resolved = join_all(fetches).await;
+
+    let raw_now_sec = current_paris_secs();
+    let mut active_trains = Vec::new();
+
+    for item in resolved.into_iter().flatten() {
+        let (cand, vj) = item;
+        let Some(stops) = vj.get("stops").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        if stops.len() < 2 {
+            continue;
+        }
+
+        let mut secs: Vec<i32> = Vec::with_capacity(stops.len());
+        let mut last_s = 0;
+        for (idx, st) in stops.iter().enumerate() {
+            let mut s = parse_hhmmss_secs(st.get("departure_time").and_then(|v| v.as_str()))
+                .or_else(|| parse_hhmmss_secs(st.get("arrival_time").and_then(|v| v.as_str())))
+                .or_else(|| parse_hhmmss_secs(st.get("base_departure_time").and_then(|v| v.as_str())))
+                .unwrap_or(last_s);
+            if idx > 0 && s < last_s {
+                s += 86_400;
+            }
+            last_s = s;
+            secs.push(s);
+        }
+
+        let first_s = *secs.first().unwrap_or(&0);
+        let last_s = *secs.last().unwrap_or(&0);
+        let eval_now = if last_s >= 86_400 && raw_now_sec < 4 * 3600 {
+            raw_now_sec + 86_400
+        } else {
+            raw_now_sec
+        };
+
+        if eval_now < first_s - 90 || eval_now > last_s + 60 {
+            continue;
+        }
+
+        let origin_name = stops
+            .first()
+            .and_then(|s| s.get("name"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let terminus_name = stops
+            .last()
+            .and_then(|s| s.get("name"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&cand.direction)
+            .to_string();
+        let mission_code = vj
+            .get("headsign")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .or(cand.mission_code);
+
+        active_trains.push(json!({
+            "id": format!("live_{}", cand.vj_id),
+            "vehicle_journey_id": cand.vj_id,
+            "line_code": cand.line_code,
+            "transport_type": cand.transport_type,
+            "color_hex": cand.color_hex,
+            "mission_code": mission_code,
+            "origin_name": origin_name,
+            "terminus_name": terminus_name,
+            "stops": stops,
+        }));
+    }
+
+    let payload = json!({
+        "updated_at": now,
+        "count": active_trains.len(),
+        "trains": active_trains,
+    });
+
+    {
+        let mut cached = state.live_trains.write().await;
+        cached.timestamp = now;
+        cached.data = payload.clone();
+    }
+
+    Json(payload)
+}
+
 async fn get_itinerary(
     Query(params): Query<Vec<(String, String)>>,
     State(state): State<Arc<AppState>>,
@@ -2115,6 +2742,85 @@ async fn get_elevators(
     }))
 }
 
+#[derive(Deserialize)]
+struct RegionalDeparturesQuery {
+    stop_ids: Option<String>,
+    station_name: Option<String>,
+}
+
+async fn get_cities(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(json!({
+        "cities": state.regional.supported_cities()
+    }))
+}
+
+async fn get_regional_departures(
+    State(state): State<Arc<AppState>>,
+    AxumPath(city): AxumPath<String>,
+    Query(query): Query<RegionalDeparturesQuery>,
+) -> impl IntoResponse {
+    let stop_ids: Vec<String> = query
+        .stop_ids
+        .unwrap_or_default()
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    match state
+        .regional
+        .fetch_city_departures(&city, &stop_ids, query.station_name.as_deref())
+        .await
+    {
+        Ok(departures) => (
+            StatusCode::OK,
+            Json(json!({
+                "city": city,
+                "departures": departures
+            })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_regional_traffic(
+    State(state): State<Arc<AppState>>,
+    AxumPath(city): AxumPath<String>,
+) -> impl IntoResponse {
+    match state.regional.fetch_city_traffic(&city).await {
+        Ok(alerts) => (
+            StatusCode::OK,
+            Json(json!({
+                "city": city,
+                "alerts": alerts
+            })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_sncf_departures(
+    State(state): State<Arc<AppState>>,
+    AxumPath(uic): AxumPath<String>,
+) -> impl IntoResponse {
+    let departures = state.regional.fetch_sncf_departures(&uic).await;
+    Json(json!({
+        "uic": uic,
+        "attribution": "Données SNCF (ODbL), via Train Nomade",
+        "departures": departures
+    }))
+}
+
 #[tokio::main]
 async fn main() {
     let _ = dotenvy::dotenv();
@@ -2154,8 +2860,12 @@ async fn main() {
     let initial_elevators =
         load_elevators_from_disk(&elevators_cache_file, &elevators_file).unwrap_or_default();
 
+    let http_client = Client::new();
+    let regional_keys = regional::RegionalKeys::from_env();
+    let regional_state = Arc::new(regional::RegionalState::new(http_client.clone(), regional_keys));
+
     let state = Arc::new(AppState {
-        http: Client::new(),
+        http: http_client,
         api_key,
         admin_key,
         rp_id,
@@ -2173,6 +2883,8 @@ async fn main() {
         is_refreshing_traffic: AtomicBool::new(false),
         is_refreshing_screens: AtomicBool::new(false),
         departures: RwLock::new(HashMap::new()),
+        vehicle_journeys: RwLock::new(HashMap::new()),
+        live_trains: RwLock::new(LiveTrainsCache::default()),
         in_flight_stops: Mutex::new(HashMap::new()),
         active_stop_counts: Mutex::new(HashMap::new()),
         elevators: RwLock::new(initial_elevators),
@@ -2182,6 +2894,7 @@ async fn main() {
         logs: Mutex::new(VecDeque::with_capacity(MAX_LOG_LINES)),
         cache_file,
         elevators_cache_file,
+        regional: regional_state,
     });
 
     load_persistent_cache(&state).await;
@@ -2322,8 +3035,14 @@ async fn main() {
         .route("/api/traffic", get(get_traffic))
         .route("/api/screen-messages", get(get_screen_messages))
         .route("/api/departures/:stationId", get(get_departures))
+        .route("/api/vehicle-journey/:id", get(get_vehicle_journey))
+        .route("/api/live-trains", get(get_live_trains))
         .route("/api/itinerary", get(get_itinerary))
         .route("/api/elevators/:stationId", get(get_elevators))
+        .route("/api/cities", get(get_cities))
+        .route("/api/regional/:city/departures", get(get_regional_departures))
+        .route("/api/regional/:city/traffic", get(get_regional_traffic))
+        .route("/api/sncf/departures/:uic", get(get_sncf_departures))
         .fallback(|| async { (StatusCode::NOT_FOUND, Json(json!({ "error": "Not Found" }))) })
         .layer(CorsLayer::permissive())
         .with_state(Arc::clone(&state));

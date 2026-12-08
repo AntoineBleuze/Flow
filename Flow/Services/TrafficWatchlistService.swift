@@ -378,9 +378,6 @@ final class TrafficWatchlistService: ObservableObject {
         if let hex = line.colorHex, !hex.isEmpty {
             return hex
         }
-        if let cachedHex = MapDataService.shared.lineColorCache[line.lineId]?.toHex() {
-            return cachedHex
-        }
         return resolveLineColor(line.lineId, type: line.type).toHex() ?? "007AFF"
     }
 

@@ -1,7 +1,7 @@
 import Foundation
 
 /// Moteur de calcul d'itinéraires local basé sur le Connection Scan Algorithm (CSA — Phase 2).
-final class TransitRouter: Sendable {
+nonisolated final class TransitRouter: Sendable {
     let network: CSANetworkData
 
     init(network: CSANetworkData) {

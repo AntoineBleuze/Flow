@@ -74,9 +74,20 @@ ConnectionTuple = Tuple[int, int, int, int, int, int]
 def normalize_name(text: str) -> str:
     text = unicodedata.normalize("NFD", text.lower().strip())
     text = "".join(ch for ch in text if unicodedata.category(ch) != "Mn")
+    text = text.replace("œ", "oe").replace("æ", "ae")
     for ch in ("-", "'", "\u2019", ".", ",", "/", "(", ")"):
         text = text.replace(ch, " ")
-    return " ".join(text.split())
+    tokens = []
+    for tok in text.split():
+        if tok == "st":
+            tokens.append("saint")
+        elif tok == "ste":
+            tokens.append("sainte")
+        elif tok == "pdt":
+            tokens.append("president")
+        else:
+            tokens.append(tok)
+    return " ".join(tokens)
 
 
 def parse_gtfs_time(raw: str) -> Optional[int]:
@@ -405,6 +416,13 @@ def extract_paths_from_line(line_obj: dict) -> List[List[str]]:
     def station_names(items: list) -> List[str]:
         return [s["nom"] for s in items if not s.get("isUnderConstruction", False)]
 
+    def dedupe_consecutive(seq: List[str]) -> List[str]:
+        out: List[str] = []
+        for st in seq:
+            if not out or out[-1] != st:
+                out.append(st)
+        return out
+
     def decode_dir_field(val) -> Tuple[List[str], List[List[str]]]:
         if not val:
             return [], []
@@ -414,6 +432,79 @@ def extract_paths_from_line(line_obj: dict) -> List[List[str]]:
             return station_names(val), []
         return [], []
 
+    code = (line_obj.get("id") or "").strip()
+
+    # Missions réelles pour les réseaux complexes multi-branches (évite les diamétrales impossibles)
+    if code == "RER C":
+        trunk_all = station_names(line_obj.get("tronc_central") or [])
+        branches_map = {
+            (b.get("id") or ""): station_names(b.get("stations") or [])
+            for b in (line_obj.get("branches") or [])
+        }
+        if trunk_all and "Champ de Mars-Tour Eiffel" in trunk_all and "Choisy-le-Roi" in trunk_all:
+            idx_cm = trunk_all.index("Champ de Mars-Tour Eiffel")
+            idx_inv = trunk_all.index("Invalides")
+            idx_choisy = trunk_all.index("Choisy-le-Roi")
+            idx_juvisy = trunk_all.index("Juvisy")
+            idx_bret = trunk_all.index("Brétigny")
+
+            north_pontoise = trunk_all[: idx_cm + 1]  # Pontoise -> Champ de Mars
+            central_trunk = trunk_all[idx_cm : idx_choisy + 1]  # Champ de Mars -> Choisy-le-Roi
+            central_invalides = trunk_all[idx_inv : idx_choisy + 1]  # Invalides -> Choisy-le-Roi
+            choisy_to_juvisy = trunk_all[idx_choisy + 1 : idx_juvisy + 1]
+            choisy_to_bret = trunk_all[idx_choisy + 1 : idx_bret + 1]
+            etampes_tail = trunk_all[idx_bret + 1 :]
+
+            # Versailles-Château RG -> Javel -> Champ de Mars
+            versailles_west = branches_map.get("Versailles-Château", [])
+            # Saint-Quentin -> Saint-Cyr -> Versailles-Chantiers -> Viroflay-Rive Gauche -> ... -> Javel
+            sqy_head = branches_map.get("Saint-Quentin-en-Yvelines", [])
+            viroflay_tail = (
+                versailles_west[versailles_west.index("Viroflay-Rive Gauche") :]
+                if "Viroflay-Rive Gauche" in versailles_west
+                else []
+            )
+            sqy_west = sqy_head + viroflay_tail
+            massy_tail = branches_map.get("Massy-Palaiseau", [])
+            dourdan_tail = branches_map.get("Dourdan-la-Forêt", [])
+
+            rer_c_missions = [
+                # C1-C2 : Pontoise <-> Massy-Palaiseau (via Ermont, Paris, Choisy, Pont de Rungis)
+                dedupe_consecutive(north_pontoise + central_trunk + massy_tail),
+                # C5 : Versailles-Château Rive Gauche <-> Juvisy
+                dedupe_consecutive(versailles_west + central_trunk + choisy_to_juvisy),
+                # C7-C6 : Saint-Quentin-en-Yvelines <-> Saint-Martin d'Étampes (ELBA / SARA)
+                dedupe_consecutive(sqy_west + central_trunk + choisy_to_bret + etampes_tail),
+                # C4 : Invalides <-> Dourdan-la-Forêt (DEBA / DEBO)
+                dedupe_consecutive(central_invalides + choisy_to_bret + dourdan_tail),
+            ]
+            return [m for m in rer_c_missions if len(m) >= 2]
+
+    if code == "RER A":
+        west_map = {
+            (b.get("id") or ""): station_names(b.get("stations") or [])
+            for b in (line_obj.get("branches_ouest") or [])
+        }
+        east_map = {
+            (b.get("id") or ""): station_names(b.get("stations") or [])
+            for b in (line_obj.get("branches_est") or [])
+        }
+        trunk = station_names(line_obj.get("tronc_central") or [])
+        if west_map and east_map and trunk:
+            cergy = west_map.get("Cergy", [])
+            poissy = west_map.get("Poissy", [])
+            st_germain = west_map.get("St-Germain", [])
+            boissy = east_map.get("Boissy", [])
+            mlv = east_map.get("Marne-la-Vallée", [])
+            # Respect des dessertes RATP/SNCF réelles : Cergy/Poissy <-> MLV/Boissy, St-Germain <-> Boissy/MLV
+            rer_a_missions = [
+                dedupe_consecutive(cergy + trunk + mlv),
+                dedupe_consecutive(poissy + trunk + boissy),
+                dedupe_consecutive(st_germain + trunk + boissy),
+                dedupe_consecutive(st_germain + trunk + mlv),
+            ]
+            return [m for m in rer_a_missions if len(m) >= 2]
+
     structure = line_obj.get("structure", "linear")
     if "stations" in line_obj and line_obj["stations"]:
         names = station_names(line_obj["stations"])
@@ -421,9 +512,25 @@ def extract_paths_from_line(line_obj: dict) -> List[List[str]]:
 
     if structure == "branched":
         trunk = station_names(line_obj.get("tronc_commun") or line_obj.get("stations_tronc") or [])
-        branches = [station_names(b["stations"]) for b in (line_obj.get("branches") or []) if b.get("stations")]
-        if branches:
-            paths = [trunk + br for br in branches if len(trunk + br) >= 2]
+        raw_branches = [b for b in (line_obj.get("branches") or []) if b.get("stations")]
+        if raw_branches:
+            paths = []
+            # Détecter une navette transversale (ex. H Pontoise -> Creil) dont le départ n'est pas relié au tronc
+            branch_endpoints = {
+                s for b in raw_branches for s in station_names(b["stations"])
+            }
+            trunk_tail = trunk[-1] if trunk else None
+            for b in raw_branches:
+                br = station_names(b["stations"])
+                if code == "H" and (b.get("id") == "Creil" or (br and br[0] == "Pontoise" and trunk_tail == "Épinay-Villetaneuse")):
+                    if len(br) >= 2:
+                        paths.append(dedupe_consecutive(br))
+                elif br and trunk and br[0] in branch_endpoints and trunk_tail and br[0] != trunk_tail and len(br) >= 8 and b.get("id") == "Creil":
+                    paths.append(dedupe_consecutive(br))
+                else:
+                    combined = dedupe_consecutive(trunk + br)
+                    if len(combined) >= 2:
+                        paths.append(combined)
             return paths
         return [trunk] if len(trunk) >= 2 else []
 
@@ -465,67 +572,265 @@ def extract_paths_from_line(line_obj: dict) -> List[List[str]]:
     for i in range(max_pairs):
         s_part = starts[i % len(starts)]
         e_part = ends[i % len(ends)]
-        combined: List[str] = []
-        for st in s_part + trunk + e_part:
-            if not combined or combined[-1] != st:
-                combined.append(st)
+        combined = dedupe_consecutive(s_part + trunk + e_part)
         if len(combined) >= 2:
             paths.append(combined)
 
     return paths
 
 
-def load_flow_coordinates(data_dir: Path) -> Dict[str, Tuple[float, float]]:
-    coords: Dict[str, Tuple[float, float]] = {}
+# Alias & coordonnées explicites vérifiées pour les arrêts non-standardisés dans linesstops.json
+LINE_STATION_COORD_OVERRIDES: Dict[Tuple[str, str], Tuple[float, float]] = {
+    ("RER B", "aeroport cdg 2 tgv"): (49.00412, 2.57090),
+    ("T1", "les barbanniers"): (48.93610, 2.30355),
+    ("T1", "gilbert bonnemaison"): (48.93327, 2.30183),  # Timbaud / Gennevilliers sur T1
+    ("T1", "chemin des mariniers"): (48.93480, 2.32420),  # entre Parc des Chanteraines et La Noue
+    ("T3B", "porte de saint mande"): (48.84430, 2.41095),
+    ("T7", "coeur d orly"): (48.73412, 2.37112),
+    ("M18", "cea saint aubin"): (48.72993, 2.16138),
+    ("M18", "orsay gif"): (48.71215, 2.17329),
+    ("M18", "saint quentin est"): (48.76013, 2.07183),
+    ("M18", "massy opera"): (48.73149, 2.29081),
+}
 
-    rail_json = data_dir / "gares-et-stations-du-reseau-ferre-dile-de-france-donnee-generalisee.json"
-    if rail_json.is_file():
-        with open(rail_json, "r", encoding="utf-8") as f:
-            items = json.load(f)
-        for item in items:
-            gp = item.get("geo_point_2d") or {}
-            lat = gp.get("lat")
-            lon = gp.get("lon")
-            if lat is None or lon is None:
-                continue
-            for field in ("nom_zdc", "nom_zda", "nom_long"):
-                val = item.get(field)
-                if val:
+LINE_STATION_NAME_ALIASES: Dict[Tuple[str, str], str] = {
+    ("RER B", "aeroport cdg 1"): "aeroport cdg 1 terminal 3 rer",
+    ("RER C", "avenue du president kennedy"): "avenue du president kennedy maison de radio france",
+    ("RER D", "le mee sur seine"): "le mee",
+    ("J", "clairiere de verneuil"): "les clairieres de verneuil",
+    ("L", "garches marne la coquette"): "garches marnes la coquette",
+    ("T1", "luth"): "le luth",
+    ("T1", "gare de gennevilliers"): "gennevilliers",
+    ("T4", "clichy sous bois"): "clichy sous bois mairie",
+    ("T4", "romainville hauts de clichy"): "romain rolland",
+    ("T8", "pablo picasso"): "pablo neruda",
+    ("C1", "pointe du lac"): "creteil pointe du lac",
+    ("C1", "limeil brevannes plage bleue"): "limeil brevannes",
+    ("C1", "valenton le chateau"): "valenton",
+    ("C1", "la vegetale la fontaine saint martin"): "la vegetale",
+    ("M15", "villiers champigny bry"): "bry villiers champigny",
+    ("M16", "le bourget rer"): "le bourget",
+    ("M16", "chelles"): "chelles gournay",
+    ("M17", "le bourget rer"): "le bourget",
+    ("M17", "aeroport charles de gaulle terminal 2"): "aeroport charles de gaulle t2",
+    ("M18", "antonypole"): "antonypole wissous centre",
+}
+
+
+class FlowCoordResolver:
+    def __init__(self, data_dir: Path) -> None:
+        self.by_line: Dict[str, Dict[str, Tuple[float, float]]] = defaultdict(dict)
+        self.global_candidates: Dict[str, List[Tuple[float, float]]] = defaultdict(list)
+        self.bus_candidates: Dict[str, List[Tuple[float, float]]] = defaultdict(list)
+        self._load(data_dir)
+
+    @staticmethod
+    def _normalize_res_token(token: str) -> str:
+        t = token.strip().upper()
+        if t.startswith("METRO "):
+            num = t[6:].strip()
+            return "M" + ("3BIS" if num == "3B" else "7BIS" if num == "7B" else num)
+        if t.startswith("TRAM "):
+            return "T" + t[5:].strip()
+        if t.startswith("TRAIN "):
+            return t[6:].strip()
+        if t.startswith("CABLE "):
+            return "C" + t[6:].strip()
+        if t.startswith("RER "):
+            return t
+        return t
+
+    def _load(self, data_dir: Path) -> None:
+        rail_json = data_dir / "gares-et-stations-du-reseau-ferre-dile-de-france-donnee-generalisee.json"
+        if rail_json.is_file():
+            with open(rail_json, "r", encoding="utf-8") as f:
+                items = json.load(f)
+            for item in items:
+                gp = item.get("geo_point_2d") or {}
+                lat = gp.get("lat")
+                lon = gp.get("lon")
+                if lat is None or lon is None:
+                    continue
+                coord = (float(lat), float(lon))
+                res_parts = [self._normalize_res_token(p) for p in (item.get("res_com") or "").split("/") if p.strip()]
+                for field in ("nom_zdc", "nom_zda", "nom_long"):
+                    val = item.get(field)
+                    if not val:
+                        continue
                     key = normalize_name(val)
-                    coords.setdefault(key, (float(lat), float(lon)))
+                    self.global_candidates[key].append(coord)
+                    for lkey in res_parts:
+                        self.by_line[lkey].setdefault(key, coord)
 
-    arrets_csv = data_dir / "arrets-lignes.csv"
-    if arrets_csv.is_file():
-        with open(arrets_csv, "r", encoding="utf-8-sig", newline="") as f:
-            reader = csv.DictReader(f, delimiter=";")
-            for row in reader:
-                mode = (row.get("mode") or "").lower()
-                if mode == "bus":
+        arrets_csv = data_dir / "arrets-lignes.csv"
+        if arrets_csv.is_file():
+            with open(arrets_csv, "r", encoding="utf-8-sig", newline="") as f:
+                reader = csv.DictReader(f, delimiter=";")
+                for row in reader:
+                    mode = (row.get("mode") or "").lower()
+                    name = row.get("stop_name") or ""
+                    try:
+                        lat = float(row.get("stop_lat") or "")
+                        lon = float(row.get("stop_lon") or "")
+                    except ValueError:
+                        continue
+                    coord = (lat, lon)
+                    key = normalize_name(name)
+                    if mode == "bus":
+                        self.bus_candidates[key].append(coord)
+                        continue
+                    short = (row.get("shortname") or "").strip().upper()
+                    if mode == "metro":
+                        lkey = "M" + ("3BIS" if short == "3B" else "7BIS" if short == "7B" else short)
+                    elif mode == "rapidtransit":
+                        lkey = "RER " + short
+                    else:
+                        lkey = short
+                    # Prioritaire pour le quai exact de la ligne
+                    self.by_line[lkey][key] = coord
+                    self.global_candidates[key].append(coord)
+
+        proj_json = data_dir / "projets_arrets_idf.geojson"
+        if proj_json.is_file():
+            with open(proj_json, "r", encoding="utf-8") as f:
+                feats = json.load(f).get("features") or []
+            for feat in feats:
+                p = feat.get("properties") or {}
+                n = p.get("nom_arret") or ""
+                gp = p.get("geo_point_2d") or {}
+                lat = gp.get("lat")
+                lon = gp.get("lon")
+                if not n or lat is None or lon is None:
                     continue
-                name = row.get("stop_name") or ""
-                try:
-                    lat = float(row.get("stop_lat") or "")
-                    lon = float(row.get("stop_lon") or "")
-                except ValueError:
-                    continue
-                key = normalize_name(name)
-                coords.setdefault(key, (lat, lon))
+                coord = (float(lat), float(lon))
+                key = normalize_name(n)
+                indice = (p.get("indice") or "").strip().upper()
+                if indice and indice != "NR":
+                    pmode = (p.get("mode") or "").lower()
+                    lkey = f"M{indice}" if "met" in pmode or "mét" in pmode else (f"T{indice}" if "tram" in pmode else indice)
+                    self.by_line[lkey].setdefault(key, coord)
+                self.global_candidates[key].append(coord)
 
-    return coords
+    def line_anchor(self, line_code: str) -> Optional[Tuple[float, float]]:
+        pts = list(self.by_line.get(line_code.upper(), {}).values())
+        if not pts:
+            return None
+        return (sum(p[0] for p in pts) / len(pts), sum(p[1] for p in pts) / len(pts))
+
+    def lookup(self, station_name: str, line_code: str, anchor: Optional[Tuple[float, float]] = None) -> Optional[Tuple[float, float]]:
+        lkey = line_code.upper()
+        norm = normalize_name(station_name)
+
+        if (lkey, norm) in LINE_STATION_COORD_OVERRIDES:
+            return LINE_STATION_COORD_OVERRIDES[(lkey, norm)]
+
+        alias = LINE_STATION_NAME_ALIASES.get((lkey, norm))
+        lookup_norms = [norm, alias] if alias else [norm]
+
+        line_dict = self.by_line.get(lkey, {})
+        for candidate_norm in lookup_norms:
+            if candidate_norm in line_dict:
+                return line_dict[candidate_norm]
+
+        for candidate_norm in lookup_norms:
+            cands = self.global_candidates.get(candidate_norm) or []
+            if cands:
+                if anchor:
+                    return min(cands, key=lambda c: haversine_meters(c[0], c[1], anchor[0], anchor[1]))
+                return cands[0]
+
+        if " - " in station_name:
+            prefix = normalize_name(station_name.split(" - ")[0])
+            if prefix in line_dict:
+                return line_dict[prefix]
+            cands = self.global_candidates.get(prefix) or []
+            if cands and anchor:
+                best = min(cands, key=lambda c: haversine_meters(c[0], c[1], anchor[0], anchor[1]))
+                if haversine_meters(best[0], best[1], anchor[0], anchor[1]) < 35_000:
+                    return best
+
+        for candidate_norm in lookup_norms:
+            bus_cands = self.bus_candidates.get(candidate_norm) or []
+            if bus_cands and anchor:
+                return min(bus_cands, key=lambda c: haversine_meters(c[0], c[1], anchor[0], anchor[1]))
+
+        return None
 
 
-def lookup_station_coord(name: str, coords: Dict[str, Tuple[float, float]]) -> Tuple[float, float]:
-    norm = normalize_name(name)
-    if norm in coords:
-        return coords[norm]
-    if " - " in name:
-        prefix = normalize_name(name.split(" - ")[0])
-        if prefix in coords:
-            return coords[prefix]
-    for k, val in coords.items():
-        if len(norm) >= 5 and (norm in k or k in norm):
-            return val
-    return (48.8566, 2.3522)
+# Parcours directionnels explicites pour les lignes à boucle à sens unique ("structure": "looped")
+# car une simple inversion du tableau plat mélangerait les deux sens des boucles.
+LOOPED_DIRECTIONAL_PATHS: Dict[str, Tuple[List[str], List[str]]] = {
+    "M10": (
+        # Direction 0 : Gare d'Austerlitz -> Boulogne - Pont de Saint-Cloud (branche nord : Église d'Auteuil -> Michel-Ange - Auteuil -> Porte d'Auteuil)
+        [
+            "Gare d'Austerlitz",
+            "Jussieu",
+            "Cardinal Lemoine",
+            "Maubert - Mutualité",
+            "Cluny - La Sorbonne",
+            "Odéon",
+            "Mabillon",
+            "Sèvres - Babylone",
+            "Vaneau",
+            "Duroc",
+            "Ségur",
+            "La Motte-Picquet - Grenelle",
+            "Avenue Émile Zola",
+            "Charles Michels",
+            "Javel - André Citroën",
+            "Église d'Auteuil",
+            "Michel-Ange - Auteuil",
+            "Porte d'Auteuil",
+            "Boulogne - Jean Jaurès",
+            "Boulogne - Pont de Saint-Cloud",
+        ],
+        # Direction 1 : Boulogne - Pont de Saint-Cloud -> Gare d'Austerlitz (branche sud : Michel-Ange - Molitor -> Chardon-Lagache -> Mirabeau)
+        [
+            "Boulogne - Pont de Saint-Cloud",
+            "Boulogne - Jean Jaurès",
+            "Michel-Ange - Molitor",
+            "Chardon-Lagache",
+            "Mirabeau",
+            "Javel - André Citroën",
+            "Charles Michels",
+            "Avenue Émile Zola",
+            "La Motte-Picquet - Grenelle",
+            "Ségur",
+            "Duroc",
+            "Vaneau",
+            "Sèvres - Babylone",
+            "Mabillon",
+            "Odéon",
+            "Cluny - La Sorbonne",
+            "Maubert - Mutualité",
+            "Cardinal Lemoine",
+            "Jussieu",
+            "Gare d'Austerlitz",
+        ],
+    ),
+    "M7bis": (
+        # Direction 0 : Louis Blanc -> Pré-Saint-Gervais (via Place des Fêtes)
+        [
+            "Louis Blanc",
+            "Jaurès",
+            "Bolivar",
+            "Buttes Chaumont",
+            "Botzaris",
+            "Place des Fêtes",
+            "Pré-Saint-Gervais",
+        ],
+        # Direction 1 : Pré-Saint-Gervais -> Louis Blanc (via Danube)
+        [
+            "Pré-Saint-Gervais",
+            "Danube",
+            "Botzaris",
+            "Buttes Chaumont",
+            "Bolivar",
+            "Jaurès",
+            "Louis Blanc",
+        ],
+    ),
+}
 
 
 def bootstrap_from_flow(project_root: Path) -> Tuple[
@@ -539,17 +844,23 @@ def bootstrap_from_flow(project_root: Path) -> Tuple[
     with open(linesstops_path, "r", encoding="utf-8") as f:
         network = json.load(f)
 
-    coords_lookup = load_flow_coordinates(data_dir)
+    resolver = FlowCoordResolver(data_dir)
 
     lines: List[CompactLine] = []
-    line_paths: List[Tuple[CompactLine, List[List[str]]]] = []
+    line_directional_paths: List[Tuple[CompactLine, List[Tuple[List[str], List[str]]]]] = []
     unique_station_names: Dict[str, str] = {}
 
     for raw_line in network.get("lignes", []):
-        paths = extract_paths_from_line(raw_line)
-        if not paths:
-            continue
         code = raw_line["id"].strip()
+        directional_override = LOOPED_DIRECTIONAL_PATHS.get(code)
+        if directional_override is not None:
+            directional_branches = [directional_override]
+        else:
+            paths = extract_paths_from_line(raw_line)
+            if not paths:
+                continue
+            directional_branches = [(p, list(reversed(p))) for p in paths]
+
         ltype = (raw_line.get("type") or "metro").lower()
         if ltype == "metro":
             mode = MODE_METRO
@@ -570,10 +881,10 @@ def bootstrap_from_flow(project_root: Path) -> Tuple[
             color_hex=raw_line.get("couleur") or "#0055C8",
         )
         lines.append(cline)
-        line_paths.append((cline, paths))
+        line_directional_paths.append((cline, directional_branches))
 
-        for path in paths:
-            for sname in path:
+        for dir0_names, dir1_names in directional_branches:
+            for sname in dir0_names + dir1_names:
                 norm = normalize_name(sname)
                 unique_station_names.setdefault(norm, sname)
 
@@ -582,7 +893,8 @@ def bootstrap_from_flow(project_root: Path) -> Tuple[
 
     for norm in sorted(unique_station_names.keys()):
         display = unique_station_names[norm]
-        lat, lon = lookup_station_coord(display, coords_lookup)
+        cands = resolver.global_candidates.get(norm) or resolver.bus_candidates.get(norm)
+        lat, lon = cands[0] if cands else (48.8566, 2.3522)
         sid = len(stops)
         parent_id_by_norm[norm] = sid
         stops.append(
@@ -598,16 +910,52 @@ def bootstrap_from_flow(project_root: Path) -> Tuple[
     platform_stop_by_station_line: Dict[Tuple[int, int], int] = {}
     platforms_by_parent: Dict[int, List[int]] = defaultdict(list)
 
-    for cline, paths in line_paths:
+    for cline, directional_branches in line_directional_paths:
+        anchor = resolver.line_anchor(cline.code)
+        # Résoudre d'abord chaque station sur la ligne, puis interpoler toute lacune éventuelle
+        line_coords_by_norm: Dict[str, Tuple[float, float]] = {}
         seen_norms: Set[str] = set()
-        for path in paths:
-            for sname in path:
+        for dir0_names, dir1_names in directional_branches:
+            for seq in (dir0_names, dir1_names):
+                resolved_seq: List[Optional[Tuple[float, float]]] = []
+                for sname in seq:
+                    norm = normalize_name(sname)
+                    c = line_coords_by_norm.get(norm)
+                    if c is None:
+                        c = resolver.lookup(sname, cline.code, anchor)
+                        if c is not None:
+                            line_coords_by_norm[norm] = c
+                    resolved_seq.append(c)
+
+                # Interpolation linéaire entre voisins connus pour ne jamais utiliser un repli Paris absurde
+                n_seq = len(seq)
+                for idx in range(n_seq):
+                    if resolved_seq[idx] is not None:
+                        continue
+                    prev_i = next((j for j in range(idx - 1, -1, -1) if resolved_seq[j] is not None), None)
+                    next_i = next((j for j in range(idx + 1, n_seq) if resolved_seq[j] is not None), None)
+                    if prev_i is not None and next_i is not None:
+                        frac = (idx - prev_i) / float(next_i - prev_i)
+                        c1 = resolved_seq[prev_i]
+                        c2 = resolved_seq[next_i]
+                        interp = (c1[0] + frac * (c2[0] - c1[0]), c1[1] + frac * (c2[1] - c1[1]))
+                    elif prev_i is not None:
+                        interp = resolved_seq[prev_i]
+                    elif next_i is not None:
+                        interp = resolved_seq[next_i]
+                    else:
+                        interp = anchor or (48.8566, 2.3522)
+                    resolved_seq[idx] = interp
+                    line_coords_by_norm[normalize_name(seq[idx])] = interp
+
+            for sname in dir0_names + dir1_names:
                 norm = normalize_name(sname)
                 if norm in seen_norms:
                     continue
                 seen_norms.add(norm)
                 parent_id = parent_id_by_norm[norm]
                 parent_stop = stops[parent_id]
+                lat, lon = line_coords_by_norm[norm]
                 pid = len(stops)
                 platform_stop_by_station_line[(parent_id, cline.id)] = pid
                 platforms_by_parent[parent_id].append(pid)
@@ -615,8 +963,8 @@ def bootstrap_from_flow(project_root: Path) -> Tuple[
                     CompactStop(
                         id=pid,
                         name=parent_stop.name,
-                        latitude=parent_stop.latitude,
-                        longitude=parent_stop.longitude,
+                        latitude=lat,
+                        longitude=lon,
                         parent_station_id=parent_id,
                     )
                 )
@@ -626,84 +974,173 @@ def bootstrap_from_flow(project_root: Path) -> Tuple[
         if len(plat_ids) < 2:
             continue
         for a in plat_ids:
+            sa = stops[a]
             for b in plat_ids:
                 if a != b:
-                    transfers.append(CompactTransfer(from_stop=a, to_stop=b, duration_seconds=180))
+                    sb = stops[b]
+                    # Ne relier deux quais homonymes que s'ils sont au même endroit (< 1000 m, exclut ex. Saint-Fargeau M3bis vs RER D)
+                    if haversine_meters(sa.latitude, sa.longitude, sb.latitude, sb.longitude) <= 1000.0:
+                        transfers.append(CompactTransfer(from_stop=a, to_stop=b, duration_seconds=180))
 
-    def segment_travel_seconds(s1: CompactStop, s2: CompactStop, mode: int) -> int:
+    fast_metro_codes = {"M1", "M4", "M14", "M15", "M16", "M17", "M18"}
+    tram_train_codes = {"T4", "T11", "T12", "T13", "T14"}
+
+    def segment_travel_seconds(s1: CompactStop, s2: CompactStop, mode: int, line_code: str) -> int:
         dist = haversine_meters(s1.latitude, s1.longitude, s2.latitude, s2.longitude)
-        if dist < 50 or dist > 25_000:
+        if dist < 50:
             defaults = {
-                MODE_METRO: 95,
-                MODE_TRAM: 105,
-                MODE_RER: 165,
-                MODE_TRANSILIEN: 210,
+                MODE_METRO: 85,
+                MODE_TRAM: 95,
+                MODE_RER: 150,
+                MODE_TRANSILIEN: 180,
                 MODE_CABLE: 150,
             }
-            return defaults.get(mode, 110)
+            return defaults.get(mode, 100)
 
-        speeds_mps = {
-            MODE_METRO: 10.5,
-            MODE_TRAM: 7.2,
-            MODE_RER: 16.5,
-            MODE_TRANSILIEN: 19.0,
-            MODE_CABLE: 6.0,
-        }
-        dwells = {
-            MODE_METRO: 20,
-            MODE_TRAM: 20,
-            MODE_RER: 30,
-            MODE_TRANSILIEN: 35,
-            MODE_CABLE: 20,
-        }
-        v = speeds_mps.get(mode, 10.0)
-        d = dwells.get(mode, 20)
+        code_upper = line_code.upper()
+        if mode == MODE_METRO:
+            if code_upper in fast_metro_codes:
+                v = 17.5 if dist > 2000 else (15.0 if dist > 1500 else 13.0)
+            else:
+                v = 12.5 if dist > 1500 else 10.5
+            d = 20
+        elif mode == MODE_TRAM:
+            v = 12.0 if code_upper in tram_train_codes else 7.2
+            d = 20
+        elif mode == MODE_RER:
+            v = 22.0 if dist >= 4000 else 16.5
+            d = 30
+        elif mode == MODE_TRANSILIEN:
+            v = 25.0 if dist >= 5000 else 18.5
+            d = 35
+        elif mode == MODE_CABLE:
+            v = 6.0
+            d = 20
+        else:
+            v = 10.0
+            d = 20
+
         return max(60, int(round(dist / v)) + d)
 
-    def headway_seconds(t_sec: int, mode: int, num_branches: int) -> int:
+    def trunk_headway_seconds(t_sec: int, mode: int, n_comp: int, line_code: str) -> int:
         is_peak = (7 * 3600 <= t_sec <= 9 * 3600 + 1800) or (16 * 3600 + 1800 <= t_sec <= 19 * 3600 + 1800)
         is_night = t_sec < 6 * 3600 + 1800 or t_sec > 22 * 3600 + 1800
-        base = {
-            MODE_METRO: (150, 240, 420),
-            MODE_RER: (240, 420, 720),
-            MODE_TRAM: (300, 420, 660),
-            MODE_TRANSILIEN: (600, 900, 1500),
-            MODE_CABLE: (120, 180, 300),
-        }.get(mode, (300, 480, 720))
-
-        raw_hw = base[0] if is_peak else (base[2] if is_night else base[1])
-        return raw_hw * max(1, min(num_branches, 4))
+        code_upper = line_code.upper()
+        if mode == MODE_METRO:
+            if code_upper in {"M1", "M4", "M14"}:
+                base = (150, 240, 390)
+            elif code_upper in {"M15", "M16", "M17", "M18"}:
+                base = (180, 300, 480)
+            else:
+                base = (150, 240, 420)
+        elif mode == MODE_RER:
+            base = (240, 360, 600)
+        elif mode == MODE_TRAM:
+            base = (600, 900, 1200) if code_upper in tram_train_codes else (300, 420, 660)
+        elif mode == MODE_TRANSILIEN:
+            if code_upper == "R":
+                base = (900, 1200, 1800)
+            elif code_upper == "P":
+                base = (600, 900, 1500)
+            elif n_comp >= 3:
+                base = (420, 600, 960)
+            elif n_comp == 2:
+                base = (480, 720, 1200)
+            else:
+                base = (720, 1080, 1620)
+        elif mode == MODE_CABLE:
+            base = (240, 300, 420)
+        else:
+            base = (300, 480, 720)
+        return base[0] if is_peak else (base[2] if is_night else base[1])
 
     connections: List[ConnectionTuple] = []
     next_trip_id = 0
     service_start = 5 * 3600 + 1800   # 05:30
     service_end = 25 * 3600 + 900     # 01:15 (lendemain)
 
-    for cline, paths in line_paths:
-        n_branches = len(paths)
-        for branch_idx, path_names in enumerate(paths):
-            plat_ids = [
-                platform_stop_by_station_line[(parent_id_by_norm[normalize_name(n)], cline.id)]
-                for n in path_names
-            ]
-            for direction_idx, seq_stops in enumerate((plat_ids, list(reversed(plat_ids)))):
-                seg_durations = [
-                    segment_travel_seconds(stops[seq_stops[i]], stops[seq_stops[i + 1]], cline.mode)
-                    for i in range(len(seq_stops) - 1)
-                ]
-                offset = branch_idx * 90 + direction_idx * 45
-                dep_cursor = service_start + offset
-                while dep_cursor <= service_end:
-                    trip_id = next_trip_id
-                    next_trip_id += 1
-                    cur_t = dep_cursor
-                    for i, dur in enumerate(seg_durations):
-                        arr_t = cur_t + dur
-                        connections.append(
-                            (seq_stops[i], seq_stops[i + 1], cur_t, arr_t, trip_id, cline.id)
-                        )
-                        cur_t = arr_t
-                    dep_cursor += headway_seconds(dep_cursor, cline.mode, n_branches)
+    for cline, directional_branches in line_directional_paths:
+        # Grouper les parcours en composantes partageant des arrêts communs (ex. H tronc Gare du Nord vs navette Pontoise-Creil)
+        dir0_sets = [set(normalize_name(n) for n in d0) for d0, _ in directional_branches]
+        n_paths = len(directional_branches)
+        visited = [False] * n_paths
+        components: List[List[int]] = []
+        for idx in range(n_paths):
+            if visited[idx]:
+                continue
+            comp = []
+            stack = [idx]
+            visited[idx] = True
+            while stack:
+                cur = stack.pop()
+                comp.append(cur)
+                for nxt in range(n_paths):
+                    if not visited[nxt] and len(dir0_sets[cur] & dir0_sets[nxt]) >= 2:
+                        visited[nxt] = True
+                        stack.append(nxt)
+            comp.sort()
+            components.append(comp)
+
+        for comp in components:
+            n_comp = len(comp)
+            for direction_idx in (0, 1):
+                seq_list: List[List[int]] = []
+                dur_list: List[List[int]] = []
+                for p_idx in comp:
+                    names = directional_branches[p_idx][direction_idx]
+                    seq_stops = [
+                        platform_stop_by_station_line[(parent_id_by_norm[normalize_name(n)], cline.id)]
+                        for n in names
+                    ]
+                    seg_durs = [
+                        segment_travel_seconds(stops[seq_stops[i]], stops[seq_stops[i + 1]], cline.mode, cline.code)
+                        for i in range(len(seq_stops) - 1)
+                    ]
+                    seq_list.append(seq_stops)
+                    dur_list.append(seg_durs)
+
+                # Trouver la station de convergence/tronc partagée pour cadencer sans convois ni collisions
+                stop_counts: Dict[int, int] = defaultdict(int)
+                for seq in seq_list:
+                    for sid in set(seq):
+                        stop_counts[sid] += 1
+                max_shared = max(stop_counts.values()) if stop_counts else 1
+                shared_stops = {sid for sid, cnt in stop_counts.items() if cnt == max_shared}
+
+                pre_anchor_sec: List[int] = []
+                for seq, durs in zip(seq_list, dur_list):
+                    acc = 0
+                    found_acc = 0
+                    for i, sid in enumerate(seq):
+                        if sid in shared_stops:
+                            found_acc = acc
+                            break
+                        if i < len(durs):
+                            acc += durs[i]
+                    pre_anchor_sec.append(found_acc)
+
+                # Horloge maîtresse unique au tronc : zéro dérive lors des transitions pointe / creux
+                first_hw = trunk_headway_seconds(service_start, cline.mode, n_comp, cline.code)
+                phase = (first_hw // 2) if direction_idx == 1 else 0
+                t_cursor = service_start + phase
+                slot_idx = 0
+                while t_cursor <= service_end:
+                    local_i = slot_idx % n_comp
+                    dep_t = t_cursor - pre_anchor_sec[local_i]
+                    if 4 * 3600 <= dep_t <= service_end + 3600:
+                        trip_id = next_trip_id
+                        next_trip_id += 1
+                        seq_stops = seq_list[local_i]
+                        seg_durs = dur_list[local_i]
+                        cur_t = dep_t
+                        for i, dur in enumerate(seg_durs):
+                            arr_t = cur_t + dur
+                            connections.append(
+                                (seq_stops[i], seq_stops[i + 1], cur_t, arr_t, trip_id, cline.id)
+                            )
+                            cur_t = arr_t
+                    t_cursor += trunk_headway_seconds(t_cursor, cline.mode, n_comp, cline.code)
+                    slot_idx += 1
 
     connections.sort(key=lambda c: (c[2], c[3], c[4]))
     return lines, stops, transfers, connections

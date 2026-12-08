@@ -52,14 +52,12 @@ struct NavigationActivityWidget: Widget {
                         .font(.caption)
                         .foregroundColor(.blue)
                     Text("Navigation")
-                        .font(.caption)
-                        .fontWeight(.bold)
+                        .font(LiveActivityFont.font(size: 12, weight: .bold))
                         .foregroundStyle(Color.white.opacity(0.72))
                     Spacer()
                     if let headerTime, !headerTime.isEmpty {
                         Text(LiveActivityTimeFormatter.clean(headerTime))
-                            .font(.caption)
-                            .fontWeight(.bold)
+                            .font(LiveActivityFont.font(size: 12, weight: .bold))
                             .foregroundStyle(departures.isEmpty ? .green : Color.white.opacity(0.78))
                             .monospacedDigit()
                             .lineLimit(1)
@@ -86,8 +84,7 @@ struct NavigationActivityWidget: Widget {
 
                     VStack(alignment: .leading, spacing: 2) {
                         Text(context.state.currentInstruction)
-                            .font(.subheadline)
-                            .fontWeight(.bold)
+                            .font(LiveActivityFont.font(size: 15, weight: .bold))
                             .foregroundStyle(.white)
                             .lineLimit(visibleDirection == nil ? 2 : 1)
                             .minimumScaleFactor(0.9)
@@ -95,7 +92,7 @@ struct NavigationActivityWidget: Widget {
 
                         if let direction = visibleDirection {
                             Text("vers \(direction)")
-                                .font(.caption)
+                                .font(LiveActivityFont.font(size: 12, weight: .regular))
                                 .foregroundStyle(Color.white.opacity(0.72))
                                 .lineLimit(1)
                         }
@@ -109,14 +106,13 @@ struct NavigationActivityWidget: Widget {
 
                     HStack(spacing: 8) {
                         Text("Prochains départs")
-                            .font(.caption)
+                            .font(LiveActivityFont.font(size: 12, weight: .regular))
                             .foregroundStyle(Color.white.opacity(0.68))
                         Spacer()
                         HStack(spacing: 10) {
                             ForEach(departures.prefix(3), id: \.self) { time in
                                 Text(time)
-                                    .font(.caption)
-                                    .fontWeight(.bold)
+                                    .font(LiveActivityFont.font(size: 12, weight: .bold))
                                     .foregroundStyle(.green)
                                     .monospacedDigit()
                                     .lineLimit(1)
@@ -171,8 +167,7 @@ struct NavigationActivityWidget: Widget {
                 DynamicIslandExpandedRegion(.trailing) {
                     if let badge = primaryTimeBadge(from: context.state) {
                         Text(badge)
-                            .font(.title3)
-                            .fontWeight(.bold)
+                            .font(LiveActivityFont.font(size: 20, weight: .bold))
                             .foregroundStyle(.green)
                             .monospacedDigit()
                             .lineLimit(1)
@@ -191,15 +186,14 @@ struct NavigationActivityWidget: Widget {
                     VStack(alignment: .leading, spacing: 8) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(context.state.currentInstruction)
-                                .font(.headline)
-                                .fontWeight(.bold)
+                                .font(LiveActivityFont.font(size: 17, weight: .bold))
                                 .foregroundStyle(.white)
                                 .lineLimit(visibleDirection == nil ? 2 : 1)
                                 .minimumScaleFactor(0.9)
 
                             if let direction = visibleDirection {
                                 Text("vers \(direction)")
-                                    .font(.subheadline)
+                                    .font(LiveActivityFont.font(size: 15, weight: .regular))
                                     .foregroundStyle(Color.white.opacity(0.72))
                                     .lineLimit(1)
                             }
@@ -388,13 +382,13 @@ struct HorizontalLinePlanView: View {
                 // Labels sous la timeline alignés concentriquement avec les arrêts extrêmes
                 HStack(spacing: 12) {
                     Text(currentStopName)
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(LiveActivityFont.font(size: 10, weight: .semibold))
                         .foregroundColor(.white)
                         .lineLimit(1)
                         .truncationMode(.tail)
                     Spacer(minLength: 8)
                     Text(destinationStopName)
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(LiveActivityFont.font(size: 10, weight: .semibold))
                         .foregroundColor(destinationLabelColor)
                         .lineLimit(1)
                         .truncationMode(.tail)

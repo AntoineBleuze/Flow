@@ -9,6 +9,8 @@ class TrafficService: ObservableObject {
     @Published var isRefreshing: Bool = false
     @Published var lastUpdateTime: Date?
     private var cancellables = Set<AnyCancellable>()
+    private var fetchCancellable: AnyCancellable?
+    private var trafficProcessingTask: Task<Void, Never>?
 
     init() {
         // Initialiser avec les lignes par défaut (statut normal)
@@ -25,16 +27,22 @@ class TrafficService: ObservableObject {
         )
     }
 
-    /// Gérer une mise à jour push reçue via WebSocket
+    /// Gérer une mise à jour push reçue via WebSocket hors du Main Thread.
     @objc private func handlePushTrafficUpdate(_ notification: Notification) {
+        guard CityManager.shared.activeCity == .paris else { return }
         guard let disruptions = notification.userInfo?["disruptions"] as? [Disruption] else {
             return
         }
         print("📥 [Push] Mise à jour trafic reçue: \(disruptions.count) perturbations")
+        scheduleBackgroundLinesUpdate(with: disruptions, markRefreshComplete: false)
+    }
 
-        // updateLines() réinitialise déjà depuis getAllLines(), pas besoin de le faire ici
-        self.updateLines(with: disruptions)
-        self.lastUpdateTime = Date()
+    func reloadForCity(_ city: FlowCityId) {
+        trafficProcessingTask?.cancel()
+        self.lines = getAllLines()
+        self.lastUpdateTime = nil
+        self.isRefreshing = false
+        self.fetchTrafficInfo()
     }
 
     /// Rafraîchir manuellement les informations de trafic
@@ -47,31 +55,63 @@ class TrafficService: ObservableObject {
     }
 
     func fetchTrafficInfo() {
+        let activeCity = CityManager.shared.activeCity
+        if activeCity != .paris {
+            isRefreshing = true
+            Task { @MainActor [weak self] in
+                let regionalLines = await RegionalTransitService.shared.fetchTrafficLines(for: activeCity)
+                guard let self, CityManager.shared.activeCity == activeCity else { return }
+                if !regionalLines.isEmpty {
+                    self.lines = regionalLines
+                }
+                self.lastUpdateTime = Date()
+                self.isRefreshing = false
+                TrafficWatchlistService.shared.evaluateTrafficUpdate(self.lines)
+            }
+            return
+        }
+
         // Mode serveur : passer par FlowServer si activé
         if FlowServerService.shared.isEnabled {
             isRefreshing = true
             print("📡 [Server Mode] Traffic via FlowServer")
-            FlowServerService.shared.fetchTrafficInfo()
+            fetchCancellable?.cancel()
+            fetchCancellable = FlowServerService.shared.fetchTrafficInfo()
                 .sink(
                     receiveCompletion: { [weak self] completion in
                         if case .failure(let error) = completion {
                             print("❌ [Server] Erreur trafic: \(error.localizedDescription)")
+                            self?.isRefreshing = false
                         }
-                        self?.isRefreshing = false
                     },
                     receiveValue: { [weak self] disruptions in
                         print("📦 [Server] \(disruptions.count) perturbations reçues")
-                        self?.updateLines(with: disruptions)
-                        self?.isRefreshing = false
-                        self?.lastUpdateTime = Date()
+                        self?.scheduleBackgroundLinesUpdate(with: disruptions, markRefreshComplete: true)
                     }
                 )
-                .store(in: &cancellables)
             return
         }
 
         // Mode direct désactivé car l'utilisateur veut forcer le mode serveur
         self.isRefreshing = false
+    }
+
+    private func scheduleBackgroundLinesUpdate(with disruptions: [Disruption], markRefreshComplete: Bool) {
+        trafficProcessingTask?.cancel()
+        let baseLines = self.getAllLines()
+
+        trafficProcessingTask = Task { @MainActor [weak self] in
+            let updatedLines = await Task.detached(priority: .utility) {
+                Self.computeUpdatedLines(baseLines: baseLines, disruptions: disruptions, now: Date())
+            }.value
+            guard let self, !Task.isCancelled else { return }
+            self.lines = updatedLines
+            self.lastUpdateTime = Date()
+            if markRefreshComplete {
+                self.isRefreshing = false
+            }
+            TrafficWatchlistService.shared.evaluateTrafficUpdate(updatedLines)
+        }
     }
 
     /// Rafraîchit le trafic pour une tâche d'arrière-plan (`BGAppRefreshTask`) et attend la fin de l'évaluation.
@@ -103,11 +143,20 @@ class TrafficService: ObservableObject {
                             return
                         }
                         print("📦 [BGTask] \(disruptions.count) perturbations reçues")
-                        self.updateLines(with: disruptions)
-                        self.lastUpdateTime = Date()
-                        if !didResume {
-                            didResume = true
-                            continuation.resume(returning: true)
+                        let baseLines = self.getAllLines()
+                        Task { @MainActor [weak self] in
+                            let updatedLines = await Task.detached(priority: .utility) {
+                                Self.computeUpdatedLines(baseLines: baseLines, disruptions: disruptions, now: Date())
+                            }.value
+                            if let self {
+                                self.lines = updatedLines
+                                self.lastUpdateTime = Date()
+                                TrafficWatchlistService.shared.evaluateTrafficUpdate(updatedLines)
+                            }
+                            if !didResume {
+                                didResume = true
+                                continuation.resume(returning: true)
+                            }
                         }
                         cancellable?.cancel()
                     }
@@ -174,9 +223,7 @@ class TrafficService: ObservableObject {
 
         group.notify(queue: .main) { [weak self] in
             print("📦 Tous les fetchs sont terminés. Total perturbations: \(allDisruptions.count)")
-            self?.updateLines(with: allDisruptions)
-            self?.isRefreshing = false
-            self?.lastUpdateTime = Date()
+            self?.scheduleBackgroundLinesUpdate(with: allDisruptions, markRefreshComplete: true)
         }
     }
 
@@ -224,24 +271,24 @@ class TrafficService: ObservableObject {
     }
 
     func updateLines(with disruptions: [Disruption]) {
-        // Remettre tout le monde à normal d'abord
-        var updatedLines = self.getAllLines()
-        let now = Date()
+        let updatedLines = Self.computeUpdatedLines(baseLines: self.getAllLines(), disruptions: disruptions, now: Date())
+        self.lines = updatedLines
+        Task { @MainActor in
+            TrafficWatchlistService.shared.evaluateTrafficUpdate(updatedLines)
+        }
+    }
 
-
-        var processedCount = 0
-        var activeCount = 0
-        var futureCount = 0
-        var matchedCount = 0
+    nonisolated static func computeUpdatedLines(
+        baseLines: [TransportLine],
+        disruptions: [Disruption],
+        now: Date
+    ) -> [TransportLine] {
+        var updatedLines = baseLines
+        var formattedMessageCache: [String: String] = [:]
 
         for disruption in disruptions {
-            processedCount += 1
-
-            // Vérifier si la perturbation est vraiment active maintenant
             guard let impactedObjects = disruption.impactedObjects else { continue }
-
-            let isCurrentlyActive = self.isDisruptionActive(disruption, at: now)
-            if isCurrentlyActive { activeCount += 1 } else { futureCount += 1 }
+            let isCurrentlyActive = isDisruptionActive(disruption, at: now)
 
             for object in impactedObjects {
                 var lineCode: String?
@@ -253,17 +300,15 @@ class TrafficService: ObservableObject {
                 }
 
                 guard let finalLineCode = lineCode,
-                    let finalCommercialModeName = commercialModeName
-                else { continue }
+                      let finalCommercialModeName = commercialModeName else {
+                    continue
+                }
 
-                // Trouver la ligne correspondante
                 var lineIndex = updatedLines.firstIndex(where: { line in
-                    self.matchLine(
-                        line: line, code: finalLineCode, modeName: finalCommercialModeName)
+                    matchLine(line: line, code: finalLineCode, modeName: finalCommercialModeName)
                 })
 
                 if lineIndex == nil && finalCommercialModeName.lowercased().contains("bus") {
-                    // Créer dynamiquement une ligne de bus perturbée
                     var newLine = TransportLine(
                         type: .bus,
                         lineId: finalLineCode,
@@ -277,9 +322,6 @@ class TrafficService: ObservableObject {
                 }
 
                 if let index = lineIndex {
-                    matchedCount += 1
-                    
-                    // Capturer le navitiaId s'il n'est pas encore présent
                     if updatedLines[index].navitiaId == nil {
                         updatedLines[index].navitiaId = object.ptObject?.line?.id
                     }
@@ -290,21 +332,16 @@ class TrafficService: ObservableObject {
                         updatedLines[index].textColorHex = object.ptObject?.line?.textColor
                     }
 
-                    // --- LOGIQUE DE CATÉGORISATION À 4 NIVEAUX ---
                     let effect = disruption.severity?.effect ?? "UNKNOWN"
                     let cause = (disruption.cause ?? "").lowercased()
                     let category = (disruption.category ?? "").lowercased()
                     let severityName = (disruption.severity?.name ?? "").lowercased()
                     let rawMessageLower = (disruption.messages?.first?.text ?? "").lowercased()
 
-                    var newStatus: LineStatus = .information  // Default
-
-                    // 1. Travaux (Jaune)
+                    var newStatus: LineStatus = .information
                     if cause.contains("travaux") || category.contains("travaux") || severityName.contains("travaux") {
                         newStatus = .works
-                    }
-                    // 2. Interruptions : fermeture de station ou de ligne (Rouge)
-                    else if effect == "NO_SERVICE"
+                    } else if effect == "NO_SERVICE"
                         || severityName.contains("interrompu")
                         || severityName.contains("bloqu")
                         || rawMessageLower.contains("trafic interrompu")
@@ -313,61 +350,47 @@ class TrafficService: ObservableObject {
                         || rawMessageLower.contains("non desservie")
                         || rawMessageLower.contains("non desservi")
                         || rawMessageLower.contains("fermée au public")
-                        || rawMessageLower.contains("fermeture de la ligne")
-                    {
+                        || rawMessageLower.contains("fermeture de la ligne") {
                         newStatus = .interrupted
-                    }
-                    // 3. Perturbations : trafic ralenti / perturbé (Orange)
-                    else if effect == "REDUCED_SERVICE"
+                    } else if effect == "REDUCED_SERVICE"
                         || effect == "SIGNIFICANT_DELAYS"
                         || effect == "DETOUR"
                         || severityName.contains("perturb")
                         || severityName.contains("ralenti")
                         || rawMessageLower.contains("trafic ralenti")
-                        || rawMessageLower.contains("trafic perturbé")
-                    {
+                        || rawMessageLower.contains("trafic perturbé") {
                         newStatus = .disrupted
                     }
-                    // 4. Informations : changement d'offre et infos diverses (Bleu)
-                    else {
-                        newStatus = .information
+
+                    if isCurrentlyActive && newStatus < updatedLines[index].status {
+                        updatedLines[index].status = newStatus
                     }
 
-                    // Si on a déjà un statut plus grave (valeur raw plus petite), on le garde
-                    // Rappel: interrupted(0) < disrupted(1) < works(2) < information(3) < normal(4)
-
-                    // Mise à jour du statut global seulement si c'est actif maintenant
-                    if isCurrentlyActive {
-                        if newStatus < updatedLines[index].status {
-                            updatedLines[index].status = newStatus
-                        }
-                    }
-
-                    // Création de l'info trafic avec formatage intelligent
                     let rawMessage = disruption.messages?.first?.text ?? "Information disponible"
-                    let cleanMessage = self.smartFormatMessage(rawMessage)
+                    let cleanMessage: String
+                    if let cached = formattedMessageCache[rawMessage] {
+                        cleanMessage = cached
+                    } else {
+                        let formatted = smartFormatMessage(rawMessage)
+                        formattedMessageCache[rawMessage] = formatted
+                        cleanMessage = formatted
+                    }
 
                     let period: TrafficPeriod = isCurrentlyActive ? .active : .future
-
-                    // Extraction des arrêts ou sections impactés
                     var impactedStops: [String]? = nil
                     var impactedSection: String? = nil
 
-                    // Cas 1: Liste d'arrêts impactés
                     if let stops = object.impactedStops, !stops.isEmpty {
                         impactedStops = stops.compactMap { $0.stopPoint?.name }
                     }
 
-                    // Cas 2: Section impactée (de Gare A à Gare B)
                     if let section = object.impactedSection,
-                        let fromName = section.from?.name,
-                        let toName = section.to?.name
-                    {
+                       let fromName = section.from?.name,
+                       let toName = section.to?.name {
                         impactedSection = "De \(fromName) à \(toName)"
                     }
 
-                    let (startTime, endTime) = self.extractPeriodDates(from: disruption, at: now)
-
+                    let (startTime, endTime) = extractPeriodDates(from: disruption, at: now)
                     let info = TrafficInfo(
                         id: disruption.id,
                         title: disruption.cause ?? "Info Trafic",
@@ -379,27 +402,22 @@ class TrafficService: ObservableObject {
                         impactedStops: impactedStops,
                         impactedSection: impactedSection
                     )
-
                     updatedLines[index].trafficInfos.append(info)
                 }
             }
         }
 
-        self.lines = updatedLines
-        Task { @MainActor in
-            TrafficWatchlistService.shared.evaluateTrafficUpdate(updatedLines)
-        }
+        return updatedLines
     }
 
     /// Extrait les dates de début et de fin (reprise) depuis `applicationPeriods`
-    private func extractPeriodDates(from disruption: Disruption, at now: Date) -> (Date?, Date?) {
+    nonisolated private static func extractPeriodDates(from disruption: Disruption, at now: Date) -> (Date?, Date?) {
         guard let periods = disruption.applicationPeriods, !periods.isEmpty else {
             return (nil, nil)
         }
-        let formatter = DateFormat.navitiaParisTimezone
         let parsed: [(begin: Date, end: Date)] = periods.compactMap { period in
-            guard let begin = formatter.date(from: period.begin),
-                  let end = formatter.date(from: period.end)
+            guard let begin = DateFormat.parseNavitiaDate(period.begin),
+                  let end = DateFormat.parseNavitiaDate(period.end)
             else { return nil }
             return (begin, end)
         }
@@ -416,7 +434,7 @@ class TrafficService: ObservableObject {
     }
 
     /// Vérifie si une perturbation est active à un moment donné
-    private func isDisruptionActive(_ disruption: Disruption, at date: Date) -> Bool {
+    nonisolated private static func isDisruptionActive(_ disruption: Disruption, at date: Date) -> Bool {
         // 1. Vérifier le statut déclaré
         let isActiveStatus = disruption.status == "active"
 
@@ -441,11 +459,9 @@ class TrafficService: ObservableObject {
             return isActiveStatus
         }
 
-        let dateFormatter = DateFormat.navitiaParisTimezone
-
         for period in applicationPeriods {
-            if let beginDate = dateFormatter.date(from: period.begin),
-                let endDate = dateFormatter.date(from: period.end)
+            if let beginDate = DateFormat.parseNavitiaDate(period.begin),
+                let endDate = DateFormat.parseNavitiaDate(period.end)
             {
                 if date >= beginDate && date <= endDate {
                     return true
@@ -455,7 +471,7 @@ class TrafficService: ObservableObject {
         return false
     }
 
-    private func matchLine(line: TransportLine, code: String, modeName: String) -> Bool {
+    nonisolated private static func matchLine(line: TransportLine, code: String, modeName: String) -> Bool {
         let normalizedModeName = modeName.lowercased().folding(
             options: .diacriticInsensitive, locale: .current)
         let trimmedCode = code.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -502,7 +518,7 @@ class TrafficService: ObservableObject {
     }
 
     /// Nettoie le HTML et formate intelligemment le message
-    private func smartFormatMessage(_ html: String) -> String {
+    nonisolated private static func smartFormatMessage(_ html: String) -> String {
         // 1. Nettoyage HTML de base (Regex simple pour éviter les crashs NSAttributedString)
         var text = html
         // Remplacer les retours à la ligne et fins de paragraphes par des sauts de ligne pour éviter que le texte ne se colle
@@ -561,6 +577,11 @@ class TrafficService: ObservableObject {
     }
 
     private func getAllLines() -> [TransportLine] {
+        let activeCity = CityManager.shared.activeCity
+        if activeCity != .paris {
+            return RegionalTransitService.shared.baseTrafficLines(for: activeCity)
+        }
+
         return [
             // MÉTROS
             TransportLine(type: .metro, lineId: "1", navitiaId: "line:IDFM:C01371", status: .normal),

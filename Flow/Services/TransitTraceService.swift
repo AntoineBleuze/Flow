@@ -14,16 +14,16 @@ import Foundation
 import MapKit
 
 final class TransitTraceService: @unchecked Sendable {
-    static let shared = TransitTraceService()
+    nonisolated static let shared = TransitTraceService()
 
-    private struct TrackSegment: Sendable {
+    private nonisolated struct TrackSegment: Sendable {
         let coordinates: [CLLocationCoordinate2D]
         let startNode: Int
         let endNode: Int
         let cost: Double
     }
 
-    private struct LineGraph: Sendable {
+    private nonisolated struct LineGraph: Sendable {
         let lineKey: String
         let lineName: String
         let type: TransportType
@@ -33,18 +33,18 @@ final class TransitTraceService: @unchecked Sendable {
         let adjacency: [Int: [(neighborNode: Int, segmentIndex: Int, isReversed: Bool, cost: Double)]]
     }
 
-    private var lineGraphs: [String: LineGraph] = [:]
-    private var aliasToKey: [String: String] = [:]
-    private let lock = NSLock()
-    private var isLoaded = false
+    private nonisolated(unsafe) var lineGraphs: [String: LineGraph] = [:]
+    private nonisolated(unsafe) var aliasToKey: [String: String] = [:]
+    private nonisolated let lock = NSLock()
+    private nonisolated(unsafe) var isLoaded = false
 
-    private init() {
+    private nonisolated init() {
         loadGraphsIfNeeded()
     }
 
     // MARK: - Initialisation & Parsing
 
-    func loadGraphsIfNeeded() {
+    nonisolated func loadGraphsIfNeeded() {
         lock.lock()
         defer { lock.unlock() }
 
@@ -69,25 +69,25 @@ final class TransitTraceService: @unchecked Sendable {
         }
     }
 
-    private struct FeatureCollectionDTO: Decodable {
+    private nonisolated struct FeatureCollectionDTO: Decodable {
         let features: [FeatureDTO]
     }
 
-    private struct FeatureDTO: Decodable {
+    private nonisolated struct FeatureDTO: Decodable {
         let properties: PropertiesDTO
         let geometry: GeometryDTO
     }
 
-    private struct PropertiesDTO: Decodable {
+    private nonisolated struct PropertiesDTO: Decodable {
         let res_com: String?
     }
 
-    private struct GeometryDTO: Decodable {
+    private nonisolated struct GeometryDTO: Decodable {
         let type: String?
         let coordinates: [[Double]]?
     }
 
-    private func buildGraphs(from data: Data) {
+    private nonisolated func buildGraphs(from data: Data) {
         guard let collection = try? JSONDecoder().decode(FeatureCollectionDTO.self, from: data) else {
             print("❌ [TransitTraceService] Impossible de décoder FeatureCollection")
             return
@@ -133,7 +133,7 @@ final class TransitTraceService: @unchecked Sendable {
     }
 
     /// Charge les tracés du Grand Paris Express (15, 16, 17, 18) depuis `projets_lignes_idf.geojson`
-    private func loadGPEGraphs() {
+    private nonisolated func loadGPEGraphs() {
         guard let url = Bundle.main.url(forResource: "projets_lignes_idf", withExtension: "geojson") ??
                 Bundle.main.url(forResource: "projets_lignes_idf", withExtension: "geojson", subdirectory: "Data") ??
                 Bundle.main.url(forResource: "projets_lignes_idf", withExtension: "geojson", subdirectory: "Flow/Data"),
@@ -141,7 +141,7 @@ final class TransitTraceService: @unchecked Sendable {
             return
         }
 
-        struct GPEProjGeometry: Decodable {
+        nonisolated struct GPEProjGeometry: Decodable {
             let type: String
             let lineCoordinates: [[[Double]]]
 
@@ -162,12 +162,12 @@ final class TransitTraceService: @unchecked Sendable {
             }
         }
 
-        struct GPEProjProperties: Decodable { let indice: String? }
-        struct GPEProjFeature: Decodable {
+        nonisolated struct GPEProjProperties: Decodable { let indice: String? }
+        nonisolated struct GPEProjFeature: Decodable {
             let properties: GPEProjProperties
             let geometry: GPEProjGeometry
         }
-        struct GPEProjCollection: Decodable { let features: [GPEProjFeature] }
+        nonisolated struct GPEProjCollection: Decodable { let features: [GPEProjFeature] }
 
         guard let collection = try? JSONDecoder().decode(GPEProjCollection.self, from: data) else { return }
 
@@ -190,78 +190,118 @@ final class TransitTraceService: @unchecked Sendable {
         buildLineGraphs(from: rawSegmentsByLine)
     }
 
-    private func buildLineGraphs(from rawSegmentsByLine: [String: [[CLLocationCoordinate2D]]]) {
-        for (groupKey, segments) in rawSegmentsByLine {
-            let components = groupKey.components(separatedBy: "_")
-            let lineTypeStr = components[0]
-            let lineName = components.count > 1 ? components[1...].joined(separator: "_") : ""
+    private nonisolated func buildLineGraphs(from rawSegmentsByLine: [String: [[CLLocationCoordinate2D]]]) {
+        let entries = Array(rawSegmentsByLine)
+        guard !entries.isEmpty else { return }
 
-            let transportType: TransportType
-            switch lineTypeStr {
-            case "METRO": transportType = .metro
-            case "RER": transportType = .rer
-            case "TRAIN": transportType = .transilien
-            case "TRAM": transportType = .tram
-            default: transportType = .metro
+        let builtGraphs = Array<(groupKey: String, lineType: String, lineName: String, graph: LineGraph)?>(
+            unsafeUninitializedCapacity: entries.count
+        ) { buffer, initializedCount in
+            DispatchQueue.concurrentPerform(iterations: entries.count) { idx in
+                let (groupKey, segments) = entries[idx]
+                let built = self.buildSingleLineGraph(groupKey: groupKey, segments: segments)
+                buffer.initializeElement(at: idx, to: built)
             }
+            initializedCount = entries.count
+        }
 
-            var nodes: [CLLocationCoordinate2D] = []
-            let nodeEpsilonDegrees = 0.001 // ~70-100m pour fusionner les aiguillages et stations
-
-            func getOrCreateNode(for coord: CLLocationCoordinate2D) -> Int {
-                for (idx, node) in nodes.enumerated() {
-                    let dLon = abs(node.longitude - coord.longitude)
-                    let dLat = abs(node.latitude - coord.latitude)
-                    if dLon < nodeEpsilonDegrees && dLat < nodeEpsilonDegrees {
-                        return idx
-                    }
-                }
-                nodes.append(coord)
-                return nodes.count - 1
-            }
-
-            var trackSegments: [TrackSegment] = []
-            var adjacency: [Int: [(neighborNode: Int, segmentIndex: Int, isReversed: Bool, cost: Double)]] = [:]
-
-            for segCoords in segments {
-                guard let first = segCoords.first, let last = segCoords.last else { continue }
-                let startNode = getOrCreateNode(for: first)
-                let endNode = getOrCreateNode(for: last)
-
-                var cost: Double = 0
-                for i in 0..<(segCoords.count - 1) {
-                    cost += distanceMeters(from: segCoords[i], to: segCoords[i+1])
-                }
-                if cost <= 0 { cost = 1.0 }
-
-                let segIndex = trackSegments.count
-                trackSegments.append(TrackSegment(
-                    coordinates: segCoords,
-                    startNode: startNode,
-                    endNode: endNode,
-                    cost: cost
-                ))
-
-                adjacency[startNode, default: []].append((endNode, segIndex, false, cost))
-                adjacency[endNode, default: []].append((startNode, segIndex, true, cost))
-            }
-
-            let graph = LineGraph(
-                lineKey: groupKey,
-                lineName: lineName,
-                type: transportType,
-                nodes: nodes,
-                segments: trackSegments,
-                adjacency: adjacency
-            )
-            lineGraphs[groupKey] = graph
-
-            // Enregistrer les alias
-            registerAliases(groupKey: groupKey, lineType: lineTypeStr, lineName: lineName)
+        for item in builtGraphs.compactMap({ $0 }) {
+            lineGraphs[item.groupKey] = item.graph
+            registerAliases(groupKey: item.groupKey, lineType: item.lineType, lineName: item.lineName)
         }
     }
 
-    private func registerAliases(groupKey: String, lineType: String, lineName: String) {
+    private nonisolated func buildSingleLineGraph(
+        groupKey: String,
+        segments: [[CLLocationCoordinate2D]]
+    ) -> (groupKey: String, lineType: String, lineName: String, graph: LineGraph) {
+        let components = groupKey.components(separatedBy: "_")
+        let lineTypeStr = components[0]
+        let lineName = components.count > 1 ? components[1...].joined(separator: "_") : ""
+
+        let transportType: TransportType
+        switch lineTypeStr {
+        case "METRO": transportType = .metro
+        case "RER": transportType = .rer
+        case "TRAIN": transportType = .transilien
+        case "TRAM": transportType = .tram
+        default: transportType = .metro
+        }
+
+        var nodes: [CLLocationCoordinate2D] = []
+        let nodeEpsilonDegrees = 0.001 // ~70-100m pour fusionner les aiguillages et stations
+        var spatialGrid: [Int64: [Int]] = [:]
+        spatialGrid.reserveCapacity(segments.count * 2)
+
+        func cellKey(latCell: Int32, lonCell: Int32) -> Int64 {
+            (Int64(latCell) << 32) ^ Int64(UInt32(bitPattern: lonCell))
+        }
+
+        func getOrCreateNode(for coord: CLLocationCoordinate2D) -> Int {
+            let latCell = Int32(floor(coord.latitude / nodeEpsilonDegrees))
+            let lonCell = Int32(floor(coord.longitude / nodeEpsilonDegrees))
+
+            for dLatCell: Int32 in -1...1 {
+                for dLonCell: Int32 in -1...1 {
+                    let key = cellKey(latCell: latCell + dLatCell, lonCell: lonCell + dLonCell)
+                    if let bucket = spatialGrid[key] {
+                        for idx in bucket {
+                            let node = nodes[idx]
+                            if abs(node.longitude - coord.longitude) < nodeEpsilonDegrees &&
+                               abs(node.latitude - coord.latitude) < nodeEpsilonDegrees {
+                                return idx
+                            }
+                        }
+                    }
+                }
+            }
+
+            let newIdx = nodes.count
+            nodes.append(coord)
+            let ownKey = cellKey(latCell: latCell, lonCell: lonCell)
+            spatialGrid[ownKey, default: []].append(newIdx)
+            return newIdx
+        }
+
+        var trackSegments: [TrackSegment] = []
+        trackSegments.reserveCapacity(segments.count)
+        var adjacency: [Int: [(neighborNode: Int, segmentIndex: Int, isReversed: Bool, cost: Double)]] = [:]
+
+        for segCoords in segments {
+            guard let first = segCoords.first, let last = segCoords.last else { continue }
+            let startNode = getOrCreateNode(for: first)
+            let endNode = getOrCreateNode(for: last)
+
+            var cost: Double = 0
+            for i in 0..<(segCoords.count - 1) {
+                cost += distanceMeters(from: segCoords[i], to: segCoords[i+1])
+            }
+            if cost <= 0 { cost = 1.0 }
+
+            let segIndex = trackSegments.count
+            trackSegments.append(TrackSegment(
+                coordinates: segCoords,
+                startNode: startNode,
+                endNode: endNode,
+                cost: cost
+            ))
+
+            adjacency[startNode, default: []].append((endNode, segIndex, false, cost))
+            adjacency[endNode, default: []].append((startNode, segIndex, true, cost))
+        }
+
+        let graph = LineGraph(
+            lineKey: groupKey,
+            lineName: lineName,
+            type: transportType,
+            nodes: nodes,
+            segments: trackSegments,
+            adjacency: adjacency
+        )
+        return (groupKey, lineTypeStr, lineName, graph)
+    }
+
+    private nonisolated func registerAliases(groupKey: String, lineType: String, lineName: String) {
         let nameUpper = lineName.uppercased()
 
         // Alias direct avec type
@@ -299,7 +339,7 @@ final class TransitTraceService: @unchecked Sendable {
 
     // MARK: - Résolution de la clé de ligne
 
-    func resolveLineKey(
+    nonisolated func resolveLineKey(
         lineCode: String,
         commercialMode: String? = nil,
         physicalMode: String? = nil
@@ -356,7 +396,7 @@ final class TransitTraceService: @unchecked Sendable {
 
     // MARK: - Recherche de Tracé Précis
 
-    private struct SegmentProjection {
+    private nonisolated struct SegmentProjection {
         let segmentIndex: Int
         let pointIndex: Int
         let t: Double
@@ -364,7 +404,7 @@ final class TransitTraceService: @unchecked Sendable {
         let distanceFromQuery: Double
     }
 
-    func getPreciseCoordinates(
+    nonisolated func getPreciseCoordinates(
         forLine lineCode: String,
         commercialMode: String? = nil,
         physicalMode: String? = nil,
@@ -383,7 +423,8 @@ final class TransitTraceService: @unchecked Sendable {
         }
 
         // 1. Essayer le chemin direct par projection exacte sur les segments de la carte
-        if let direct = findPath(in: graph, from: from, to: to) {
+        let cachedDirect = findPath(in: graph, from: from, to: to)
+        if let direct = cachedDirect {
             let intermediatesMatch = intermediates.allSatisfy { mid in
                 direct.contains { distanceMeters(from: $0, to: mid) <= 650 }
             }
@@ -425,13 +466,13 @@ final class TransitTraceService: @unchecked Sendable {
         }
 
         // 3. Dernier recours sur le chemin direct si le découpage par étapes a échoué
-        if let direct = findPath(in: graph, from: from, to: to) {
+        if let direct = cachedDirect {
             return MapDataService.smoothCoordinates(direct, passes: 3, maxCornerOffsetMeters: 28.0)
         }
         return nil
     }
 
-    private func projectOntoGraph(coord: CLLocationCoordinate2D, in graph: LineGraph) -> SegmentProjection? {
+    private nonisolated func projectOntoGraph(coord: CLLocationCoordinate2D, in graph: LineGraph) -> SegmentProjection? {
         let cosLat = max(0.01, cos(coord.latitude * .pi / 180.0))
         let metersPerLat = 111_319.5
         let metersPerLon = 111_319.5 * cosLat
@@ -478,7 +519,7 @@ final class TransitTraceService: @unchecked Sendable {
         return best
     }
 
-    private func sliceSegment(
+    private nonisolated func sliceSegment(
         _ coords: [CLLocationCoordinate2D],
         fromIdx: Int,
         fromT: Double,
@@ -516,7 +557,7 @@ final class TransitTraceService: @unchecked Sendable {
         return result
     }
 
-    private func distanceAlongSegment(
+    private nonisolated func distanceAlongSegment(
         _ coords: [CLLocationCoordinate2D],
         fromIdx: Int,
         fromCoord: CLLocationCoordinate2D,
@@ -539,7 +580,7 @@ final class TransitTraceService: @unchecked Sendable {
         return total
     }
 
-    private func findPath(
+    private nonisolated func findPath(
         in graph: LineGraph,
         from: CLLocationCoordinate2D,
         to: CLLocationCoordinate2D
@@ -673,7 +714,7 @@ final class TransitTraceService: @unchecked Sendable {
         return result
     }
 
-    private func findClosestNodeIndex(to target: CLLocationCoordinate2D, in nodes: [CLLocationCoordinate2D]) -> Int {
+    private nonisolated func findClosestNodeIndex(to target: CLLocationCoordinate2D, in nodes: [CLLocationCoordinate2D]) -> Int {
         var bestIndex = 0
         var bestDist = Double.infinity
 
@@ -687,7 +728,7 @@ final class TransitTraceService: @unchecked Sendable {
         return bestIndex
     }
 
-    private func distanceMeters(from c1: CLLocationCoordinate2D, to c2: CLLocationCoordinate2D) -> Double {
+    private nonisolated func distanceMeters(from c1: CLLocationCoordinate2D, to c2: CLLocationCoordinate2D) -> Double {
         let latMid = (c1.latitude + c2.latitude) * 0.5 * .pi / 180.0
         let dLon = (c2.longitude - c1.longitude) * cos(latMid) * 111319.5
         let dLat = (c2.latitude - c1.latitude) * 111319.5
@@ -696,7 +737,7 @@ final class TransitTraceService: @unchecked Sendable {
 
     // MARK: - Détection de géométrie aberrante
 
-    func orderedWaypoints(
+    nonisolated func orderedWaypoints(
         from: CLLocationCoordinate2D,
         to: CLLocationCoordinate2D,
         intermediates: [CLLocationCoordinate2D]
@@ -716,7 +757,7 @@ final class TransitTraceService: @unchecked Sendable {
         return deduplicated
     }
 
-    func isGeometryAberrant(
+    nonisolated func isGeometryAberrant(
         _ coordinates: [CLLocationCoordinate2D],
         from: CLLocationCoordinate2D,
         to: CLLocationCoordinate2D,
@@ -765,7 +806,26 @@ final class TransitTraceService: @unchecked Sendable {
 
     // MARK: - Enrichissement de Voyage (Itinéraire)
 
-    func enrichJourney(_ journey: Journey) -> Journey {
+    nonisolated func preloadAsync() {
+        Task.detached(priority: .utility) {
+            self.loadGraphsIfNeeded()
+        }
+    }
+
+    nonisolated func enrichJourneysParallel(_ journeys: [Journey]) -> [Journey] {
+        guard journeys.count > 1 else {
+            return journeys.map { enrichJourney($0) }
+        }
+        loadGraphsIfNeeded()
+        return Array<Journey>(unsafeUninitializedCapacity: journeys.count) { buffer, initializedCount in
+            DispatchQueue.concurrentPerform(iterations: journeys.count) { idx in
+                buffer.initializeElement(at: idx, to: self.enrichJourney(journeys[idx]))
+            }
+            initializedCount = journeys.count
+        }
+    }
+
+    nonisolated func enrichJourney(_ journey: Journey) -> Journey {
         guard let sections = journey.sections, !sections.isEmpty else { return journey }
 
         var enrichedSections: [ItinerarySection] = []
@@ -856,7 +916,7 @@ final class TransitTraceService: @unchecked Sendable {
     }
 
     // Helper pour un segment de transport public individuel
-    func getPreciseCoordinates(for section: ItinerarySection) -> [CLLocationCoordinate2D]? {
+    nonisolated func getPreciseCoordinates(for section: ItinerarySection) -> [CLLocationCoordinate2D]? {
         guard section.type == "public_transport",
               let display = section.display_informations,
               let fromCoord = section.from?.coordinate,
@@ -879,7 +939,7 @@ final class TransitTraceService: @unchecked Sendable {
 
     // MARK: - File de priorité pour Dijkstra
 
-    private struct PriorityQueue<T> {
+    private nonisolated struct PriorityQueue<T> {
         private var elements: [T] = []
         private let areInIncreasingOrder: (T, T) -> Bool
 

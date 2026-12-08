@@ -189,6 +189,7 @@ struct MapStation: Identifiable, Equatable, Codable, Sendable {
     let lines: [StationLine]  // Lignes desservant la station
     let city: String? // Ville de la station
     var prioritizedLine: StationLine? = nil  // Ligne cliquée à afficher en priorité
+    let uicCode: String? // Code UIC SNCF optionnel (pour TER / TGV / plan des quais)
 
     nonisolated var coordinate: CLLocationCoordinate2D {
         CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
@@ -207,7 +208,8 @@ struct MapStation: Identifiable, Equatable, Codable, Sendable {
         mainType: TransportType,
         lines: [StationLine],
         city: String? = nil,
-        prioritizedLine: StationLine? = nil
+        prioritizedLine: StationLine? = nil,
+        uicCode: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -219,6 +221,56 @@ struct MapStation: Identifiable, Equatable, Codable, Sendable {
         self.lines = lines
         self.city = city
         self.prioritizedLine = prioritizedLine
+        self.uicCode = uicCode
+    }
+
+    nonisolated func departureQueryIds(forLine lineName: String? = nil) -> [String] {
+        var result: [String] = []
+        var seen = Set<String>()
+
+        func appendUnique(_ raw: String) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { return }
+            result.append(trimmed)
+        }
+
+        let targetLower = lineName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        let matchingPlatforms: [StopPoint]
+        if let targetLower, !targetLower.isEmpty {
+            let exact = platforms.filter {
+                $0.lineName.isEmpty
+                    || $0.lineName.lowercased() == targetLower
+                    || targetLower.contains($0.lineName.lowercased())
+                    || $0.lineName.lowercased().contains(targetLower)
+            }
+            matchingPlatforms = exact.isEmpty ? platforms : exact
+        } else {
+            matchingPlatforms = platforms
+        }
+
+        for platform in matchingPlatforms {
+            if platform.id.hasPrefix("regional:") {
+                appendUnique(platform.id)
+                continue
+            }
+            if !platform.stopAreaId.isEmpty && !platform.stopAreaId.contains("IDFM:C") && !platform.stopAreaId.contains(":C") {
+                let normalized = platform.stopAreaId.contains("stop_area:")
+                    ? platform.stopAreaId
+                    : "stop_area:\(platform.stopAreaId)"
+                appendUnique(normalized)
+            } else if platform.id.contains("IDFM:") {
+                let normalized = platform.id.contains("stop_point:")
+                    ? platform.id
+                    : "stop_point:\(platform.id)"
+                appendUnique(normalized)
+            }
+        }
+
+        if result.isEmpty, !id.isEmpty {
+            appendUnique(id)
+        }
+        return result
     }
 
     static func == (lhs: MapStation, rhs: MapStation) -> Bool {
@@ -253,7 +305,7 @@ nonisolated struct MegaPoleRule: Sendable {
 // Service de données pour la carte
 @MainActor
 class MapDataService: ObservableObject {
-    static let shared = MapDataService()
+    nonisolated static let shared = MapDataService()
     private var remoteLinePolylinesCache: [String: [MKPolyline]] = [:]
 
     nonisolated static let megaPoleRules: [MegaPoleRule] = [
@@ -399,6 +451,10 @@ class MapDataService: ObservableObject {
     @Published var activeCategories: Set<String> = ["Métro", "RER / Train", "Tram", "Bus"]
 
     func isLineTypeEnabled(_ type: TransportType) -> Bool {
+        Self.isLineTypeEnabled(type, activeCategories: activeCategories)
+    }
+
+    nonisolated static func isLineTypeEnabled(_ type: TransportType, activeCategories: Set<String>) -> Bool {
         switch type {
         case .metro:
             return activeCategories.contains("Métro")
@@ -428,15 +484,28 @@ class MapDataService: ObservableObject {
     // Compteur incrémenté après chaque mise à jour / snap des stations
     @Published var stationsRevision: Int = 0
 
+    // Compteur incrémenté dès que le référentiel des couleurs de bus est chargé
+    @Published var colorsRevision: Int = 0
+
     // Cache des couleurs de lignes (Nom -> Couleur)
     var lineColorCache: [String: Color] = [:]
 
-    // Cache des overlays complets (Calculés une seule fois pour éviter le freeze au chargement)
-    @Published var cachedOverlays: [ColoredPolyline] = []
-
     private var isLoadingData: Bool = false
     private let busColorsLock = NSLock()
+    private let regionalColorsLock = NSLock()
+    @Published var activeCityLoaded: FlowCityId = .paris
+    nonisolated(unsafe) private var activeCityCode: FlowCityId = .paris
+    nonisolated(unsafe) private var regionalColorHexByKey: [String: String] = [:]
     nonisolated(unsafe) private var hasPreloadedBusColors: Bool = false
+    nonisolated(unsafe) private var hasLoadedBusReferentiel: Bool = false
+    nonisolated(unsafe) private var busHexByLineId: [String: String] = [:]
+    nonisolated(unsafe) private var busHexByNameUpper: [String: String] = [:]
+
+    // Cache des overlays complets (Calculés une seule fois pour éviter le freeze au chargement)
+    @Published var cachedOverlays: [ColoredPolyline] = []
+    @Published var overlaysRevision: Int = 0
+    private var busOverlayTraceCache: [String: (color: Color, polylines: [MKPolyline])] = [:]
+    private var missingBusOverlayKeys: Set<String> = []
 
     nonisolated private var cacheURL: URL {
         FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
@@ -453,7 +522,17 @@ class MapDataService: ObservableObject {
             .appendingPathComponent("lineColorsCache.json")
     }
 
-    private init() {
+    nonisolated private var busColorsCacheV2URL: URL {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
+            .appendingPathComponent("busLineColors_v2.json")
+    }
+
+    private nonisolated struct BusColorsCachePayload: Codable, Sendable {
+        let byId: [String: String]
+        let byName: [String: String]
+    }
+
+    private nonisolated init() {
         // loadData() is called explicitly from the loading screen
     }
 
@@ -536,6 +615,160 @@ class MapDataService: ObservableObject {
         }
     }
 
+    nonisolated static func normalizeBusLineId(_ rawId: String?) -> String? {
+        guard var clean = rawId?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(), !clean.isEmpty else {
+            return nil
+        }
+        for prefix in ["IDFM:", "LINE:"] {
+            if clean.hasPrefix(prefix) {
+                clean = String(clean.dropFirst(prefix.count))
+            }
+        }
+        if let firstPart = clean.components(separatedBy: "__").first {
+            clean = firstPart
+        }
+        clean = clean.trimmingCharacters(in: .whitespacesAndNewlines)
+        return clean.isEmpty ? nil : clean
+    }
+
+    /// Retourne la couleur hexadécimale d'une ligne régionale chargée (thread-safe).
+    nonisolated func regionalLineColorHex(for name: String, type: TransportType) -> String? {
+        regionalColorsLock.lock()
+        defer { regionalColorsLock.unlock() }
+        guard activeCityCode != .paris else { return nil }
+        let upper = name.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        return regionalColorHexByKey["\(type.rawValue):\(upper)"] ?? regionalColorHexByKey[upper]
+    }
+
+    nonisolated var currentActiveCityCode: FlowCityId {
+        regionalColorsLock.lock()
+        defer { regionalColorsLock.unlock() }
+        return activeCityCode
+    }
+
+    /// Retourne la couleur hexadécimale officielle IDFM d'une ligne de bus (thread-safe).
+    nonisolated func busColorHex(forName name: String, lineIdHint: String? = nil) -> String? {
+        ensureBusColorsLoadedIfNeeded()
+        let normId = Self.normalizeBusLineId(lineIdHint)
+        let normName = name.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+
+        busColorsLock.lock()
+        defer { busColorsLock.unlock() }
+        if let normId, let hex = busHexByLineId[normId] {
+            return hex
+        }
+        if let hex = busHexByNameUpper[normName] {
+            return hex
+        }
+        return nil
+    }
+
+    nonisolated private static func sanitizeBusHex(_ rawHex: String?) -> String? {
+        guard let rawHex else { return nil }
+        let clean = rawHex.trimmingCharacters(in: CharacterSet.alphanumerics.inverted).uppercased()
+        guard clean.count == 6 || clean.count == 3 else { return nil }
+        let expanded: String
+        if clean.count == 3 {
+            expanded = clean.map { "\($0)\($0)" }.joined()
+        } else {
+            expanded = clean
+        }
+        guard expanded != "FFFFFF", expanded != "CCCCCC", expanded != "CECECE" else {
+            return nil
+        }
+        return expanded
+    }
+
+    nonisolated private static func busOperatorPriority(_ operatorName: String?) -> Int {
+        let op = (operatorName ?? "").uppercased()
+        if op.contains("RATP") { return 4 }
+        if op.contains("ATM") || op.contains("MOBICIT") { return 3 }
+        if op.contains("KEOLIS") || op.contains("TRANSDEV") { return 2 }
+        return 1
+    }
+
+    nonisolated private func ensureBusColorsLoadedIfNeeded() {
+        busColorsLock.lock()
+        let alreadyReady = hasLoadedBusReferentiel && busHexByLineId.count >= 500
+        busColorsLock.unlock()
+        if alreadyReady { return }
+
+        // 1. Repli rapide depuis le cache binaire/JSON v2 complet
+        if FileManager.default.fileExists(atPath: busColorsCacheV2URL.path),
+           let data = try? Data(contentsOf: busColorsCacheV2URL),
+           let decoded = try? JSONDecoder().decode(BusColorsCachePayload.self, from: data),
+           decoded.byId.count >= 500 {
+            busColorsLock.lock()
+            if !hasLoadedBusReferentiel {
+                self.busHexByLineId = decoded.byId
+                self.busHexByNameUpper = decoded.byName
+                self.hasLoadedBusReferentiel = true
+            }
+            busColorsLock.unlock()
+            return
+        }
+
+        // 2. Sinon parser referentiel-des-lignes.geojson avec les vraies couleurs officielles IDFM
+        var url = Bundle.main.url(forResource: "referentiel-des-lignes", withExtension: "geojson")
+            ?? Bundle.main.url(forResource: "referentiel-des-lignes", withExtension: "geojson", subdirectory: "Data")
+        if url == nil {
+            let fallback = URL(fileURLWithPath: #filePath)
+                .deletingLastPathComponent() // Models
+                .deletingLastPathComponent() // Flow
+                .appendingPathComponent("Data/referentiel-des-lignes.geojson")
+            if FileManager.default.fileExists(atPath: fallback.path) {
+                url = fallback
+            }
+        }
+        guard let url,
+              let data = try? Data(contentsOf: url),
+              let referentiel = try? JSONDecoder().decode(ReferentielLignes.self, from: data) else {
+            return
+        }
+
+        var byId: [String: String] = [:]
+        var byName: [String: String] = [:]
+        var bestNamePrio: [String: Int] = [:]
+        byId.reserveCapacity(referentiel.features.count)
+        byName.reserveCapacity(referentiel.features.count)
+
+        for feature in referentiel.features {
+            let props = feature.properties
+            guard let mode = props.transportmode, mode.lowercased() == "bus" else { continue }
+            guard let cleanHex = Self.sanitizeBusHex(props.colourweb_hexa) else { continue }
+
+            if let normId = Self.normalizeBusLineId(props.id_line) {
+                byId[normId] = cleanHex
+            }
+            if let shortName = props.shortname_line?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !shortName.isEmpty {
+                let key = shortName.uppercased()
+                let prio = Self.busOperatorPriority(props.operatorname)
+                if byName[key] == nil || prio > (bestNamePrio[key] ?? 0) {
+                    byName[key] = cleanHex
+                    bestNamePrio[key] = prio
+                }
+            }
+        }
+
+        busColorsLock.lock()
+        self.busHexByLineId = byId
+        self.busHexByNameUpper = byName
+        self.hasLoadedBusReferentiel = true
+        self.hasPreloadedBusColors = true
+        busColorsLock.unlock()
+
+        // Persister le cache v2 en tâche de fond
+        let targetURL = self.busColorsCacheV2URL
+        let payload = BusColorsCachePayload(byId: byId, byName: byName)
+        DispatchQueue.global(qos: .utility).async {
+            if let encoded = try? JSONEncoder().encode(payload) {
+                try? encoded.write(to: targetURL)
+                print("✅ Saved \(byId.count) official IDFM bus line colors to v2 cache")
+            }
+        }
+    }
+
     @discardableResult
     nonisolated private func loadColorsFromCache() -> Int {
         var loadedCount = 0
@@ -562,10 +795,9 @@ class MapDataService: ObservableObject {
                 print("⚠️ Colors cache read error: \(error)")
             }
         }
-        
-        if loadedCount < 50 {
-            self.preloadBusColors()
-        }
+
+        // Toujours précharger le référentiel officiel complet des couleurs de bus (v2)
+        self.preloadBusColors()
         return loadedCount
     }
 
@@ -598,114 +830,31 @@ class MapDataService: ObservableObject {
         busColorsLock.unlock()
 
         DispatchQueue.global(qos: .userInitiated).async {
-            guard let url = Bundle.main.url(forResource: "referentiel-des-lignes", withExtension: "geojson") else {
-                print("⚠️ Fichier referentiel-des-lignes.geojson introuvable.")
-                return
+            self.ensureBusColorsLoadedIfNeeded()
+
+            let snapshotByName: [String: String]
+            let countById: Int
+            self.busColorsLock.lock()
+            snapshotByName = self.busHexByNameUpper
+            countById = self.busHexByLineId.count
+            self.busColorsLock.unlock()
+
+            var parsedByName: [String: Color] = [:]
+            parsedByName.reserveCapacity(snapshotByName.count)
+            for (nameUpper, hex) in snapshotByName {
+                parsedByName[nameUpper] = Color(hex: hex)
             }
-            
-            do {
-                let data = try Data(contentsOf: url)
-                let referentiel = try JSONDecoder().decode(ReferentielLignes.self, from: data)
-                
-                // Groupes de couleurs prédéfinis
-                struct PredefinedColor {
-                    let hex: String
-                    let color: Color
-                    let r: Double
-                    let g: Double
-                    let b: Double
-                    
-                    init(hex: String) {
-                        self.hex = hex
-                        self.color = Color(hex: hex)
-                        
-                        let cleanHex = hex.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
-                        var int: UInt64 = 0
-                        Scanner(string: cleanHex).scanHexInt64(&int)
-                        self.r = Double((int >> 16) & 0xFF) / 255.0
-                        self.g = Double((int >> 8) & 0xFF) / 255.0
-                        self.b = Double(int & 0xFF) / 255.0
+
+            DispatchQueue.main.async {
+                var added = 0
+                for (nameUpper, color) in parsedByName {
+                    if self.lineColorCache[nameUpper] == nil {
+                        self.lineColorCache[nameUpper] = color
+                        added += 1
                     }
                 }
-                
-                let colorGroups = [
-                    PredefinedColor(hex: "008B5E"), // Bus Vert RATP (Standard)
-                    PredefinedColor(hex: "0A1C3F"), // Bus Bleu Foncé (Noctilien)
-                    PredefinedColor(hex: "3C91DC"), // Bus Bleu Clair (Express)
-                    PredefinedColor(hex: "FF5A00"), // Bus Orange
-                    PredefinedColor(hex: "E3051C"), // Bus Rouge
-                    PredefinedColor(hex: "662583"), // Bus Violet
-                    PredefinedColor(hex: "FFCD00"), // Bus Jaune
-                    PredefinedColor(hex: "808080")  // Bus Gris
-                ]
-                
-                func closestGroupColor(r: Double, g: Double, b: Double) -> Color {
-                    var minDistance = Double.infinity
-                    var closestColor = colorGroups[0].color
-                    
-                    for predefined in colorGroups {
-                        let dr = predefined.r - r
-                        let dg = predefined.g - g
-                        let db = predefined.b - b
-                        let distance = dr*dr + dg*dg + db*db
-                        
-                        if distance < minDistance {
-                            minDistance = distance
-                            closestColor = predefined.color
-                        }
-                    }
-                    return closestColor
-                }
-                
-                func parseRGB(from hexStr: String) -> (r: Double, g: Double, b: Double)? {
-                    let cleanHex = hexStr.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
-                    var int: UInt64 = 0
-                    guard Scanner(string: cleanHex).scanHexInt64(&int) else { return nil }
-                    
-                    let r, g, b: UInt64
-                    switch cleanHex.count {
-                    case 3:
-                        (r, g, b) = (((int >> 8) & 0xF) * 17, ((int >> 4) & 0xF) * 17, (int & 0xF) * 17)
-                    case 6:
-                        (r, g, b) = ((int >> 16) & 0xFF, (int >> 8) & 0xFF, int & 0xFF)
-                    default:
-                        return nil
-                    }
-                    return (Double(r) / 255.0, Double(g) / 255.0, Double(b) / 255.0)
-                }
-                
-                var tempColors: [String: Color] = [:]
-                for feature in referentiel.features {
-                    let props = feature.properties
-                    guard let mode = props.transportmode, mode.lowercased() == "bus" else { continue }
-                    guard let name = props.shortname_line, !name.isEmpty else { continue }
-                    guard let hex = props.colourweb_hexa, !hex.isEmpty else { continue }
-                    
-                    if let rgb = parseRGB(from: hex) {
-                        let upperHex = hex.uppercased().replacingOccurrences(of: "#", with: "")
-                        let isNeutral = (rgb.r == rgb.g && rgb.g == rgb.b) || upperHex == "FFFFFF" || upperHex == "000000" || upperHex == "808080" || upperHex == "CECECE" || upperHex == "CCCCCC"
-                        if !isNeutral {
-                            let groupedColor = closestGroupColor(r: rgb.r, g: rgb.g, b: rgb.b)
-                            tempColors[name] = groupedColor
-                        }
-                    }
-                }
-                
-                DispatchQueue.main.async {
-                    var count = 0
-                    for (name, color) in tempColors {
-                        if self.lineColorCache[name] == nil {
-                            self.lineColorCache[name] = color
-                            count += 1
-                        }
-                    }
-                    if count > 0 {
-                        self.saveColorsToCache()
-                    }
-                    print("🚌 [Preload Colors] \(count) couleurs de lignes de bus préchargées et regroupées depuis le référentiel.")
-                }
-            } catch {
-                print("⚠️ Erreur lors du préchargement des couleurs de bus: \(error)")
+                self.colorsRevision += 1
+                print("🚌 [Preload Colors] \(countById) couleurs officielles IDFM chargées (+\(added) en cache principal).")
             }
         }
     }
@@ -761,6 +910,8 @@ class MapDataService: ObservableObject {
                     }
                 }
                 self.cachedOverlays = overlays
+                self.overlaysRevision += 1
+                LiveVehiclePositionService.shared.syncMapLines(from: traces)
             }
             FlowPerformanceProfiler.endInterval(token, detail: "lines=\(traces.count),overlays=\(overlays.count)")
             return true
@@ -1021,6 +1172,150 @@ class MapDataService: ObservableObject {
             return
         }
         #endif
+        let targetCity = CityManager.shared.activeCity
+        if targetCity != .paris {
+            reloadForCity(targetCity)
+            return
+        }
+        loadParisData()
+    }
+
+    /// Recharge complètement la carte pour une nouvelle ville française.
+    func reloadForCity(_ city: FlowCityId) {
+        regionalColorsLock.lock()
+        activeCityCode = city
+        if city == .paris {
+            regionalColorHexByKey.removeAll()
+        }
+        regionalColorsLock.unlock()
+
+        activeCityLoaded = city
+        isLoadingData = false
+
+        if city == .paris {
+            lines = []
+            cachedOverlays = []
+            allStations = []
+            unmergedStations = []
+            visibleStations = []
+            majorHubs = []
+            lineColorCache.removeAll()
+            overlaysRevision += 1
+            stationsRevision += 1
+            loadParisData()
+            return
+        }
+
+        isLoadingData = true
+        loadingProgress = 0.25
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            guard let self else { return }
+            guard let payload = RegionalTransitService.shared.loadPayload(for: city) else {
+                await MainActor.run {
+                    self.isLoadingData = false
+                    self.loadingProgress = 1.0
+                }
+                return
+            }
+
+            var colorMap: [String: String] = [:]
+            var rawTraces: [LineTrace] = []
+            for lineDTO in payload.lines {
+                let type = RegionalTransitService.mapMode(lineDTO.mode)
+                let cleanHex = lineDTO.colorHex.replacingOccurrences(of: "#", with: "").uppercased()
+                let upperCode = lineDTO.code.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                colorMap["\(type.rawValue):\(upperCode)"] = cleanHex
+                colorMap[upperCode] = cleanHex
+
+                let mkPolylines = lineDTO.polylines.compactMap { coords -> MKPolyline? in
+                    let clCoords = coords.compactMap { pair -> CLLocationCoordinate2D? in
+                        guard pair.count >= 2 else { return nil }
+                        return CLLocationCoordinate2D(latitude: pair[1], longitude: pair[0])
+                    }
+                    guard clCoords.count >= 2 else { return nil }
+                    return MKPolyline(coordinates: clCoords, count: clCoords.count)
+                }
+                guard !mkPolylines.isEmpty else { continue }
+                rawTraces.append(
+                    LineTrace(
+                        id: lineDTO.id,
+                        name: lineDTO.code,
+                        color: Color(hex: cleanHex),
+                        polylines: mkPolylines,
+                        type: type
+                    )
+                )
+            }
+
+            self.regionalColorsLock.lock()
+            self.activeCityCode = city
+            self.regionalColorHexByKey = colorMap
+            self.regionalColorsLock.unlock()
+
+            let sortedTraces = rawTraces.sorted { $0.type.priority < $1.type.priority }
+            let offsetLines = MapDataService.applyParallelCorridorOffsets(to: sortedTraces)
+            let overlays = MapDataService.buildOverlays(from: offsetLines)
+
+            var rawBuiltStations: [MapStation] = []
+            rawBuiltStations.reserveCapacity(payload.stations.count)
+            for stDTO in payload.stations {
+                let stationLines: [StationLine] = stDTO.lines.map { ref in
+                    StationLine(name: ref.code, type: RegionalTransitService.mapMode(ref.mode))
+                }
+                let mainType = stationLines.max(by: { $0.type.priority < $1.type.priority })?.type ?? .tram
+                let coord = CLLocationCoordinate2D(latitude: stDTO.lat, longitude: stDTO.lon)
+                let platforms: [StopPoint] = stationLines.enumerated().map { idx, sLine in
+                    let sid = idx < stDTO.stopIds.count ? stDTO.stopIds[idx] : "\(stDTO.id)_\(sLine.type.rawValue)_\(sLine.name)"
+                    return StopPoint(
+                        id: "regional:\(city.rawValue):\(sid)",
+                        stopAreaId: stDTO.id,
+                        name: stDTO.name,
+                        coordinate: coord,
+                        type: sLine.type,
+                        lineName: sLine.name
+                    )
+                }
+                let isHub = stationLines.count >= 2 || (stDTO.uicCode != nil && !stDTO.uicCode!.isEmpty)
+                rawBuiltStations.append(
+                    MapStation(
+                        id: stDTO.id,
+                        name: stDTO.name,
+                        coordinate: coord,
+                        platforms: platforms,
+                        isHub: isHub,
+                        mainType: mainType,
+                        lines: stationLines,
+                        city: payload.name,
+                        uicCode: stDTO.uicCode
+                    )
+                )
+            }
+            let builtStations = MapDataService.snapStationsToPolylines(
+                rawBuiltStations,
+                lines: offsetLines,
+                platformLookup: [:]
+            )
+
+            await MainActor.run {
+                self.lineColorCache = colorMap.mapValues { Color(hex: $0) }
+                self.lines = offsetLines
+                self.cachedOverlays = overlays
+                self.unmergedStations = builtStations
+                self.allStations = builtStations
+                self.visibleStations = builtStations
+                self.majorHubs = builtStations.filter { $0.isHub }
+                self.colorsRevision += 1
+                self.overlaysRevision += 1
+                self.stationsRevision += 1
+                self.loadingProgress = 1.0
+                self.isLoadingData = false
+                print("✅ [MapDataService] Réseau \(city.displayName) chargé: \(offsetLines.count) lignes, \(builtStations.count) stations")
+            }
+        }
+    }
+
+    private func loadParisData() {
         guard !isLoadingData && (allStations.isEmpty || cachedOverlays.isEmpty) else { return }
         isLoadingData = true
         loadingProgress = 0.0
@@ -1029,14 +1324,17 @@ class MapDataService: ObservableObject {
         
         let appVersion = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
         let cachedVersion = UserDefaults.standard.string(forKey: "cached_data_version")
-        let tracesVersion = "v11_extensions_clean"
+        let tracesVersion = "v15_exact_station_polyline_snap"
         let cachedTracesVersion = UserDefaults.standard.string(forKey: "cached_traces_version")
-        if cachedVersion != appVersion || cachedTracesVersion != tracesVersion {
-            print("🔄 Nouvelle version de l'application ou des tracés détectée (\(cachedVersion ?? "aucune") -> \(appVersion), \(cachedTracesVersion ?? "aucune") -> \(tracesVersion)). Purge du cache...")
+        let buildStamp = Self.currentBuildFingerprint()
+        let cachedBuildStamp = UserDefaults.standard.string(forKey: "cached_build_stamp")
+        if cachedVersion != appVersion || cachedTracesVersion != tracesVersion || cachedBuildStamp != buildStamp {
+            print("🔄 Nouvelle version de l'application, du build ou des tracés détectée (\(cachedVersion ?? "aucune") -> \(appVersion), \(cachedTracesVersion ?? "aucune") -> \(tracesVersion), \(cachedBuildStamp ?? "aucun") -> \(buildStamp)). Purge du cache...")
             try? FileManager.default.removeItem(at: cacheURL)
             try? FileManager.default.removeItem(at: stationsCacheURL)
             UserDefaults.standard.set(appVersion, forKey: "cached_data_version")
             UserDefaults.standard.set(tracesVersion, forKey: "cached_traces_version")
+            UserDefaults.standard.set(buildStamp, forKey: "cached_build_stamp")
         }
 
         let loadToken = FlowPerformanceProfiler.beginInterval("MapDataLoad")
@@ -1069,7 +1367,7 @@ class MapDataService: ObservableObject {
             }
             let additionalTraces = self.loadAdditionalTracesCold()  // Chargement du Câble 1 depuis le CSV
             let allBaseLines = baseTraces + additionalTraces
-            DispatchQueue.main.sync {
+            DispatchQueue.main.async {
                 self.lines = allBaseLines
                 for line in allBaseLines {
                     self.lineColorCache[line.name] = line.color
@@ -1096,7 +1394,28 @@ class MapDataService: ObservableObject {
         "14": "662483", "15": "B90845", "16": "F3A4BA", "17": "D5C900", "18": "00A88F",
     ]
 
-    nonisolated private func loadTracesCold() -> [LineTrace] {
+    nonisolated static func resourceURL(named name: String, withExtension ext: String) -> URL? {
+        if let url = Bundle.main.url(forResource: name, withExtension: ext)
+            ?? Bundle.main.url(forResource: name, withExtension: ext, subdirectory: "Data") {
+            return url
+        }
+        for bundle in Bundle.allBundles {
+            if let url = bundle.url(forResource: name, withExtension: ext)
+                ?? bundle.url(forResource: name, withExtension: ext, subdirectory: "Data") {
+                return url
+            }
+        }
+        let fallback = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent() // Models
+            .deletingLastPathComponent() // Flow
+            .appendingPathComponent("Data/\(name).\(ext)")
+        if FileManager.default.fileExists(atPath: fallback.path) {
+            return fallback
+        }
+        return nil
+    }
+
+    nonisolated private func loadTracesCold(fromFile fileURL: URL? = nil) -> [LineTrace] {
         // Cache miss - parse from GeoJSON
         struct Feature: Codable {
             let geometry: Geometry
@@ -1119,10 +1438,7 @@ class MapDataService: ObservableObject {
         }
 
         // Charger le fichier réseau unifié
-        guard
-            let url = Bundle.main.url(
-                forResource: "traces-du-reseau-ferre-idf", withExtension: "geojson")
-        else {
+        guard let url = fileURL ?? Self.resourceURL(named: "traces-du-reseau-ferre-idf", withExtension: "geojson") else {
             print("⚠️ Fichier traces-du-reseau-ferre-idf.geojson non trouvé")
             return []
         }
@@ -1211,7 +1527,7 @@ class MapDataService: ObservableObject {
 
                 let line = LineTrace(
                     id: UUID().uuidString, name: finalName, color: color,
-                    polylines: Self.stitchAndSmoothPolylines(group.polylines), type: type)
+                    polylines: Self.stitchAndSmoothPolylines(group.polylines, transportType: type), type: type)
                 newLines.append(line)
 
                 // Debug spécifique
@@ -1311,27 +1627,24 @@ class MapDataService: ObservableObject {
         let id_ref_zdc: Int?
     }
 
-    nonisolated private func loadStopsFromJSON(container: ModelContainer) {
-        guard let url = Bundle.main.url(forResource: "gares-et-stations-du-reseau-ferre-dile-de-france-donnee-generalisee", withExtension: "json") else {
-            print("⚠️ Fichier gares-et-stations-du-reseau-ferre-dile-de-france-donnee-generalisee.json introuvable.")
-            self.loadStopsFromCSV(container: container)
-            return
+    nonisolated private static func parseGeneralStationsFromJSON(url: URL? = nil) -> [String: [StopPoint]]? {
+        guard let resolvedURL = url ?? resourceURL(
+            named: "gares-et-stations-du-reseau-ferre-dile-de-france-donnee-generalisee",
+            withExtension: "json"
+        ) else {
+            return nil
         }
 
         do {
-            let data = try Data(contentsOf: url)
+            let data = try Data(contentsOf: resolvedURL)
             let items = try JSONDecoder().decode([GeneralStationItem].self, from: data)
-
             var groupedStops: [String: [StopPoint]] = [:]
-            let context = ModelContext(container)
-
-            print("📊 Parsing gares-et-stations-du-reseau-ferre-dile-de-france-donnee-generalisee.json: \(items.count) stations")
 
             for item in items {
                 guard let rawName = item.nom_long ?? item.nom_zdc,
                       let res_com = item.res_com else { continue }
-                let name = self.cleanStationName(rawName)
-                
+                let name = cleanStationNameStatic(rawName)
+
                 let lat = item.geo_point_2d.lat
                 let lon = item.geo_point_2d.lon
                 let coordinate = CLLocationCoordinate2D(latitude: lat, longitude: lon)
@@ -1339,13 +1652,12 @@ class MapDataService: ObservableObject {
                 let code = String(codeVal)
 
                 let lineParts = res_com.split(separator: "/").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                
                 let stopAreaIdVal = item.id_ref_zdc != nil ? "IDFM:\(item.id_ref_zdc!)" : ""
 
                 for part in lineParts {
                     let lineName: String
                     let type: TransportType
-                    
+
                     if part.hasPrefix("METRO ") {
                         lineName = part.replacingOccurrences(of: "METRO ", with: "")
                         type = .metro
@@ -1374,15 +1686,14 @@ class MapDataService: ObservableObject {
                         lineName = part
                         type = .transilien
                     }
-                    
-                    // Filtrage des lignes TER/Train non-Transilien
+
                     let allowedTransiliens = ["H", "J", "K", "L", "N", "P", "R", "U", "V"]
                     if type == .transilien || type == .train {
                         if !allowedTransiliens.contains(lineName) && lineName != "TER" {
                             continue
                         }
                     }
-                    
+
                     let stopId = "\(code)_\(lineName)"
                     let stop = StopPoint(
                         id: stopId,
@@ -1392,42 +1703,56 @@ class MapDataService: ObservableObject {
                         type: type,
                         lineName: lineName
                     )
-                    
-                    let key = "\(name)_" // Pas de commune dans le JSON
+
+                    let key = "\(name)_"
                     groupedStops[key, default: []].append(stop)
-                    
-                    // Sauvegarde dans SwiftData
-                    let model = StopPointModel(
-                        id: stopId,
-                        stopAreaId: stopAreaIdVal,
-                        city: "",
-                        name: name,
-                        latitude: lat,
-                        longitude: lon,
-                        type: type.rawValue,
-                        lineName: lineName
-                    )
-                    context.insert(model)
                 }
             }
-
-            if context.hasChanges {
-                do {
-                    try context.save()
-                    let totalStops = groupedStops.values.reduce(0) { $0 + $1.count }
-                    print("✅ Sauvegarde SwiftData JSON terminée (\(totalStops) arrêts).")
-                } catch {
-                    print("❌ Erreur sauvegarde SwiftData JSON: \(error)")
-                }
-            }
-
-            DispatchQueue.global(qos: .userInitiated).async {
-                self.finalizeStations(groupedStops)
-            }
-
+            return groupedStops
         } catch {
             print("❌ Erreur de lecture/décodage du JSON des stations: \(error)")
+            return nil
+        }
+    }
+
+    nonisolated private func loadStopsFromJSON(container: ModelContainer) {
+        guard let groupedStops = Self.parseGeneralStationsFromJSON() else {
+            print("⚠️ Fichier gares-et-stations-du-reseau-ferre-dile-de-france-donnee-generalisee.json introuvable ou illisible.")
             self.loadStopsFromCSV(container: container)
+            return
+        }
+
+        let context = ModelContext(container)
+        let totalStops = groupedStops.values.reduce(0) { $0 + $1.count }
+        print("📊 Parsing gares-et-stations-du-reseau-ferre-dile-de-france-donnee-generalisee.json: \(totalStops) arrêts")
+
+        for stops in groupedStops.values {
+            for stop in stops {
+                let model = StopPointModel(
+                    id: stop.id,
+                    stopAreaId: stop.stopAreaId,
+                    city: "",
+                    name: stop.name,
+                    latitude: stop.coordinate.latitude,
+                    longitude: stop.coordinate.longitude,
+                    type: stop.type.rawValue,
+                    lineName: stop.lineName
+                )
+                context.insert(model)
+            }
+        }
+
+        if context.hasChanges {
+            do {
+                try context.save()
+                print("✅ Sauvegarde SwiftData JSON terminée (\(totalStops) arrêts).")
+            } catch {
+                print("❌ Erreur sauvegarde SwiftData JSON: \(error)")
+            }
+        }
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            self.finalizeStations(groupedStops)
         }
     }
 
@@ -1599,6 +1924,13 @@ class MapDataService: ObservableObject {
     }
 
     nonisolated private func finalizeStations(_ groupedStops: [String: [StopPoint]]) {
+        let (initialStations, finalStations) = Self.buildMergedStations(from: groupedStops)
+        Task { @MainActor in
+            self.updateStationsOnMainActor(initialStations: initialStations, finalStations: finalStations)
+        }
+    }
+
+    nonisolated private static func buildMergedStations(from groupedStops: [String: [StopPoint]]) -> (initial: [MapStation], merged: [MapStation]) {
         var initialStations: [MapStation] = []
 
         for (key, stops) in groupedStops {
@@ -1650,7 +1982,7 @@ class MapDataService: ObservableObject {
             }
         }
 
-        var finalStations = self.mergeHubs(initialStations)
+        var finalStations = mergeHubsStatic(initialStations)
         
         // Specific user request: add RER A, B, D to Les Halles
         for i in 0..<finalStations.count {
@@ -1700,14 +2032,10 @@ class MapDataService: ObservableObject {
             }
         }
 
-        let finalInitialStations = initialStations
-        let finalFinalStations = finalStations
-        Task { @MainActor in
-            self.updateStationsOnMainActor(initialStations: finalInitialStations, finalStations: finalFinalStations)
-        }
+        return (initialStations, finalStations)
     }
 
-    // Helper to get normalized base name for clustering comparison
+    // Helper to get normalized base name for clustering comparison (bus-to-rail matching)
     nonisolated private func getNormalizedBaseName(_ name: String) -> String {
         Self.getNormalizedBaseNameStatic(name)
     }
@@ -1715,6 +2043,7 @@ class MapDataService: ObservableObject {
     nonisolated private static func getNormalizedBaseNameStatic(_ name: String) -> String {
         // Replace long dashes with standard hyphens
         let cleanName = name
+            .replacingOccurrences(of: "\u{200B}", with: "")
             .replacingOccurrences(of: "—", with: "-")
             .replacingOccurrences(of: "–", with: "-")
         
@@ -1751,10 +2080,58 @@ class MapDataService: ObservableObject {
         return result
     }
 
+    nonisolated private static let articleWordsForMatching: Set<String> = [
+        "de", "du", "des", "la", "le", "les", "et", "en", "sur", "sous", "aux", "au", "d", "l"
+    ]
+
+    /// Normalisation stricte du nom complet d'une station ferrée (sans tronquer au premier tiret `-`)
+    /// pour éviter de fusionner des gares distinctes partageant un préfixe (ex: Saint-Lazare / Saint-Augustin,
+    /// Nanterre-Préfecture / Nanterre - La Folie, Michel-Ange - Molitor / Michel-Ange - Auteuil).
+    nonisolated static func normalizedRailStationName(_ name: String) -> String {
+        var folded = name
+            .replacingOccurrences(of: "\u{200B}", with: "")
+            .replacingOccurrences(of: "—", with: "-")
+            .replacingOccurrences(of: "–", with: "-")
+            .folding(options: .diacriticInsensitive, locale: .current)
+            .lowercased()
+
+        if let regex = try? NSRegularExpression(pattern: "\\([^)]*\\)", options: []) {
+            let range = NSRange(folded.startIndex..., in: folded)
+            folded = regex.stringByReplacingMatches(in: folded, options: [], range: range, withTemplate: " ")
+        }
+
+        let cleaned = folded.replacingOccurrences(of: "[^a-z0-9]+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var tokens = cleaned.split(separator: " ").map(String.init)
+        if tokens.count >= 2 && tokens[0] == "gare" {
+            if tokens[1] == "de" || tokens[1] == "d" || tokens[1] == "du" || tokens[1] == "des" {
+                tokens.removeFirst(2)
+            } else {
+                tokens.removeFirst()
+            }
+        }
+        let stripTokens: Set<String> = ["rer", "gare", "sncf", "metro", "tram"]
+        let filtered = tokens.filter { !stripTokens.contains($0) }
+        return (filtered.isEmpty ? tokens : filtered).joined(separator: " ")
+    }
+
+    nonisolated static func distinctiveNameWords(_ name: String) -> Set<String> {
+        let norm = normalizedRailStationName(name)
+        return Set(norm.split(separator: " ").map(String.init).filter {
+            $0.count >= 2 && !articleWordsForMatching.contains($0)
+        })
+    }
+
 
     // Helper to get clean name for a merged hub
     nonisolated private func cleanHubName(_ name: String) -> String {
+        Self.cleanHubNameStatic(name)
+    }
+
+    nonisolated private static func cleanHubNameStatic(_ name: String) -> String {
         let cleanName = name
+            .replacingOccurrences(of: "\u{200B}", with: "")
             .replacingOccurrences(of: "—", with: "-")
             .replacingOccurrences(of: "–", with: "-")
         
@@ -1775,6 +2152,7 @@ class MapDataService: ObservableObject {
 
     nonisolated private static func cleanStationNameStatic(_ name: String) -> String {
         var clean = name
+            .replacingOccurrences(of: "\u{200B}", with: "")
             .replacingOccurrences(of: "—", with: "-")
             .replacingOccurrences(of: "–", with: "-")
         
@@ -1812,6 +2190,10 @@ class MapDataService: ObservableObject {
 
     // Helper to create a single merged hub from a list of stations
     nonisolated private func createHub(from stations: [MapStation], name: String) -> MapStation {
+        Self.createHubStatic(from: stations, name: name)
+    }
+
+    nonisolated private static func createHubStatic(from stations: [MapStation], name: String) -> MapStation {
         let allPlatforms = stations.flatMap { $0.platforms }
         
         // Prioritize structured rail/metro/gare platforms for centroid calculation to avoid skew from surrounding bus/tram stops
@@ -1871,6 +2253,10 @@ class MapDataService: ObservableObject {
 
     // Logique de fusion des pôles
     nonisolated private func mergeHubs(_ stations: [MapStation]) -> [MapStation] {
+        Self.mergeHubsStatic(stations)
+    }
+
+    nonisolated private static func mergeHubsStatic(_ stations: [MapStation]) -> [MapStation] {
         var remainingStations = stations
 
         // 1. Définition des règles de fusion spécifiques (Nom du pôle -> Mots clés à chercher)
@@ -1879,7 +2265,7 @@ class MapDataService: ObservableObject {
             "La Défense": ["La Défense"],
             "Gare du Nord": ["Gare du Nord", "Magenta"],
             "Gare de l'Est": ["Gare de l'Est"],
-            "Montparnasse": ["Montparnasse", "Gaîté"],  // Gaîté est parfois séparé mais proche, restons sur Montparnasse
+            "Montparnasse": ["Montparnasse"],
             "Châtelet": ["Châtelet"],
             "Nation": ["Nation"],
             "République": ["République"],
@@ -1912,7 +2298,7 @@ class MapDataService: ObservableObject {
             }
 
             if candidates.count > 1 {
-                let hub = createHub(from: candidates, name: hubName)
+                let hub = createHubStatic(from: candidates, name: hubName)
                 mergedHubs.append(hub)
                 candidates.forEach { stationsToRemove.insert($0.id) }
             }
@@ -1921,7 +2307,7 @@ class MapDataService: ObservableObject {
         // Retirer les stations fusionnées spécifiquement
         remainingStations.removeAll { stationsToRemove.contains($0.id) }
 
-        // 2. Fusion générique des autres pôles basés sur la similarité de nom et la proximité géographique
+        // 2. Fusion générique des autres pôles basés sur le nom complet normalisé et la proximité géographique
         var finalStations: [MapStation] = mergedHubs
         var visited = Set<String>()
         let maxMergeDistance: CLLocationDistance = 350.0 // 350 mètres max pour un pôle
@@ -1929,20 +2315,18 @@ class MapDataService: ObservableObject {
         for station in remainingStations {
             if visited.contains(station.id) { continue }
 
-            let stationNameBase = getNormalizedBaseName(station.name)
+            let stationNormName = normalizedRailStationName(station.name)
             visited.insert(station.id)
 
-            // Trouver les autres stations non visitées avec le même nom de base et proches géographiquement
+            // Trouver les autres stations non visitées avec le même nom complet normalisé et proches géographiquement
             var cluster = [station]
             let candidates = remainingStations.filter { other in
                 if visited.contains(other.id) { return false }
 
-                let otherNameBase = getNormalizedBaseName(other.name)
-                guard otherNameBase == stationNameBase else { return false }
+                let otherNormName = normalizedRailStationName(other.name)
+                guard otherNormName == stationNormName else { return false }
 
-                let loc1 = CLLocation(latitude: station.coordinate.latitude, longitude: station.coordinate.longitude)
-                let loc2 = CLLocation(latitude: other.coordinate.latitude, longitude: other.coordinate.longitude)
-                return loc1.distance(from: loc2) < maxMergeDistance
+                return approxMetersDistance(station.coordinate, other.coordinate) < maxMergeDistance
             }
 
             cluster.append(contentsOf: candidates)
@@ -1957,8 +2341,8 @@ class MapDataService: ObservableObject {
             if cluster.count == 2 && !hasRailOrTram {
                 finalStations.append(contentsOf: cluster)
             } else if cluster.count >= 3 || (cluster.count == 2 && hasRailOrTram) {
-                let cleanName = cleanHubName(station.name)
-                let mergedHub = createHub(from: cluster, name: cleanName)
+                let cleanName = cleanHubNameStatic(station.name)
+                let mergedHub = createHubStatic(from: cluster, name: cleanName)
                 finalStations.append(mergedHub)
             } else {
                 finalStations.append(station)
@@ -2098,7 +2482,9 @@ class MapDataService: ObservableObject {
             return .tram
         }
 
-        let normalizedType = typeString.lowercased()
+        let normalizedType = typeString
+            .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
+            .lowercased()
 
         if normalizedType.contains("subway") || normalizedType.contains("metro") {
             return .metro
@@ -2124,8 +2510,8 @@ class MapDataService: ObservableObject {
     // Chargement des tracés supplémentaires (ex: Câble 1) depuis le CSV
     nonisolated private func loadAdditionalTracesCold() -> [LineTrace] {
         guard
-            let url = Bundle.main.url(
-                forResource: "traces-des-lignes-de-transport-en-commun-idfm-2", withExtension: "csv"
+            let url = Self.resourceURL(
+                named: "traces-des-lignes-de-transport-en-commun-idfm-2", withExtension: "csv"
             )
         else {
             print("⚠️ Fichier traces-des-lignes-de-transport-en-commun-idfm-2.csv non trouvé")
@@ -2166,7 +2552,7 @@ class MapDataService: ObservableObject {
                             id: UUID().uuidString,
                             name: lineName,
                             color: color,
-                            polylines: Self.stitchAndSmoothPolylines(polylines),
+                            polylines: Self.stitchAndSmoothPolylines(polylines, transportType: type),
                             type: type
                         )
                         newLines.append(lineTrace)
@@ -2185,52 +2571,13 @@ class MapDataService: ObservableObject {
 
     func fetchBusStations(in minLat: Double, maxLat: Double, minLon: Double, maxLon: Double) async -> [MapStation] {
         let container = SwiftDataStack.shared.container
-        let importer = TransportDataImporter(modelContainer: container)
-        
-        do {
-            let entities = try await importer.fetchBusStops(minLat: minLat, maxLat: maxLat, minLon: minLon, maxLon: maxLon)
-            let groupedByStopId = Dictionary(grouping: entities) { $0.physicalStopId }
-
-            var busStations: [MapStation] = []
-            busStations.reserveCapacity(groupedByStopId.count)
-
-            for (stopId, stopEntities) in groupedByStopId {
-                guard let first = stopEntities.first else { continue }
-                let exactCoordinate = CLLocationCoordinate2D(latitude: first.latitude, longitude: first.longitude)
-
-                let platforms: [StopPoint] = stopEntities.map { entity in
-                    StopPoint(
-                        id: entity.physicalStopId,
-                        stopAreaId: entity.stopAreaId,
-                        name: entity.name,
-                        coordinate: CLLocationCoordinate2D(latitude: entity.latitude, longitude: entity.longitude),
-                        type: .bus,
-                        lineName: entity.lineName
-                    )
-                }
-
-                let uniqueLines = Set(stopEntities.map { StationLine(name: $0.lineName, type: .bus) })
-                let sortedLines = Array(uniqueLines).sorted {
-                    $0.name.localizedStandardCompare($1.name) == .orderedAscending
-                }
-
-                let station = MapStation(
-                    id: "bus__\(stopId)",
-                    name: first.name,
-                    coordinate: exactCoordinate,
-                    platforms: platforms,
-                    isHub: false,
-                    mainType: .bus,
-                    lines: sortedLines,
-                    city: first.city.isEmpty ? nil : first.city
-                )
-                busStations.append(station)
-            }
-            return busStations
-        } catch {
-            print("❌ [Bus Fetch] Error: \(error)")
-            return []
-        }
+        return await TransportDataImporter.fetchBusStationsBackground(
+            container: container,
+            minLat: minLat,
+            maxLat: maxLat,
+            minLon: minLon,
+            maxLon: maxLon
+        )
     }
 
     nonisolated private static func lineLookupKey(_ name: String, type: TransportType) -> String {
@@ -2514,6 +2861,155 @@ class MapDataService: ObservableObject {
         }
     }
 
+    /// Récupère (avec cache mémoire et requête groupée IDFM) les polylines officielles des lignes de bus visibles au zoom rapproché.
+    func fetchVisibleBusOverlays(
+        for lineNames: [String],
+        near center: CLLocationCoordinate2D,
+        laneSpacingMeters: Double = 1.0
+    ) async -> [ColoredPolyline] {
+        var orderedNames: [String] = []
+        var seen = Set<String>()
+        for raw in lineNames {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            let key = trimmed.uppercased()
+            guard !trimmed.isEmpty, seen.insert(key).inserted else { continue }
+            orderedNames.append(trimmed)
+            if orderedNames.count >= 16 { break }
+        }
+        guard !orderedNames.isEmpty else { return [] }
+
+        let uncached = orderedNames.filter { name in
+            let key = name.uppercased()
+            return busOverlayTraceCache[key] == nil && !missingBusOverlayKeys.contains(key)
+        }
+
+        if !uncached.isEmpty {
+            let inClause = uncached.map { name -> String in
+                let escaped = name
+                    .replacingOccurrences(of: "\\", with: "\\\\")
+                    .replacingOccurrences(of: "\"", with: "\\\"")
+                return "\"\(escaped)\""
+            }.joined(separator: ",")
+
+            var components = URLComponents(string: "https://data.iledefrance-mobilites.fr/api/explore/v2.1/catalog/datasets/traces-des-lignes-de-transport-en-commun-idfm/records")
+            components?.queryItems = [
+                URLQueryItem(name: "where", value: "route_type=\"Bus\" AND route_short_name IN (\(inClause))"),
+                URLQueryItem(name: "limit", value: "100")
+            ]
+
+            if let url = components?.url {
+                do {
+                    var request = URLRequest(url: url)
+                    request.timeoutInterval = 8.0
+                    let (data, response) = try await URLSession.shared.data(for: request)
+                    if let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) {
+                        let decoded = try JSONDecoder().decode(IDFMTraceAPIResponse.self, from: data)
+                        let centerLoc = CLLocation(latitude: center.latitude, longitude: center.longitude)
+
+                        var recordsByName: [String: [IDFMTraceRecord]] = [:]
+                        for rec in decoded.results {
+                            guard let shortName = rec.route_short_name?.trimmingCharacters(in: .whitespacesAndNewlines),
+                                  !shortName.isEmpty,
+                                  !(rec.shape?.geometry?.lineArrays.isEmpty ?? true) else { continue }
+                            recordsByName[shortName.uppercased(), default: []].append(rec)
+                        }
+
+                        for name in uncached {
+                            let key = name.uppercased()
+                            guard let candidates = recordsByName[key], !candidates.isEmpty else {
+                                missingBusOverlayKeys.insert(key)
+                                continue
+                            }
+
+                            let chosen: IDFMTraceRecord
+                            if candidates.count > 1 {
+                                chosen = candidates.min { a, b in
+                                    func centroid(of rec: IDFMTraceRecord) -> CLLocation? {
+                                        let pts = (rec.shape?.geometry?.lineArrays ?? []).flatMap { $0 }.filter { $0.count >= 2 }
+                                        guard !pts.isEmpty else { return nil }
+                                        let lat = pts.reduce(0.0) { $0 + $1[1] } / Double(pts.count)
+                                        let lon = pts.reduce(0.0) { $0 + $1[0] } / Double(pts.count)
+                                        return CLLocation(latitude: lat, longitude: lon)
+                                    }
+                                    let dA = centroid(of: a)?.distance(from: centerLoc) ?? .greatestFiniteMagnitude
+                                    let dB = centroid(of: b)?.distance(from: centerLoc) ?? .greatestFiniteMagnitude
+                                    return dA < dB
+                                } ?? candidates[0]
+                            } else {
+                                chosen = candidates[0]
+                            }
+
+                            let polylines: [MKPolyline] = (chosen.shape?.geometry?.lineArrays ?? []).compactMap { segment in
+                                let coords = segment.compactMap { pt -> CLLocationCoordinate2D? in
+                                    guard pt.count >= 2 else { return nil }
+                                    return CLLocationCoordinate2D(latitude: pt[1], longitude: pt[0])
+                                }
+                                guard coords.count >= 2 else { return nil }
+                                let smoothed = Self.smoothCoordinates(coords, passes: 2, maxCornerOffsetMeters: 14.0)
+                                guard smoothed.count >= 2 else { return nil }
+                                return MKPolyline(coordinates: smoothed, count: smoothed.count)
+                            }
+
+                            if !polylines.isEmpty {
+                                let color = resolveLineColor(name, type: .bus, lineIdHint: chosen.route_id)
+                                busOverlayTraceCache[key] = (color: color, polylines: polylines)
+                            } else {
+                                missingBusOverlayKeys.insert(key)
+                            }
+                        }
+                    }
+                } catch {
+                    print("⚠️ [Bus Overlays] Erreur chargement tracés bus: \(error)")
+                }
+            }
+        }
+
+        let rawBusTraces: [LineTrace] = orderedNames.compactMap { name in
+            let key = name.uppercased()
+            guard let entry = busOverlayTraceCache[key] else { return nil }
+            return LineTrace(
+                id: "BUS_OVERLAY_\(key)",
+                name: name,
+                color: entry.color,
+                polylines: entry.polylines,
+                type: .bus
+            )
+        }
+        guard !rawBusTraces.isEmpty else { return [] }
+
+        let offsetBusTraces = await Task.detached(priority: .userInitiated) {
+            Self.applyParallelCorridorOffsets(
+                to: rawBusTraces,
+                laneSpacingMeters: laneSpacingMeters,
+                snapToCorridorCenter: true
+            )
+        }.value
+
+        var casings: [ColoredPolyline] = []
+        var fills: [ColoredPolyline] = []
+        for trace in offsetBusTraces {
+            let platformColor = MapPlatformColor(trace.color)
+            for poly in trace.polylines {
+                let casing = ColoredPolyline(points: poly.points(), count: poly.pointCount)
+                casing.color = platformColor
+                casing.lineName = trace.name
+                casing.type = .bus
+                casing.isDashed = false
+                casing.isCasing = true
+                casings.append(casing)
+
+                let fill = ColoredPolyline(points: poly.points(), count: poly.pointCount)
+                fill.color = platformColor
+                fill.lineName = trace.name
+                fill.type = .bus
+                fill.isDashed = false
+                fill.isCasing = false
+                fills.append(fill)
+            }
+        }
+        return casings + fills
+    }
+
     func buildFocusedLinePreview(
         lineName: String,
         type: TransportType,
@@ -2608,15 +3104,82 @@ class MapDataService: ObservableObject {
                 polylines = officialBusPolylines
                 showDirectionArrows = true
             } else {
-                polylines = Self.buildOrderedLinePolylines(from: stops)
+                let capturedStops = stops
+                polylines = await Task.detached(priority: .userInitiated) {
+                    Self.buildOrderedLinePolylines(from: capturedStops)
+                }.value
                 showDirectionArrows = !polylines.isEmpty
             }
         } else {
-            polylines = Self.buildOrderedLinePolylines(from: stops)
+            let capturedStops = stops
+            polylines = await Task.detached(priority: .userInitiated) {
+                Self.buildOrderedLinePolylines(from: capturedStops)
+            }.value
             showDirectionArrows = !polylines.isEmpty
         }
 
         guard !stops.isEmpty || !polylines.isEmpty else { return nil }
+
+        if type != .bus, !polylines.isEmpty {
+            let capturedStops = stops
+            stops = await Task.detached(priority: .userInitiated) {
+                capturedStops.map { station in
+                    var updatedPlatforms = station.platforms
+                    var snappedCoord: CLLocationCoordinate2D?
+
+                    for idx in updatedPlatforms.indices {
+                        let plat = updatedPlatforms[idx]
+                        let typeMatches = plat.type == type
+                            || (type == .transilien && plat.type == .train)
+                            || (type == .train && plat.type == .transilien)
+                        guard typeMatches, Self.lineLookupKey(plat.lineName, type: plat.type) == targetKey else { continue }
+
+                        if let match = Self.closestPointOnPolylines(plat.coordinate, polylines: polylines, maxDist: 1500.0) {
+                            updatedPlatforms[idx] = StopPoint(
+                                id: plat.id,
+                                stopAreaId: plat.stopAreaId,
+                                name: plat.name,
+                                coordinate: match.coordinate,
+                                type: plat.type,
+                                lineName: plat.lineName
+                            )
+                            if snappedCoord == nil {
+                                snappedCoord = match.coordinate
+                            }
+                        }
+                    }
+
+                    if snappedCoord == nil,
+                       let match = Self.closestPointOnPolylines(station.coordinate, polylines: polylines, maxDist: 1500.0) {
+                        snappedCoord = match.coordinate
+                        updatedPlatforms.append(
+                            StopPoint(
+                                id: "\(station.id)__preview_\(lineName)",
+                                stopAreaId: station.id,
+                                name: station.name,
+                                coordinate: match.coordinate,
+                                type: type,
+                                lineName: lineName
+                            )
+                        )
+                    }
+
+                    guard let resolved = snappedCoord else { return station }
+                    return MapStation(
+                        id: station.id,
+                        name: station.name,
+                        coordinate: resolved,
+                        platforms: updatedPlatforms,
+                        isHub: station.isHub,
+                        mainType: station.mainType,
+                        lines: station.lines,
+                        city: station.city,
+                        prioritizedLine: station.prioritizedLine,
+                        uicCode: station.uicCode
+                    )
+                }
+            }.value
+        }
 
         let resolvedColor = preferredColor ?? matchingTrace?.color ?? resolveLineColor(lineName, type: type)
         return FocusedLinePreview(
@@ -2630,47 +3193,58 @@ class MapDataService: ObservableObject {
         )
     }
 
-    // Méthode asynchrone pour récupérer les stations dans une région (pour le bridge)
+    // Méthode asynchrone pour récupérer les stations dans une région hors MainActor
     func fetchStations(in region: MKCoordinateRegion) async -> [MapStation] {
         let center = region.center
         let span = region.span
 
-        let margin = 0.006
-        let minLat = center.latitude - span.latitudeDelta / 2 - margin
-        let maxLat = center.latitude + span.latitudeDelta / 2 + margin
-        let minLon = center.longitude - span.longitudeDelta / 2 - margin
-        let maxLon = center.longitude + span.longitudeDelta / 2 + margin
+        let allStationsSnapshot = self.allStations
+        let majorHubsSnapshot = self.majorHubs
+        let activeCats = self.activeCategories
+        let favoriteIds = FavoritesService.shared.favoriteStationIds
+        let busEnabled = activeCats.contains("Bus")
+        let container = SwiftDataStack.shared.container
 
-        // Choix de la source de données :
-        // 1. Dézoomé (delta >= 0.05) : pôles majeurs + stations membres des méga-pôles
-        // 2. Zoomé (delta < 0.05) : toutes les stations fusionnées (allStations)
-        var filtered: [MapStation]
-        if span.latitudeDelta < 0.05 || self.majorHubs.isEmpty || self.allStations.isEmpty {
-            let source = (span.latitudeDelta < 0.05 || self.majorHubs.isEmpty) ? self.allStations : self.majorHubs
-            filtered = source.filter { station in
-                let lat = station.coordinate.latitude
-                let lon = station.coordinate.longitude
-                return lat >= minLat && lat <= maxLat && lon >= minLon && lon <= maxLon
+        return await Task.detached(priority: .userInitiated) {
+            let margin = 0.006
+            let minLat = center.latitude - span.latitudeDelta / 2 - margin
+            let maxLat = center.latitude + span.latitudeDelta / 2 + margin
+            let minLon = center.longitude - span.longitudeDelta / 2 - margin
+            let maxLon = center.longitude + span.longitudeDelta / 2 + margin
+
+            var filtered: [MapStation]
+            if span.latitudeDelta < 0.05 || majorHubsSnapshot.isEmpty || allStationsSnapshot.isEmpty {
+                let source = (span.latitudeDelta < 0.05 || majorHubsSnapshot.isEmpty) ? allStationsSnapshot : majorHubsSnapshot
+                filtered = source.filter { station in
+                    let lat = station.coordinate.latitude
+                    let lon = station.coordinate.longitude
+                    return lat >= minLat && lat <= maxLat && lon >= minLon && lon <= maxLon
+                }
+            } else {
+                filtered = allStationsSnapshot.filter { station in
+                    let lat = station.coordinate.latitude
+                    let lon = station.coordinate.longitude
+                    guard lat >= minLat && lat <= maxLat && lon >= minLon && lon <= maxLon else { return false }
+                    return station.isHub || Self.matchingMegaPoleRule(for: station) != nil
+                }
             }
-        } else {
-            filtered = self.allStations.filter { station in
-                let lat = station.coordinate.latitude
-                let lon = station.coordinate.longitude
-                guard lat >= minLat && lat <= maxLat && lon >= minLon && lon <= maxLon else { return false }
-                return station.isHub || Self.matchingMegaPoleRule(for: station) != nil
+
+            if span.latitudeDelta < 0.012 && busEnabled {
+                let busStations = await TransportDataImporter.fetchBusStationsBackground(
+                    container: container,
+                    minLat: minLat,
+                    maxLat: maxLat,
+                    minLon: minLon,
+                    maxLon: maxLon
+                )
+                filtered = Self.mergeBusStationsIntoRailStationsStatic(railStations: filtered, busStations: busStations)
             }
-        }
 
-        // Si le zoom est très élevé, on ajoute les arrêts de bus
-        if span.latitudeDelta < 0.012 {
-            let busStations = await fetchBusStations(in: minLat, maxLat: maxLat, minLon: minLon, maxLon: maxLon)
-            filtered = self.mergeBusStationsIntoRailStations(railStations: filtered, busStations: busStations)
-        }
-
-        return filtered.filter { station in
-            FavoritesService.shared.isFavorite(stationId: station.id) ||
-            station.lines.contains { self.isLineTypeEnabled($0.type) }
-        }
+            return filtered.filter { station in
+                favoriteIds.contains(station.id) ||
+                station.lines.contains { Self.isLineTypeEnabled($0.type, activeCategories: activeCats) }
+            }
+        }.value
     }
 
     // Méthode asynchrone pour mettre à jour les stations visibles
@@ -2713,41 +3287,60 @@ class MapDataService: ObservableObject {
     }
 
     /// Rattache les arrêts de bus proches (< 250 m) partageant le même nom de base aux stations ferrées
-    /// tout en préservant les coordonnées exactes des quais ferrés.
+    /// en O(B + R) sans allocations `CLLocation`, tout en préservant les coordonnées exactes des quais ferrés.
     nonisolated private func mergeBusStationsIntoRailStations(railStations: [MapStation], busStations: [MapStation]) -> [MapStation] {
+        Self.mergeBusStationsIntoRailStationsStatic(railStations: railStations, busStations: busStations)
+    }
+
+    nonisolated private static func mergeBusStationsIntoRailStationsStatic(
+        railStations: [MapStation],
+        busStations: [MapStation]
+    ) -> [MapStation] {
         var result = railStations
+        guard !busStations.isEmpty else { return result }
+
+        var railIndicesByBaseName: [String: [Int]] = [:]
+        railIndicesByBaseName.reserveCapacity(result.count)
+        for (idx, rail) in result.enumerated() where rail.mainType != .bus {
+            let base = getNormalizedBaseNameStatic(rail.name)
+            railIndicesByBaseName[base, default: []].append(idx)
+        }
+
         var unmergedBuses: [MapStation] = []
+        unmergedBuses.reserveCapacity(busStations.count)
 
         for busStation in busStations {
-            let busBase = getNormalizedBaseName(busStation.name)
-            let busLoc = CLLocation(latitude: busStation.coordinate.latitude, longitude: busStation.coordinate.longitude)
+            let busBase = getNormalizedBaseNameStatic(busStation.name)
+            if let candidateIndices = railIndicesByBaseName[busBase] {
+                let busLat = busStation.coordinate.latitude
+                let busLon = busStation.coordinate.longitude
+                let cosLat = max(0.01, cos(busLat * .pi / 180.0))
 
-            if let idx = result.firstIndex(where: { rail in
-                guard rail.mainType != .bus else { return false }
-                guard getNormalizedBaseName(rail.name) == busBase else { return false }
-                let railLoc = CLLocation(latitude: rail.coordinate.latitude, longitude: rail.coordinate.longitude)
-                return railLoc.distance(from: busLoc) < 250.0
-            }) {
-                let rail = result[idx]
-                let railNonBusCount = rail.lines.filter { $0.type != .bus }.count
-                let mergedPlatforms = rail.platforms + busStation.platforms
-                let mergedLines = Array(Set(rail.lines + busStation.lines)).sorted { $0.name < $1.name }
-                result[idx] = MapStation(
-                    id: rail.id,
-                    name: rail.name,
-                    coordinate: rail.coordinate,
-                    platforms: mergedPlatforms,
-                    isHub: railNonBusCount >= 2 ? true : rail.isHub,
-                    mainType: rail.mainType,
-                    lines: mergedLines,
-                    city: rail.city ?? busStation.city,
-                    prioritizedLine: rail.prioritizedLine
-                )
-                // Toujours conserver les marqueurs physiques de bus sur la carte, même autour des grands pôles multimodaux
-                unmergedBuses.append(busStation)
-            } else {
-                unmergedBuses.append(busStation)
+                if let idx = candidateIndices.first(where: { rIdx in
+                    let railCoord = result[rIdx].coordinate
+                    let dLat = (railCoord.latitude - busLat) * 111_319.5
+                    let dLon = (railCoord.longitude - busLon) * cosLat * 111_319.5
+                    return (dLat * dLat + dLon * dLon) < (250.0 * 250.0)
+                }) {
+                    let rail = result[idx]
+                    let railNonBusCount = rail.lines.filter { $0.type != .bus }.count
+                    let mergedPlatforms = rail.platforms + busStation.platforms
+                    let mergedLines = Array(Set(rail.lines + busStation.lines)).sorted { $0.name < $1.name }
+                    result[idx] = MapStation(
+                        id: rail.id,
+                        name: rail.name,
+                        coordinate: rail.coordinate,
+                        platforms: mergedPlatforms,
+                        isHub: railNonBusCount >= 2 ? true : rail.isHub,
+                        mainType: rail.mainType,
+                        lines: mergedLines,
+                        city: rail.city ?? busStation.city,
+                        prioritizedLine: rail.prioritizedLine
+                    )
+                }
             }
+            // Toujours conserver les marqueurs physiques de bus sur la carte, même autour des grands pôles multimodaux
+            unmergedBuses.append(busStation)
         }
 
         result.append(contentsOf: unmergedBuses)
@@ -2857,6 +3450,7 @@ class MapDataService: ObservableObject {
         await MainActor.run {
             self.lines = offsetLines
             self.cachedOverlays = calculatedOverlays
+            self.overlaysRevision += 1
             self.allStations = snappedAll
             self.unmergedStations = snappedUnmerged
             self.majorHubs = snappedAll.filter { $0.isHub }
@@ -2864,6 +3458,7 @@ class MapDataService: ObservableObject {
             self.stationsRevision += 1
             self.loadingProgress = 1.0
             self.isLoadingData = false
+            LiveVehiclePositionService.shared.syncMapLines(from: offsetLines)
         }
     }
 
@@ -2968,7 +3563,11 @@ class MapDataService: ObservableObject {
 
     /// Applique un décalage parallèle propre et lissé aux tronçons partagés par plusieurs lignes,
     /// en orientant la normale de manière cohérente même si les tracés sont en sens opposé.
-    nonisolated static func applyParallelCorridorOffsets(to lines: [LineTrace]) -> [LineTrace] {
+    nonisolated static func applyParallelCorridorOffsets(
+        to lines: [LineTrace],
+        laneSpacingMeters: Double = 5.0,
+        snapToCorridorCenter: Bool = false
+    ) -> [LineTrace] {
         guard !lines.isEmpty else { return lines }
 
         let cellSize = 0.0005
@@ -2979,7 +3578,7 @@ class MapDataService: ObservableObject {
 
         for line in lines {
             let lineKey = "\(line.type.rawValue)_\(normalizeLineKeyName(line.name, type: line.type))"
-            let chains = line.polylines.map { subdivideLongSegments(extractCoordinates(from: $0), maxStepMeters: 75.0) }
+            let chains = line.polylines.map { subdivideLongSegments(extractCoordinates(from: $0), maxStepMeters: 40.0) }
             preparedLines.append((line: line, key: lineKey, chains: chains))
 
             for chain in chains where chain.count >= 2 {
@@ -3018,153 +3617,166 @@ class MapDataService: ObservableObject {
 
         let parallelCosThreshold = 0.72
         let corridorRadiusMeters = 15.0
-        let laneSpacingMeters = 5.0
 
-        var resultLines: [LineTrace] = []
-        resultLines.reserveCapacity(preparedLines.count)
+        return Array<LineTrace>(unsafeUninitializedCapacity: preparedLines.count) { buffer, initializedCount in
+            DispatchQueue.concurrentPerform(iterations: preparedLines.count) { lineIdx in
+                let entry = preparedLines[lineIdx]
+                var newPolylines: [MKPolyline] = []
+                newPolylines.reserveCapacity(entry.chains.count)
 
-        for entry in preparedLines {
-            var newPolylines: [MKPolyline] = []
-            newPolylines.reserveCapacity(entry.chains.count)
+                for (chainIdx, chain) in entry.chains.enumerated() {
+                    guard chain.count >= 2 else { continue }
 
-            for (chainIdx, chain) in entry.chains.enumerated() {
-                guard chain.count >= 2 else { continue }
+                    var dxMeters = [Double](repeating: 0.0, count: chain.count)
+                    var dyMeters = [Double](repeating: 0.0, count: chain.count)
+                    var hasAnyOffset = false
 
-                var dxMeters = [Double](repeating: 0.0, count: chain.count)
-                var dyMeters = [Double](repeating: 0.0, count: chain.count)
-                var hasAnyOffset = false
+                    for i in 0..<chain.count {
+                        let pt = chain[i]
+                        let prevPt = chain[max(0, i - 1)]
+                        let nextPt = chain[min(chain.count - 1, i + 1)]
+                        let latScale = cos(pt.latitude * .pi / 180.0)
 
-                for i in 0..<chain.count {
-                    let pt = chain[i]
-                    let prevPt = chain[max(0, i - 1)]
-                    let nextPt = chain[min(chain.count - 1, i + 1)]
-                    let latScale = cos(pt.latitude * .pi / 180.0)
+                        let vx = (nextPt.longitude - prevPt.longitude) * latScale
+                        let vy = nextPt.latitude - prevPt.latitude
+                        let vLen = sqrt(vx * vx + vy * vy)
+                        guard vLen > 1e-9 else { continue }
+                        let tx = vx / vLen
+                        let ty = vy / vLen
 
-                    let vx = (nextPt.longitude - prevPt.longitude) * latScale
-                    let vy = nextPt.latitude - prevPt.latitude
-                    let vLen = sqrt(vx * vx + vy * vy)
-                    guard vLen > 1e-9 else { continue }
-                    let tx = vx / vLen
-                    let ty = vy / vLen
+                        let cx = Int(floor(pt.longitude / cellSize))
+                        let cy = Int(floor(pt.latitude / cellSize))
 
-                    let cx = Int(floor(pt.longitude / cellSize))
-                    let cy = Int(floor(pt.latitude / cellSize))
+                        var matchingLeaders: [String: (tx: Double, ty: Double, dist: Double, vecX: Double, vecY: Double)] = [:]
 
-                    var matchingLeaders: [String: (tx: Double, ty: Double, dist: Double)] = [:]
+                        for ix in (cx - 1)...(cx + 1) {
+                            for iy in (cy - 1)...(cy + 1) {
+                                guard let cellSegs = grid[GridKey(ix: ix, iy: iy)] else { continue }
+                                for seg in cellSegs {
+                                    guard seg.lineKey != entry.key else { continue }
+                                    let dot = tx * seg.tx + ty * seg.ty
+                                    guard abs(dot) >= parallelCosThreshold else { continue }
 
-                    for ix in (cx - 1)...(cx + 1) {
-                        for iy in (cy - 1)...(cy + 1) {
-                            guard let cellSegs = grid[GridKey(ix: ix, iy: iy)] else { continue }
-                            for seg in cellSegs {
-                                guard seg.lineKey != entry.key else { continue }
-                                let dot = tx * seg.tx + ty * seg.ty
-                                guard abs(dot) >= parallelCosThreshold else { continue }
-
-                                let dist = pointToSegmentDistanceMeters(
-                                    lat: pt.latitude, lon: pt.longitude,
-                                    lat1: seg.lat1, lon1: seg.lon1,
-                                    lat2: seg.lat2, lon2: seg.lon2,
-                                    latScale: latScale
-                                )
-                                if dist <= corridorRadiusMeters {
-                                    if let existing = matchingLeaders[seg.lineKey] {
-                                        if dist < existing.dist {
-                                            matchingLeaders[seg.lineKey] = (seg.tx, seg.ty, dist)
+                                    let segDx = (seg.lon2 - seg.lon1) * latScale
+                                    let segDy = seg.lat2 - seg.lat1
+                                    let segPx = (pt.longitude - seg.lon1) * latScale
+                                    let segPy = pt.latitude - seg.lat1
+                                    let segLenSq = segDx * segDx + segDy * segDy
+                                    let projT = segLenSq > 0 ? max(0.0, min(1.0, (segPx * segDx + segPy * segDy) / segLenSq)) : 0.0
+                                    let projLon = seg.lon1 + projT * (seg.lon2 - seg.lon1)
+                                    let projLat = seg.lat1 + projT * (seg.lat2 - seg.lat1)
+                                    let vecX = (projLon - pt.longitude) * latScale * 111319.5
+                                    let vecY = (projLat - pt.latitude) * 111319.5
+                                    let dist = hypot(vecX, vecY)
+                                    if dist <= corridorRadiusMeters {
+                                        if let existing = matchingLeaders[seg.lineKey] {
+                                            if dist < existing.dist {
+                                                matchingLeaders[seg.lineKey] = (seg.tx, seg.ty, dist, vecX, vecY)
+                                            }
+                                        } else {
+                                            matchingLeaders[seg.lineKey] = (seg.tx, seg.ty, dist, vecX, vecY)
                                         }
-                                    } else {
-                                        matchingLeaders[seg.lineKey] = (seg.tx, seg.ty, dist)
                                     }
                                 }
                             }
                         }
+
+                        guard !matchingLeaders.isEmpty else { continue }
+
+                        var sharedKeys = [entry.key]
+                        sharedKeys.append(contentsOf: matchingLeaders.keys)
+                        sharedKeys.sort()
+
+                        guard let myRank = sharedKeys.firstIndex(of: entry.key),
+                              let leaderKey = sharedKeys.first else { continue }
+
+                        // Tangente de référence déterminée par le leader (sharedKeys[0]) pour orienter la normale de façon identique
+                        var refTx = tx
+                        var refTy = ty
+                        if leaderKey != entry.key, let leaderTangent = matchingLeaders[leaderKey] {
+                            refTx = leaderTangent.tx
+                            refTy = leaderTangent.ty
+                        }
+
+                        // Si le leader est un autre tracé et pointe en sens inverse, inverser notre tangente locale
+                        var orientedTx = tx
+                        var orientedTy = ty
+                        if orientedTx * refTx + orientedTy * refTy < 0 {
+                            orientedTx = -orientedTx
+                            orientedTy = -orientedTy
+                        }
+
+                        // Normale perpendiculaire à la tangente orientée
+                        let nx = -orientedTy
+                        let ny = orientedTx
+
+                        var centerShift = 0.0
+                        if snapToCorridorCenter {
+                            var sumSigned = 0.0
+                            for leader in matchingLeaders.values {
+                                sumSigned += leader.vecX * nx + leader.vecY * ny
+                            }
+                            centerShift = sumSigned / Double(matchingLeaders.count + 1)
+                        }
+
+                        let rankOffset = (Double(myRank) - Double(sharedKeys.count - 1) / 2.0) * laneSpacingMeters
+                        let totalOffset = centerShift + rankOffset
+                        dxMeters[i] = nx * totalOffset
+                        dyMeters[i] = ny * totalOffset
+                        hasAnyOffset = true
                     }
 
-                    guard !matchingLeaders.isEmpty else { continue }
+                    if hasAnyOffset {
+                        // Lissage en 4 passes des vecteurs de décalage pour une transition fluide entrée/sortie de couloir
+                        for _ in 0..<4 {
+                            var smoothDx = dxMeters
+                            var smoothDy = dyMeters
+                            for i in 1..<(chain.count - 1) {
+                                smoothDx[i] = 0.25 * dxMeters[i - 1] + 0.50 * dxMeters[i] + 0.25 * dxMeters[i + 1]
+                                smoothDy[i] = 0.25 * dyMeters[i - 1] + 0.50 * dyMeters[i] + 0.25 * dyMeters[i + 1]
+                            }
+                            dxMeters = smoothDx
+                            dyMeters = smoothDy
+                        }
 
-                    var sharedKeys = [entry.key]
-                    sharedKeys.append(contentsOf: matchingLeaders.keys)
-                    sharedKeys.sort()
+                        var shiftedCoords: [CLLocationCoordinate2D] = []
+                        shiftedCoords.reserveCapacity(chain.count)
+                        for i in 0..<chain.count {
+                            let pt = chain[i]
+                            if abs(dxMeters[i]) < 0.01 && abs(dyMeters[i]) < 0.01 {
+                                shiftedCoords.append(pt)
+                            } else {
+                                let latScale = max(0.01, cos(pt.latitude * .pi / 180.0))
+                                let dLat = dyMeters[i] / 111319.5
+                                let dLon = dxMeters[i] / (111319.5 * latScale)
+                                shiftedCoords.append(CLLocationCoordinate2D(latitude: pt.latitude + dLat, longitude: pt.longitude + dLon))
+                            }
+                        }
 
-                    guard let myRank = sharedKeys.firstIndex(of: entry.key),
-                          let leaderKey = sharedKeys.first else { continue }
-
-                    // Tangente de référence déterminée par le leader (sharedKeys[0]) pour orienter la normale de façon identique
-                    var refTx = tx
-                    var refTy = ty
-                    if leaderKey != entry.key, let leaderTangent = matchingLeaders[leaderKey] {
-                        refTx = leaderTangent.tx
-                        refTy = leaderTangent.ty
+                        let finalCoords = gaussianSmoothArcLength(shiftedCoords, sigmaMeters: 22.0, stepMeters: 12.0, simplifyToleranceMeters: 0.25)
+                        if finalCoords.count >= 2 {
+                            newPolylines.append(MKPolyline(coordinates: finalCoords, count: finalCoords.count))
+                        }
+                    } else if chainIdx < entry.line.polylines.count {
+                        newPolylines.append(entry.line.polylines[chainIdx])
+                    } else {
+                        let simplified = simplifyCollinearPoints(chain, toleranceMeters: 0.25)
+                        newPolylines.append(MKPolyline(coordinates: simplified, count: simplified.count))
                     }
-
-                    // Si le leader est un autre tracé et pointe en sens inverse, inverser notre tangente locale
-                    var orientedTx = tx
-                    var orientedTy = ty
-                    if orientedTx * refTx + orientedTy * refTy < 0 {
-                        orientedTx = -orientedTx
-                        orientedTy = -orientedTy
-                    }
-
-                    // Normale perpendiculaire à la tangente orientée
-                    let nx = -orientedTy
-                    let ny = orientedTx
-
-                    let rankOffset = (Double(myRank) - Double(sharedKeys.count - 1) / 2.0) * laneSpacingMeters
-                    dxMeters[i] = nx * rankOffset
-                    dyMeters[i] = ny * rankOffset
-                    hasAnyOffset = true
                 }
 
-                if hasAnyOffset {
-                    // Lissage en 2 passes des vecteurs de décalage pour une transition fluide entrée/sortie de couloir
-                    for _ in 0..<2 {
-                        var smoothDx = dxMeters
-                        var smoothDy = dyMeters
-                        for i in 1..<(chain.count - 1) {
-                            smoothDx[i] = 0.25 * dxMeters[i - 1] + 0.50 * dxMeters[i] + 0.25 * dxMeters[i + 1]
-                            smoothDy[i] = 0.25 * dyMeters[i - 1] + 0.50 * dyMeters[i] + 0.25 * dyMeters[i + 1]
-                        }
-                        dxMeters = smoothDx
-                        dyMeters = smoothDy
-                    }
-
-                    var shiftedCoords: [CLLocationCoordinate2D] = []
-                    shiftedCoords.reserveCapacity(chain.count)
-                    for i in 0..<chain.count {
-                        let pt = chain[i]
-                        if abs(dxMeters[i]) < 0.01 && abs(dyMeters[i]) < 0.01 {
-                            shiftedCoords.append(pt)
-                        } else {
-                            let latScale = max(0.01, cos(pt.latitude * .pi / 180.0))
-                            let dLat = dyMeters[i] / 111319.5
-                            let dLon = dxMeters[i] / (111319.5 * latScale)
-                            shiftedCoords.append(CLLocationCoordinate2D(latitude: pt.latitude + dLat, longitude: pt.longitude + dLon))
-                        }
-                    }
-
-                    let smoothed = smoothCoordinates(shiftedCoords, passes: 2, maxCornerOffsetMeters: 22.0)
-                    let finalCoords = simplifyCollinearPoints(smoothed, toleranceMeters: 0.45)
-                    if finalCoords.count >= 2 {
-                        newPolylines.append(MKPolyline(coordinates: finalCoords, count: finalCoords.count))
-                    }
-                } else if chainIdx < entry.line.polylines.count {
-                    newPolylines.append(entry.line.polylines[chainIdx])
-                } else {
-                    let simplified = simplifyCollinearPoints(chain, toleranceMeters: 0.45)
-                    newPolylines.append(MKPolyline(coordinates: simplified, count: simplified.count))
-                }
+                let trace = LineTrace(
+                    id: entry.line.id,
+                    name: entry.line.name,
+                    color: entry.line.color,
+                    polylines: newPolylines.isEmpty ? entry.line.polylines : newPolylines,
+                    type: entry.line.type,
+                    isDashed: entry.line.isDashed
+                )
+                buffer.initializeElement(at: lineIdx, to: trace)
             }
-
-            resultLines.append(LineTrace(
-                id: entry.line.id,
-                name: entry.line.name,
-                color: entry.line.color,
-                polylines: newPolylines.isEmpty ? entry.line.polylines : newPolylines,
-                type: entry.line.type,
-                isDashed: entry.line.isDashed
-            ))
+            initializedCount = preparedLines.count
         }
-
-        return resultLines
     }
 
     // MARK: - Geometry Helpers (Chaînage, Lissage & Snap)
@@ -3187,10 +3799,194 @@ class MapDataService: ObservableObject {
         return coords
     }
 
-    /// Fusionne les segments contigus dont les extrémités sont à moins de `stitchThresholdMeters` et lisse les courbes.
+    /// Retourne true si les tangentes de jonction s'enchaînent dans le même sens (évite de fusionner un embranchement en Y / U-turn).
+    nonisolated private static func canSmoothlyChain(
+        from aPrev: CLLocationCoordinate2D,
+        aEnd: CLLocationCoordinate2D,
+        to bStart: CLLocationCoordinate2D,
+        bNext: CLLocationCoordinate2D
+    ) -> Bool {
+        let latScale = max(0.01, cos(aEnd.latitude * .pi / 180.0))
+        let v1x = (aEnd.longitude - aPrev.longitude) * latScale
+        let v1y = aEnd.latitude - aPrev.latitude
+        let v2x = (bNext.longitude - bStart.longitude) * latScale
+        let v2y = bNext.latitude - bStart.latitude
+        let n1 = hypot(v1x, v1y)
+        let n2 = hypot(v2x, v2y)
+        guard n1 > 1e-9, n2 > 1e-9 else { return true }
+        let dot = (v1x * v2x + v1y * v2y) / (n1 * n2)
+        return dot >= -0.15
+    }
+
+    /// Empreinte du binaire courant pour invalider automatiquement le cache cartographique à chaque nouveau build.
+    nonisolated static func currentBuildFingerprint() -> String {
+        guard let execPath = Bundle.main.executablePath,
+              let attrs = try? FileManager.default.attributesOfItem(atPath: execPath) else {
+            return "unknown"
+        }
+        let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        return "\(Int(mtime))_\(size)"
+    }
+
+    /// Supprime les pics de numérisation en aller-retour (~180°) sur de courtes distances avant le lissage.
+    nonisolated private static func removeBacktrackSpikes(_ coords: [CLLocationCoordinate2D]) -> [CLLocationCoordinate2D] {
+        guard coords.count >= 3 else { return coords }
+        var out: [CLLocationCoordinate2D] = []
+        out.reserveCapacity(coords.count)
+        out.append(coords[0])
+        for pt in coords.dropFirst() {
+            if let last = out.last, approxMetersDistance(last, pt) < 0.5 {
+                continue
+            }
+            out.append(pt)
+        }
+
+        var changed = true
+        while changed && out.count >= 3 {
+            changed = false
+            var cleaned: [CLLocationCoordinate2D] = [out[0]]
+            cleaned.reserveCapacity(out.count)
+            var i = 1
+            while i < (out.count - 1) {
+                let p = cleaned[cleaned.count - 1]
+                let c = out[i]
+                let a = out[i + 1]
+                let latScale = max(0.01, cos(c.latitude * .pi / 180.0))
+                let v1x = (c.longitude - p.longitude) * latScale
+                let v1y = c.latitude - p.latitude
+                let v2x = (a.longitude - c.longitude) * latScale
+                let v2y = a.latitude - c.latitude
+                let n1 = hypot(v1x, v1y)
+                let n2 = hypot(v2x, v2y)
+                if n1 > 1e-9 && n2 > 1e-9 {
+                    let dot = (v1x * v2x + v1y * v2y) / (n1 * n2)
+                    if dot < -0.92 && min(approxMetersDistance(p, c), approxMetersDistance(c, a)) < 120.0 {
+                        changed = true
+                        i += 1
+                        continue
+                    }
+                }
+                cleaned.append(c)
+                i += 1
+            }
+            cleaned.append(out[out.count - 1])
+            out = cleaned
+        }
+        return out
+    }
+
+    /// Rééchantillonne uniformément une polyline en abscisse curviligne en conservant exactement les deux extrémités.
+    nonisolated private static func resampleUniformArcLength(
+        _ coords: [CLLocationCoordinate2D],
+        stepMeters: Double
+    ) -> [CLLocationCoordinate2D] {
+        guard coords.count >= 2, stepMeters > 0 else { return coords }
+        var cum: [Double] = [0.0]
+        cum.reserveCapacity(coords.count)
+        for i in 1..<coords.count {
+            cum.append(cum[i - 1] + approxMetersDistance(coords[i - 1], coords[i]))
+        }
+        let total = cum[coords.count - 1]
+        guard total >= stepMeters * 1.5 else { return coords }
+
+        let nSteps = max(2, Int((total / stepMeters).rounded()))
+        let actualStep = total / Double(nSteps)
+        var out: [CLLocationCoordinate2D] = [coords[0]]
+        out.reserveCapacity(nSteps + 1)
+
+        var seg = 0
+        for k in 1..<nSteps {
+            let target = Double(k) * actualStep
+            while seg < coords.count - 2 && cum[seg + 1] < target {
+                seg += 1
+            }
+            let segLen = cum[seg + 1] - cum[seg]
+            let t = segLen > 1e-9 ? (target - cum[seg]) / segLen : 0.0
+            let lat = coords[seg].latitude + (coords[seg + 1].latitude - coords[seg].latitude) * t
+            let lon = coords[seg].longitude + (coords[seg + 1].longitude - coords[seg].longitude) * t
+            out.append(CLLocationCoordinate2D(latitude: lat, longitude: lon))
+        }
+        out.append(coords[coords.count - 1])
+        return out
+    }
+
+    /// Lissage gaussien en abscisse curviligne : transforme chaque virage (y compris les micro-arcs serrés)
+    /// en courbe large et continue tout en verrouillant les extrémités des tronçons.
+    nonisolated static func gaussianSmoothArcLength(
+        _ coords: [CLLocationCoordinate2D],
+        sigmaMeters: Double,
+        stepMeters: Double = 12.0,
+        simplifyToleranceMeters: Double = 0.25
+    ) -> [CLLocationCoordinate2D] {
+        let cleaned = removeBacktrackSpikes(coords)
+        let res = resampleUniformArcLength(cleaned, stepMeters: stepMeters)
+        let n = res.count
+        guard n > 2, sigmaMeters > 0 else { return res }
+
+        var totalLength = 0.0
+        for i in 0..<(n - 1) {
+            totalLength += approxMetersDistance(res[i], res[i + 1])
+        }
+        let ds = max(1e-3, totalLength / Double(max(1, n - 1)))
+        let maxRadius = Int(ceil(2.8 * sigmaMeters / ds))
+        let inv2Sigma2Main = 1.0 / (2.0 * sigmaMeters * sigmaMeters)
+
+        var mainWeights = [Double](repeating: 0.0, count: maxRadius + 1)
+        for k in 0...maxRadius {
+            let d = Double(k) * ds
+            mainWeights[k] = exp(-(d * d) * inv2Sigma2Main)
+        }
+
+        var smoothed: [CLLocationCoordinate2D] = []
+        smoothed.reserveCapacity(n)
+        smoothed.append(res[0])
+
+        for i in 1..<(n - 1) {
+            let edgeDist = Double(min(i, n - 1 - i)) * ds
+            if edgeDist * 0.6 >= sigmaMeters && i >= maxRadius && (n - 1 - i) >= maxRadius {
+                let w0 = mainWeights[0]
+                var wSum = w0
+                var latSum = res[i].latitude * w0
+                var lonSum = res[i].longitude * w0
+                for k in 1...maxRadius {
+                    let w = mainWeights[k]
+                    let p1 = res[i - k]
+                    let p2 = res[i + k]
+                    latSum += (p1.latitude + p2.latitude) * w
+                    lonSum += (p1.longitude + p2.longitude) * w
+                    wSum += 2.0 * w
+                }
+                smoothed.append(CLLocationCoordinate2D(latitude: latSum / wSum, longitude: lonSum / wSum))
+            } else {
+                let localSigma = max(ds * 0.75, min(sigmaMeters, edgeDist * 0.6))
+                let r = max(1, min(maxRadius, i, n - 1 - i, Int(ceil(2.8 * localSigma / ds))))
+                let inv2Sigma2 = 1.0 / (2.0 * localSigma * localSigma)
+                var wSum = 1.0
+                var latSum = res[i].latitude
+                var lonSum = res[i].longitude
+                for k in 1...r {
+                    let d = Double(k) * ds
+                    let w = exp(-(d * d) * inv2Sigma2)
+                    let p1 = res[i - k]
+                    let p2 = res[i + k]
+                    latSum += (p1.latitude + p2.latitude) * w
+                    lonSum += (p1.longitude + p2.longitude) * w
+                    wSum += 2.0 * w
+                }
+                smoothed.append(CLLocationCoordinate2D(latitude: latSum / wSum, longitude: lonSum / wSum))
+            }
+        }
+
+        smoothed.append(res[n - 1])
+        return simplifyCollinearPoints(smoothed, toleranceMeters: simplifyToleranceMeters)
+    }
+
+    /// Fusionne les segments contigus dont les extrémités sont à moins de `stitchThresholdMeters` et lisse les courbes en abscisse curviligne.
     nonisolated static func stitchAndSmoothPolylines(
         _ polylines: [MKPolyline],
         isDashed: Bool = false,
+        transportType: TransportType = .metro,
         stitchThresholdMeters: Double = 18.0
     ) -> [MKPolyline] {
         var chains = polylines.map { extractCoordinates(from: $0) }.filter { $0.count >= 2 }
@@ -3208,34 +4004,39 @@ class MapDataService: ObservableObject {
 
                 while j < chains.count {
                     let other = chains[j]
-                    guard let cFirst = current.first, let cLast = current.last,
+                    guard current.count >= 2, other.count >= 2,
+                          let cFirst = current.first, let cLast = current.last,
                           let oFirst = other.first, let oLast = other.last else {
                         j += 1
                         continue
                     }
 
-                    if approxMetersDistance(cLast, oFirst) <= stitchThresholdMeters {
+                    if approxMetersDistance(cLast, oFirst) <= stitchThresholdMeters,
+                       canSmoothlyChain(from: current[current.count - 2], aEnd: cLast, to: oFirst, bNext: other[1]) {
                         current.append(contentsOf: other.dropFirst())
                         chains[i] = current
                         chains.remove(at: j)
                         didMerge = true
                         mergedCurrent = true
                         break
-                    } else if approxMetersDistance(cLast, oLast) <= stitchThresholdMeters {
+                    } else if approxMetersDistance(cLast, oLast) <= stitchThresholdMeters,
+                              canSmoothlyChain(from: current[current.count - 2], aEnd: cLast, to: oLast, bNext: other[other.count - 2]) {
                         current.append(contentsOf: other.reversed().dropFirst())
                         chains[i] = current
                         chains.remove(at: j)
                         didMerge = true
                         mergedCurrent = true
                         break
-                    } else if approxMetersDistance(cFirst, oLast) <= stitchThresholdMeters {
+                    } else if approxMetersDistance(cFirst, oLast) <= stitchThresholdMeters,
+                              canSmoothlyChain(from: other[other.count - 2], aEnd: oLast, to: cFirst, bNext: current[1]) {
                         current = Array(other) + Array(current.dropFirst())
                         chains[i] = current
                         chains.remove(at: j)
                         didMerge = true
                         mergedCurrent = true
                         break
-                    } else if approxMetersDistance(cFirst, oFirst) <= stitchThresholdMeters {
+                    } else if approxMetersDistance(cFirst, oFirst) <= stitchThresholdMeters,
+                              canSmoothlyChain(from: other[1], aEnd: oFirst, to: cFirst, bNext: current[1]) {
                         current = Array(other.reversed()) + Array(current.dropFirst())
                         chains[i] = current
                         chains.remove(at: j)
@@ -3252,8 +4053,22 @@ class MapDataService: ObservableObject {
             }
         }
 
+        let sigma: Double
+        let step: Double
+        switch transportType {
+        case .tram, .cable:
+            sigma = 55.0
+            step = 12.0
+        case .rer, .transilien, .train:
+            sigma = 85.0
+            step = 18.0
+        default:
+            sigma = isDashed ? 65.0 : 80.0
+            step = 12.0
+        }
+
         return chains.compactMap { coords -> MKPolyline? in
-            let finalCoords = smoothCoordinates(coords, passes: isDashed ? 2 : 3, maxCornerOffsetMeters: 28.0)
+            let finalCoords = gaussianSmoothArcLength(coords, sigmaMeters: sigma, stepMeters: step, simplifyToleranceMeters: 0.25)
             guard finalCoords.count >= 2 else { return nil }
             return MKPolyline(coordinates: finalCoords, count: finalCoords.count)
         }
@@ -3346,11 +4161,19 @@ class MapDataService: ObservableObject {
 
     nonisolated private static func normalizeLineKeyName(_ name: String, type: TransportType) -> String {
         let upper = name.uppercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        if type == .metro {
+            if upper == "3B" { return "3BIS" }
+            if upper == "7B" { return "7BIS" }
+        }
         if type == .tram && upper.hasPrefix("T") && upper.count > 1 {
             return String(upper.dropFirst())
         }
         return upper
     }
+
+    nonisolated private static let genericStationWords: Set<String> = [
+        "saint", "sainte", "porte", "avenue", "place", "rue", "pont", "mairie", "gare", "parc", "hotel", "ville"
+    ]
 
     nonisolated private static let stopWordsForMatching: Set<String> = [
         "de", "du", "des", "la", "le", "les", "et", "en", "sur", "sous",
@@ -3358,20 +4181,29 @@ class MapDataService: ObservableObject {
     ]
 
     nonisolated private static func extractNormalizedWords(_ name: String) -> Set<String> {
-        let folded = name.folding(options: .diacriticInsensitive, locale: .current).lowercased()
+        let folded = name
+            .replacingOccurrences(of: "\u{200B}", with: "")
+            .folding(options: .diacriticInsensitive, locale: .current)
+            .lowercased()
         let cleaned = folded.replacingOccurrences(of: "[^a-z0-9]+", with: " ", options: .regularExpression)
         let parts = cleaned.split(separator: " ").map(String.init)
         return Set(parts.filter { $0.count >= 2 && !stopWordsForMatching.contains($0) })
     }
 
-    /// Charge les coordonnées précises par ligne depuis `arrets-lignes.csv` (hors bus), indexées avec mots normalisés.
-    nonisolated private static func loadPlatformCoordinatesLookup() -> [String: [(words: Set<String>, coord: CLLocationCoordinate2D)]] {
-        guard let url = Bundle.main.url(forResource: "arrets-lignes", withExtension: "csv"),
+    nonisolated struct PlatformLookupEntry: Sendable {
+        let normalizedName: String
+        let words: Set<String>
+        let coord: CLLocationCoordinate2D
+    }
+
+    /// Charge les coordonnées précises par ligne depuis `arrets-lignes.csv` (hors bus), indexées avec nom normalisé et mots distinctifs.
+    nonisolated private static func loadPlatformCoordinatesLookup(csvFileURL: URL? = nil) -> [String: [PlatformLookupEntry]] {
+        guard let url = csvFileURL ?? resourceURL(named: "arrets-lignes", withExtension: "csv"),
               let content = try? String(contentsOf: url, encoding: .utf8) else {
             return [:]
         }
 
-        var lookup: [String: [(words: Set<String>, coord: CLLocationCoordinate2D)]] = [:]
+        var lookup: [String: [PlatformLookupEntry]] = [:]
         let rows = content.components(separatedBy: .newlines)
 
         for (index, row) in rows.enumerated() where index > 0 {
@@ -3384,7 +4216,8 @@ class MapDataService: ObservableObject {
 
             guard let lat = Double(columns[5]), let lon = Double(columns[4]) else { continue }
 
-            let words = extractNormalizedWords(columns[3])
+            let normName = normalizedRailStationName(columns[3])
+            let words = distinctiveNameWords(columns[3])
             let lineName = columns[7].uppercased()
                 .replacingOccurrences(of: "RER", with: "")
                 .replacingOccurrences(of: "TRANSILIEN", with: "")
@@ -3393,10 +4226,54 @@ class MapDataService: ObservableObject {
             let type = mapTransportTypeStatic(modeStr, lineName: lineName)
             let normLine = normalizeLineKeyName(lineName, type: type)
             let key = "\(type.rawValue)_\(normLine)"
-            lookup[key, default: []].append((words: words, coord: CLLocationCoordinate2D(latitude: lat, longitude: lon)))
+            lookup[key, default: []].append(PlatformLookupEntry(
+                normalizedName: normName,
+                words: words,
+                coord: CLLocationCoordinate2D(latitude: lat, longitude: lon)
+            ))
         }
 
         return lookup
+    }
+
+    /// Retourne le point projeté le plus proche sur un ensemble de polylines dans la limite `maxDist` (mètres).
+    nonisolated static func closestPointOnPolylines(
+        _ coord: CLLocationCoordinate2D,
+        polylines: [MKPolyline],
+        maxDist: Double
+    ) -> (coordinate: CLLocationCoordinate2D, distance: Double)? {
+        let mapPoint = MKMapPoint(coord)
+        var bestPoint: MKMapPoint?
+        var bestDistance = maxDist
+
+        for polyline in polylines {
+            let count = polyline.pointCount
+            guard count >= 2 else { continue }
+            let pts = polyline.points()
+
+            for i in 0..<(count - 1) {
+                let a = pts[i]
+                let b = pts[i + 1]
+                let dx = b.x - a.x
+                let dy = b.y - a.y
+                let lenSq = dx * dx + dy * dy
+                let proj: MKMapPoint
+                if lenSq > 0 {
+                    let t = max(0.0, min(1.0, ((mapPoint.x - a.x) * dx + (mapPoint.y - a.y) * dy) / lenSq))
+                    proj = MKMapPoint(x: a.x + t * dx, y: a.y + t * dy)
+                } else {
+                    proj = a
+                }
+
+                let dist = mapPoint.distance(to: proj)
+                if dist < bestDistance {
+                    bestDistance = dist
+                    bestPoint = proj
+                }
+            }
+        }
+        guard let bestPoint else { return nil }
+        return (bestPoint.coordinate, bestDistance)
     }
 
     /// Fait glisser une coordonnée projetée le long de sa propre polyline de `distanceMeters` (positif ou négatif).
@@ -3486,15 +4363,74 @@ class MapDataService: ObservableObject {
         }
     }
 
+    nonisolated private static func bestCSVPlatformSeed(
+        stationName: String,
+        platformName: String,
+        platformCoordinate: CLLocationCoordinate2D,
+        entries: [PlatformLookupEntry]
+    ) -> CLLocationCoordinate2D? {
+        let nearby = entries.filter { approxMetersDistance($0.coord, platformCoordinate) <= 550.0 }
+        guard !nearby.isEmpty else { return nil }
+
+        let targetNames = [normalizedRailStationName(platformName), normalizedRailStationName(stationName)]
+        let targetWordSets = [distinctiveNameWords(platformName), distinctiveNameWords(stationName)]
+        let groups = Dictionary(grouping: nearby, by: \.normalizedName)
+
+        var bestScore = 0.0
+        var bestDist = Double.infinity
+        var bestCoord: CLLocationCoordinate2D?
+
+        for (csvNormName, groupEntries) in groups {
+            let csvWords = groupEntries[0].words
+            let avgLat = groupEntries.reduce(0.0) { $0 + $1.coord.latitude } / Double(groupEntries.count)
+            let avgLon = groupEntries.reduce(0.0) { $0 + $1.coord.longitude } / Double(groupEntries.count)
+            let avgCoord = CLLocationCoordinate2D(latitude: avgLat, longitude: avgLon)
+            let dist = approxMetersDistance(avgCoord, platformCoordinate)
+
+            var score = 0.0
+            for idx in 0..<2 {
+                let targetNorm = targetNames[idx]
+                let targetWords = targetWordSets[idx]
+                if csvNormName == targetNorm && !targetNorm.isEmpty {
+                    score = max(score, 1.0)
+                    continue
+                }
+                guard !targetWords.isEmpty, !csvWords.isEmpty else { continue }
+                let inter = targetWords.intersection(csvWords)
+                guard !inter.isEmpty else { continue }
+
+                if targetWords.isSubset(of: csvWords) || csvWords.isSubset(of: targetWords) {
+                    let minCount = min(targetWords.count, csvWords.count)
+                    let onlyGeneric = (minCount == 1) && inter.isSubset(of: genericStationWords)
+                    if !onlyGeneric {
+                        score = max(score, 0.90)
+                    }
+                }
+                let f1 = (2.0 * Double(inter.count)) / Double(targetWords.count + csvWords.count)
+                score = max(score, f1)
+            }
+
+            guard score >= 0.65 else { continue }
+            if score > bestScore + 0.05 || (abs(score - bestScore) <= 0.05 && dist < bestDist) {
+                bestScore = score
+                bestDist = dist
+                bestCoord = avgCoord
+            }
+        }
+
+        return bestCoord
+    }
+
     /// Projette chaque quai ferré sur le tracé de sa propre ligne (enrichi par les coordonnées réelles de quais CSV).
     nonisolated static func snapStationsToPolylines(
         _ stations: [MapStation],
         lines: [LineTrace],
-        platformLookup providedLookup: [String: [(words: Set<String>, coord: CLLocationCoordinate2D)]]? = nil
+        platformLookup providedLookup: [String: [PlatformLookupEntry]]? = nil
     ) -> [MapStation] {
         guard !stations.isEmpty, !lines.isEmpty else { return stations }
 
-        let maxSnapDistance: Double = 260.0
+        let maxSnapDistance: Double = 700.0
+        let railMaxSnapDistance: Double = 1500.0
         var polylinesByKey: [String: [MKPolyline]] = [:]
         for line in lines {
             let normName = normalizeLineKeyName(line.name, type: line.type)
@@ -3504,138 +4440,138 @@ class MapDataService: ObservableObject {
 
         let platformLookup = providedLookup ?? loadPlatformCoordinatesLookup()
 
-        func closestPointOnPolylines(_ coord: CLLocationCoordinate2D, polylines: [MKPolyline], maxDist: Double) -> CLLocationCoordinate2D? {
-            let mapPoint = MKMapPoint(coord)
-            var bestPoint: MKMapPoint?
-            var bestDistance = maxDist
+        return Array<MapStation>(unsafeUninitializedCapacity: stations.count) { buffer, initializedCount in
+            DispatchQueue.concurrentPerform(iterations: stations.count) { stationIdx in
+                let station = stations[stationIdx]
+                let railLines = station.lines.filter {
+                    $0.type == .metro || $0.type == .rer || $0.type == .tram || $0.type == .transilien || $0.type == .cable
+                }
+                guard !railLines.isEmpty else {
+                    buffer.initializeElement(at: stationIdx, to: station)
+                    return
+                }
 
-            for polyline in polylines {
-                let count = polyline.pointCount
-                guard count >= 2 else { continue }
-                let pts = polyline.points()
+                var updatedPlatforms: [StopPoint] = []
+                updatedPlatforms.reserveCapacity(station.platforms.count)
+                var placedByLineKey: [String: CLLocationCoordinate2D] = [:]
+                var snappedLineKeys: Set<String> = []
 
-                for i in 0..<(count - 1) {
-                    let a = pts[i]
-                    let b = pts[i + 1]
-                    let dx = b.x - a.x
-                    let dy = b.y - a.y
-                    let lenSq = dx * dx + dy * dy
-                    let proj: MKMapPoint
-                    if lenSq > 0 {
-                        let t = max(0.0, min(1.0, ((mapPoint.x - a.x) * dx + (mapPoint.y - a.y) * dy) / lenSq))
-                        proj = MKMapPoint(x: a.x + t * dx, y: a.y + t * dy)
+                for platform in station.platforms {
+                    guard platform.type != .bus else {
+                        updatedPlatforms.append(platform)
+                        continue
+                    }
+
+                    let normLine = normalizeLineKeyName(platform.lineName, type: platform.type)
+                    let lineKey = "\(platform.type.rawValue)_\(normLine)"
+
+                    if let alreadyPlaced = placedByLineKey[lineKey] {
+                        updatedPlatforms.append(StopPoint(
+                            id: platform.id,
+                            stopAreaId: platform.stopAreaId,
+                            name: platform.name,
+                            coordinate: alreadyPlaced,
+                            type: platform.type,
+                            lineName: platform.lineName
+                        ))
+                        continue
+                    }
+
+                    let matchingPolylines = polylinesByKey[lineKey] ?? []
+                    var seedCoord = platform.coordinate
+
+                    if let entries = platformLookup[lineKey],
+                       let csvCoord = bestCSVPlatformSeed(
+                           stationName: station.name,
+                           platformName: platform.name,
+                           platformCoordinate: platform.coordinate,
+                           entries: entries
+                       ) {
+                        if !matchingPolylines.isEmpty,
+                           let origSnap = closestPointOnPolylines(platform.coordinate, polylines: matchingPolylines, maxDist: 100.0),
+                           origSnap.distance <= 35.0 {
+                            let csvDist = closestPointOnPolylines(csvCoord, polylines: matchingPolylines, maxDist: 1000.0)?.distance ?? .infinity
+                            if csvDist <= 80.0 {
+                                seedCoord = csvCoord
+                            }
+                        } else {
+                            seedCoord = csvCoord
+                        }
+                    }
+
+                    let snapLimit = (platform.type == .metro || platform.type == .rer) ? railMaxSnapDistance : maxSnapDistance
+                    var finalCoord: CLLocationCoordinate2D
+                    if !matchingPolylines.isEmpty,
+                       let snapped = closestPointOnPolylines(seedCoord, polylines: matchingPolylines, maxDist: snapLimit) {
+                        finalCoord = snapped.coordinate
+                        snappedLineKeys.insert(lineKey)
                     } else {
-                        proj = a
+                        finalCoord = seedCoord
                     }
 
-                    let dist = mapPoint.distance(to: proj)
-                    if dist < bestDistance {
-                        bestDistance = dist
-                        bestPoint = proj
+                    // Si ce point est à < 18 m d'un autre quai déjà placé sur une autre ligne de cette station,
+                    // faire glisser le marqueur le long de sa propre polyline pour éviter la collision aux croisements.
+                    let placedCoords = Array(placedByLineKey.values)
+                    if placedCoords.contains(where: { approxMetersDistance($0, finalCoord) < 18.0 }),
+                       !matchingPolylines.isEmpty {
+                        let baseSnapped = finalCoord
+                        let candidateOffsets: [Double] = [18, -18, 36, -36, 54, -54, 72, -72, 90, -90]
+                        var bestCandidate = baseSnapped
+                        var bestMinDist = placedCoords.map { approxMetersDistance($0, baseSnapped) }.min() ?? 0.0
+
+                        for offset in candidateOffsets {
+                            let candidate = slideAlongPolyline(baseSnapped, polylines: matchingPolylines, distanceMeters: offset)
+                            let minDist = placedCoords.map { approxMetersDistance($0, candidate) }.min() ?? .infinity
+                            if minDist >= 16.0 {
+                                bestCandidate = candidate
+                                break
+                            }
+                            if minDist > bestMinDist {
+                                bestMinDist = minDist
+                                bestCandidate = candidate
+                            }
+                        }
+                        finalCoord = bestCandidate
                     }
-                }
-            }
-            return bestPoint?.coordinate
-        }
 
-        return stations.map { station in
-            let railLines = station.lines.filter {
-                $0.type == .metro || $0.type == .rer || $0.type == .tram || $0.type == .transilien || $0.type == .cable
-            }
-            guard !railLines.isEmpty else { return station }
-
-            var stationWords = extractNormalizedWords(station.name)
-            if stationWords.contains("halles") {
-                stationWords.insert("chatelet")
-            }
-
-            var updatedPlatforms: [StopPoint] = []
-            updatedPlatforms.reserveCapacity(station.platforms.count)
-            var placedByLineKey: [String: CLLocationCoordinate2D] = [:]
-
-            for platform in station.platforms {
-                guard platform.type != .bus else {
-                    updatedPlatforms.append(platform)
-                    continue
-                }
-
-                let normLine = normalizeLineKeyName(platform.lineName, type: platform.type)
-                let lineKey = "\(platform.type.rawValue)_\(normLine)"
-
-                if let alreadyPlaced = placedByLineKey[lineKey] {
+                    placedByLineKey[lineKey] = finalCoord
                     updatedPlatforms.append(StopPoint(
                         id: platform.id,
                         stopAreaId: platform.stopAreaId,
                         name: platform.name,
-                        coordinate: alreadyPlaced,
+                        coordinate: finalCoord,
                         type: platform.type,
                         lineName: platform.lineName
                     ))
-                    continue
                 }
 
-                var seedCoord = platform.coordinate
-                if let entries = platformLookup[lineKey] {
-                    let nearbyMatches = entries.filter { entry in
-                        approxMetersDistance(entry.coord, station.coordinate) <= 550.0 &&
-                        !stationWords.isDisjoint(with: entry.words)
-                    }
-                    if !nearbyMatches.isEmpty {
-                        let avgLat = nearbyMatches.reduce(0.0) { $0 + $1.coord.latitude } / Double(nearbyMatches.count)
-                        let avgLon = nearbyMatches.reduce(0.0) { $0 + $1.coord.longitude } / Double(nearbyMatches.count)
-                        seedCoord = CLLocationCoordinate2D(latitude: avgLat, longitude: avgLon)
-                    }
-                }
-
-                let matchingPolylines = polylinesByKey[lineKey] ?? []
-                var finalCoord: CLLocationCoordinate2D
-                if !matchingPolylines.isEmpty,
-                   let snapped = closestPointOnPolylines(seedCoord, polylines: matchingPolylines, maxDist: maxSnapDistance) {
-                    finalCoord = snapped
+                let primaryCoord: CLLocationCoordinate2D
+                if let primaryPlatform = updatedPlatforms.first(where: {
+                    $0.type == station.mainType &&
+                    snappedLineKeys.contains("\($0.type.rawValue)_\(normalizeLineKeyName($0.lineName, type: $0.type))")
+                }) ?? updatedPlatforms.first(where: {
+                    $0.type != .bus &&
+                    snappedLineKeys.contains("\($0.type.rawValue)_\(normalizeLineKeyName($0.lineName, type: $0.type))")
+                }) ?? updatedPlatforms.first(where: { $0.type == station.mainType }) ?? updatedPlatforms.first(where: { $0.type != .bus }) {
+                    primaryCoord = primaryPlatform.coordinate
                 } else {
-                    finalCoord = seedCoord
+                    primaryCoord = station.coordinate
                 }
 
-                // Si ce point est à < 18 m d'un autre quai déjà placé sur une autre ligne de cette station,
-                // faire glisser le marqueur le long de sa propre polyline pour éviter la collision aux croisements.
-                let collisionCount = placedByLineKey.values.filter {
-                    approxMetersDistance($0, finalCoord) < 18.0
-                }.count
-                if collisionCount > 0 && !matchingPolylines.isEmpty {
-                    let stepSign = (collisionCount % 2 == 1) ? 1.0 : -1.0
-                    let stepMagnitude = 14.0 * Double((collisionCount + 1) / 2)
-                    finalCoord = slideAlongPolyline(finalCoord, polylines: matchingPolylines, distanceMeters: stepSign * stepMagnitude)
-                }
-
-                placedByLineKey[lineKey] = finalCoord
-                updatedPlatforms.append(StopPoint(
-                    id: platform.id,
-                    stopAreaId: platform.stopAreaId,
-                    name: platform.name,
-                    coordinate: finalCoord,
-                    type: platform.type,
-                    lineName: platform.lineName
+                buffer.initializeElement(at: stationIdx, to: MapStation(
+                    id: station.id,
+                    name: station.name,
+                    coordinate: primaryCoord,
+                    platforms: updatedPlatforms,
+                    isHub: station.isHub,
+                    mainType: station.mainType,
+                    lines: station.lines,
+                    city: station.city,
+                    prioritizedLine: station.prioritizedLine,
+                    uicCode: station.uicCode
                 ))
             }
-
-            let primaryCoord: CLLocationCoordinate2D
-            if let primaryPlatform = updatedPlatforms.first(where: { $0.type == station.mainType }) ?? updatedPlatforms.first(where: { $0.type != .bus }) {
-                primaryCoord = primaryPlatform.coordinate
-            } else {
-                primaryCoord = station.coordinate
-            }
-
-            return MapStation(
-                id: station.id,
-                name: station.name,
-                coordinate: primaryCoord,
-                platforms: updatedPlatforms,
-                isHub: station.isHub,
-                mainType: station.mainType,
-                lines: station.lines,
-                city: station.city,
-                prioritizedLine: station.prioritizedLine
-            )
+            initializedCount = stations.count
         }
     }
 
@@ -3659,15 +4595,57 @@ class MapDataService: ObservableObject {
         let features: [GPEStationFeature]
     }
 
-    private func loadGrandParisExpressCold() {
-        guard let url = Bundle.main.url(forResource: "point-de-localisation-des-gares-du-grand-paris-express", withExtension: "geojson") else {
-            print("⚠️ point-de-localisation-des-gares-du-grand-paris-express.geojson non trouvé dans le bundle")
-            Task {
-                await self.precalculateOverlays(shouldPersistCache: true)
+    nonisolated private static func findGPEMergeTargetIndex(for newStat: MapStation, in list: [MapStation]) -> Int? {
+        let newNorm = normalizedRailStationName(newStat.name)
+        let newWords = distinctiveNameWords(newStat.name)
+
+        var bestIdx: Int?
+        var bestDist = Double.infinity
+
+        for (idx, existing) in list.enumerated() {
+            let d = approxMetersDistance(existing.coordinate, newStat.coordinate)
+            guard d < 350.0 else { continue }
+
+            let exNorm = normalizedRailStationName(existing.name)
+            let exWords = distinctiveNameWords(existing.name)
+
+            let matchesName = (exNorm == newNorm) && !newNorm.isEmpty
+            let matchesWords: Bool = {
+                guard d < 250.0, !newWords.isEmpty, !exWords.isEmpty else { return false }
+                let inter = newWords.intersection(exWords)
+                guard !inter.isEmpty else { return false }
+                if newWords.isSubset(of: exWords) || exWords.isSubset(of: newWords) {
+                    let minCount = min(newWords.count, exWords.count)
+                    let onlyGeneric = (minCount == 1) && inter.isSubset(of: genericStationWords)
+                    if !onlyGeneric { return true }
+                }
+                let f1 = (2.0 * Double(inter.count)) / Double(newWords.count + exWords.count)
+                return f1 >= 0.65
+            }()
+            let isRailCoLocated = (d < 90.0) && (newStat.mainType != .tram) && !exNorm.isEmpty && exNorm != "nc" && (
+                existing.mainType == .metro || existing.mainType == .rer
+                || existing.mainType == .transilien || existing.mainType == .train
+            )
+
+            if (matchesName || matchesWords || isRailCoLocated) && d < bestDist {
+                bestDist = d
+                bestIdx = idx
             }
-            return
         }
-        
+        return bestIdx
+    }
+
+    nonisolated private static func parseGPEStationsAndLines(
+        gpeURL: URL? = nil,
+        projetsLignesURL: URL? = nil,
+        projetsArretsURL: URL? = nil,
+        ligne15SudURL: URL? = nil,
+        colorResolver: (String, TransportType) -> Color
+    ) -> (stations: [MapStation], lines: [LineTrace])? {
+        guard let url = gpeURL ?? resourceURL(named: "point-de-localisation-des-gares-du-grand-paris-express", withExtension: "geojson") else {
+            return nil
+        }
+
         do {
             let data = try Data(contentsOf: url)
             let collection = try JSONDecoder().decode(GPEFeatureCollection.self, from: data)
@@ -3695,14 +4673,16 @@ class MapDataService: ObservableObject {
                 
                 for part in lineParts {
                     let normLine = part.replacingOccurrences(of: "L", with: "")
+                    // La ligne 14 complète (y compris Orly & Saint-Denis - Pleyel) provient déjà du référentiel officiel.
+                    if normLine == "14" {
+                        continue
+                    }
                     let type: TransportType = .metro
                     stationLines.append(StationLine(name: normLine, type: type))
-                    
-                    if stationsByLine[normLine] == nil {
-                        stationsByLine[normLine] = []
-                    }
-                    stationsByLine[normLine]?.append((name: name, code: code, coord: coordinate))
+                    stationsByLine[normLine, default: []].append((name: name, code: code, coord: coordinate))
                 }
+
+                guard !stationLines.isEmpty else { continue }
                 
                 let stopPoints = stationLines.map { sLine in
                     StopPoint(
@@ -3786,7 +4766,7 @@ class MapDataService: ObservableObject {
             let tramIndices: Set<String> = ["1", "4", "7", "8", "11", "13"]
             let metroRerIndices: Set<String> = ["15", "16", "17", "18", "E"]
 
-            if let projetsUrl = Bundle.main.url(forResource: "projets_lignes_idf", withExtension: "geojson") {
+            if let projetsUrl = projetsLignesURL ?? resourceURL(named: "projets_lignes_idf", withExtension: "geojson") {
                 do {
                     let data = try Data(contentsOf: projetsUrl)
                     let collection = try JSONDecoder().decode(ProjetIDFCollection.self, from: data)
@@ -3848,7 +4828,7 @@ class MapDataService: ObservableObject {
             }
 
             // Charger les arrêts des prolongements (Tramways, RER E Ouest) depuis projets_arrets_idf.geojson
-            if let arretsUrl = Bundle.main.url(forResource: "projets_arrets_idf", withExtension: "geojson") {
+            if let arretsUrl = projetsArretsURL ?? resourceURL(named: "projets_arrets_idf", withExtension: "geojson") {
                 struct ProjetArretProperties: Decodable {
                     let nom_arret: String?
                     let indice: String?
@@ -3911,7 +4891,7 @@ class MapDataService: ObservableObject {
             // Fallback pour ligne 15 Sud si projets_lignes_idf non disponible
             var fallbackLine15SudPolylines: [MKPolyline] = []
             if (gpePolylinesByLine["15"] ?? []).isEmpty,
-               let trace15SudUrl = Bundle.main.url(forResource: "ligne-15-sud-trace-et-localisation-des-gares", withExtension: "geojson") {
+               let trace15SudUrl = ligne15SudURL ?? resourceURL(named: "ligne-15-sud-trace-et-localisation-des-gares", withExtension: "geojson") {
                 if let traceData = try? Data(contentsOf: trace15SudUrl) {
                     struct TraceFeature: Codable {
                         struct Geometry: Codable {
@@ -3955,155 +4935,185 @@ class MapDataService: ObservableObject {
                 
                 guard !polylines.isEmpty else { continue }
                 
-                let color = gpeColorsByLine[lineName] ?? resolveLineColor(lineName, type: lineType)
+                let color = gpeColorsByLine[lineName] ?? colorResolver(lineName, lineType)
                 let isDashed = gpeIsDashedByLine[lineName] ?? true
                 
                 let line = LineTrace(
                     id: "GPE_\(lineName)",
                     name: lineName,
                     color: color,
-                    polylines: Self.stitchAndSmoothPolylines(polylines, isDashed: isDashed),
+                    polylines: stitchAndSmoothPolylines(polylines, isDashed: isDashed, transportType: lineType),
                     type: lineType,
                     isDashed: isDashed,
                     openingDate: gpeOpeningDateByLine[lineName]
                 )
                 newLines.append(line)
             }
-            
-            DispatchQueue.main.async {
+
+            return (parsedStations, newLines)
+        } catch {
+            print("❌ Erreur lors du chargement des données Grand Paris Express: \(error)")
+            return nil
+        }
+    }
+
+    nonisolated private static func mergeGPEAndEOLEStations(
+        _ parsedStations: [MapStation],
+        into baseStations: [MapStation]
+    ) -> [MapStation] {
+        var updated = baseStations
+
+        for newStat in parsedStations {
+            if let index = findGPEMergeTargetIndex(for: newStat, in: updated) {
+                let existing = updated[index]
+                let mergedLines = Array(Set(existing.lines + newStat.lines)).sorted(by: { $0.name < $1.name })
+                let mergedPlatforms = existing.platforms + newStat.platforms
+
+                updated[index] = MapStation(
+                    id: existing.id,
+                    name: existing.name,
+                    coordinate: existing.coordinate,
+                    platforms: mergedPlatforms,
+                    isHub: true,
+                    mainType: existing.mainType,
+                    lines: mergedLines,
+                    city: existing.city,
+                    prioritizedLine: existing.prioritizedLine,
+                    uicCode: existing.uicCode
+                )
+            } else {
+                updated.append(newStat)
+            }
+        }
+
+        // Ajouter la ligne RER E et son quai aux gares ferrées du prolongement Nanterre-la-Folie <-> Mantes-la-Jolie
+        let eoleWestStationNames: Set<String> = [
+            "houilles carrieres sur seine",
+            "poissy",
+            "villennes sur seine",
+            "vernouillet verneuil",
+            "les mureaux",
+            "aubergenville elisabethville",
+            "epone mezieres",
+            "mantes station",
+            "mantes la jolie"
+        ]
+        let rerELine = StationLine(name: "E", type: .rer)
+        for i in updated.indices {
+            let existing = updated[i]
+            guard existing.mainType != .tram else { continue }
+            let normName = normalizedRailStationName(existing.name)
+            guard eoleWestStationNames.contains(normName) else { continue }
+
+            let mergedLines: [StationLine]
+            if existing.lines.contains(rerELine) {
+                mergedLines = existing.lines
+            } else {
+                mergedLines = (existing.lines + [rerELine]).sorted(by: { $0.name < $1.name })
+            }
+
+            var mergedPlatforms = existing.platforms
+            if !mergedPlatforms.contains(where: { $0.type == .rer && $0.lineName.uppercased() == "E" }) {
+                mergedPlatforms.append(
+                    StopPoint(
+                        id: "\(existing.id)_EOLE_E",
+                        stopAreaId: existing.platforms.first?.stopAreaId ?? "",
+                        name: existing.name,
+                        coordinate: existing.coordinate,
+                        type: .rer,
+                        lineName: "E"
+                    )
+                )
+            }
+
+            updated[i] = MapStation(
+                id: existing.id,
+                name: existing.name,
+                coordinate: existing.coordinate,
+                platforms: mergedPlatforms,
+                isHub: true,
+                mainType: existing.mainType,
+                lines: mergedLines,
+                city: existing.city,
+                prioritizedLine: existing.prioritizedLine,
+                uicCode: existing.uicCode
+            )
+        }
+
+        return updated
+    }
+
+    /// Reconstruit le jeu de données ferré IDF complet (tracés décalés + stations fusionnées et snappées) sans dépendre de SwiftData.
+    nonisolated static func buildOfflineParisRailDatasetForAudit() -> (lines: [LineTrace], stations: [MapStation])? {
+        guard let groupedStops = parseGeneralStationsFromJSON() else { return nil }
+        let instance = MapDataService()
+        let baseTraces = instance.loadTracesCold()
+        let additionalTraces = instance.loadAdditionalTracesCold()
+        let (_, mergedBase) = buildMergedStations(from: groupedStops)
+
+        let gpeParsed = parseGPEStationsAndLines(colorResolver: { name, type in
+            resolveLineColor(name, type: type)
+        })
+        let allLines = baseTraces + additionalTraces + (gpeParsed?.lines ?? [])
+        let sortedLines = allLines.sorted { $0.type.priority < $1.type.priority }
+        let offsetLines = applyParallelCorridorOffsets(to: sortedLines)
+
+        let mergedWithGPE = mergeGPEAndEOLEStations(gpeParsed?.stations ?? [], into: mergedBase)
+        let lookup = loadPlatformCoordinatesLookup()
+        let snappedStations = snapStationsToPolylines(mergedWithGPE, lines: offsetLines, platformLookup: lookup)
+        return (offsetLines, snappedStations)
+    }
+
+    private func loadGrandParisExpressCold() {
+        let colorSnapshot = self.lineColorCache
+        let hardcoded = self.hardcodedColors
+        let currentAll = self.allStations
+        let currentUnmerged = self.unmergedStations
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let gpeResult = Self.parseGPEStationsAndLines(colorResolver: { name, _ in
+                if let cached = colorSnapshot[name] { return cached }
+                if let hex = hardcoded[name] ?? hardcoded[name.uppercased()] {
+                    return Color(hex: hex)
+                }
+                return .blue
+            })
+
+            guard let gpeResult else {
+                print("⚠️ point-de-localisation-des-gares-du-grand-paris-express.geojson non trouvé ou illisible dans le bundle")
+                await MainActor.run {
+                    guard let self else { return }
+                    Task {
+                        await self.precalculateOverlays(shouldPersistCache: true)
+                    }
+                }
+                return
+            }
+
+            let parsedStations = gpeResult.stations
+            let newLines = gpeResult.lines
+            let updatedAll = Self.mergeGPEAndEOLEStations(parsedStations, into: currentAll)
+            let updatedUnmerged = Self.mergeGPEAndEOLEStations(parsedStations, into: currentUnmerged)
+            let hubs = updatedAll.filter { $0.isHub }
+
+            await MainActor.run {
+                guard let self else { return }
                 self.lines.append(contentsOf: newLines)
                 for line in newLines {
                     self.lineColorCache[line.name] = line.color
                 }
-                
-                var updatedAll = self.allStations
-                var updatedUnmerged = self.unmergedStations
-                
-                for newStat in parsedStations {
-                    let newBase = self.getNormalizedBaseName(newStat.name)
-                    let newLoc = CLLocation(latitude: newStat.coordinate.latitude, longitude: newStat.coordinate.longitude)
-
-                    if let index = updatedAll.firstIndex(where: { existing in
-                        if existing.name.lowercased().trimmingCharacters(in: .whitespaces) == newStat.name.lowercased().trimmingCharacters(in: .whitespaces) {
-                            return true
-                        }
-                        guard self.getNormalizedBaseName(existing.name) == newBase else { return false }
-                        let existingLoc = CLLocation(latitude: existing.coordinate.latitude, longitude: existing.coordinate.longitude)
-                        return existingLoc.distance(from: newLoc) < 400.0
-                    }) {
-                        let existing = updatedAll[index]
-                        let mergedLines = Array(Set(existing.lines + newStat.lines)).sorted(by: { $0.name < $1.name })
-                        let mergedPlatforms = existing.platforms + newStat.platforms
-                        
-                        let mergedStation = MapStation(
-                            id: existing.id,
-                            name: existing.name,
-                            coordinate: existing.coordinate,
-                            platforms: mergedPlatforms,
-                            isHub: true,
-                            mainType: existing.mainType,
-                            lines: mergedLines,
-                            city: existing.city
-                        )
-                        updatedAll[index] = mergedStation
-                    } else {
-                        updatedAll.append(newStat)
-                    }
-                    
-                    if let index = updatedUnmerged.firstIndex(where: { existing in
-                        if existing.name.lowercased().trimmingCharacters(in: .whitespaces) == newStat.name.lowercased().trimmingCharacters(in: .whitespaces) {
-                            return true
-                        }
-                        guard self.getNormalizedBaseName(existing.name) == newBase else { return false }
-                        let existingLoc = CLLocation(latitude: existing.coordinate.latitude, longitude: existing.coordinate.longitude)
-                        return existingLoc.distance(from: newLoc) < 400.0
-                    }) {
-                        let existing = updatedUnmerged[index]
-                        let mergedLines = Array(Set(existing.lines + newStat.lines)).sorted(by: { $0.name < $1.name })
-                        let mergedPlatforms = existing.platforms + newStat.platforms
-                        
-                        let mergedStation = MapStation(
-                            id: existing.id,
-                            name: existing.name,
-                            coordinate: existing.coordinate,
-                            platforms: mergedPlatforms,
-                            isHub: true,
-                            mainType: existing.mainType,
-                            lines: mergedLines,
-                            city: existing.city
-                        )
-                        updatedUnmerged[index] = mergedStation
-                    } else {
-                        updatedUnmerged.append(newStat)
-                    }
-                }
-                
-                // Ajouter la ligne RER E aux gares du prolongement Nanterre-la-Folie <-> Mantes-la-Jolie
-                let eoleWestStationBaseNames: Set<String> = [
-                    "houilles carrieres sur seine",
-                    "poissy",
-                    "villennes sur seine",
-                    "vernouillet verneuil",
-                    "les mureaux",
-                    "aubergenville elisabethville",
-                    "epone mezieres",
-                    "mantes station",
-                    "mantes la jolie"
-                ]
-                let rerELine = StationLine(name: "E", type: .rer)
-                for i in updatedAll.indices {
-                    let base = self.getNormalizedBaseName(updatedAll[i].name)
-                    if eoleWestStationBaseNames.contains(base) && !updatedAll[i].lines.contains(rerELine) {
-                        let existing = updatedAll[i]
-                        let mergedLines = (existing.lines + [rerELine]).sorted(by: { $0.name < $1.name })
-                        updatedAll[i] = MapStation(
-                            id: existing.id,
-                            name: existing.name,
-                            coordinate: existing.coordinate,
-                            platforms: existing.platforms,
-                            isHub: true,
-                            mainType: existing.mainType,
-                            lines: mergedLines,
-                            city: existing.city
-                        )
-                    }
-                }
-                for i in updatedUnmerged.indices {
-                    let base = self.getNormalizedBaseName(updatedUnmerged[i].name)
-                    if eoleWestStationBaseNames.contains(base) && !updatedUnmerged[i].lines.contains(rerELine) {
-                        let existing = updatedUnmerged[i]
-                        let mergedLines = (existing.lines + [rerELine]).sorted(by: { $0.name < $1.name })
-                        updatedUnmerged[i] = MapStation(
-                            id: existing.id,
-                            name: existing.name,
-                            coordinate: existing.coordinate,
-                            platforms: existing.platforms,
-                            isHub: true,
-                            mainType: existing.mainType,
-                            lines: mergedLines,
-                            city: existing.city
-                        )
-                    }
-                }
-
                 self.allStations = updatedAll
                 self.unmergedStations = updatedUnmerged
                 self.visibleStations = updatedAll
-                self.majorHubs = updatedAll.filter { $0.isHub }
+                self.majorHubs = hubs
                 self.stationsRevision += 1
                 self.loadingProgress = 0.95
-                
+
                 print("🚇 [GPE] Chargement de \(parsedStations.count) gares et \(newLines.count) tracés du Grand Paris Express terminés.")
-                
+
                 Task {
                     await self.precalculateOverlays(shouldPersistCache: true)
                 }
-            }
-            
-        } catch {
-            print("❌ Erreur lors du chargement des données Grand Paris Express: \(error)")
-            Task {
-                await self.precalculateOverlays(shouldPersistCache: true)
             }
         }
     }
@@ -4165,7 +5175,10 @@ extension Color {
         let r = components.count > 0 ? components[0] : 0
         let g = components.count > 1 ? components[1] : 0
         let b = components.count > 2 ? components[2] : 0
-        return String(format: "%02X%02X%02X", Int(r * 255), Int(g * 255), Int(b * 255))
+        let ri = min(255, max(0, Int((r * 255.0).rounded())))
+        let gi = min(255, max(0, Int((g * 255.0).rounded())))
+        let bi = min(255, max(0, Int((b * 255.0).rounded())))
+        return String(format: "%02X%02X%02X", ri, gi, bi)
     }
 
     /// Convert "rgb(165,0,52)" to hex string "A50034"
@@ -4182,9 +5195,11 @@ extension Color {
 nonisolated struct ReferentielLignes: Decodable, Sendable {
     nonisolated struct Feature: Decodable, Sendable {
         nonisolated struct Properties: Decodable, Sendable {
+            let id_line: String?
             let shortname_line: String?
             let transportmode: String?
             let colourweb_hexa: String?
+            let operatorname: String?
         }
         let properties: Properties
     }

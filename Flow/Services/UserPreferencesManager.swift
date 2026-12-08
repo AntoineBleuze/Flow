@@ -206,7 +206,12 @@ final class UserPreferencesManager: ObservableObject {
         static let skipLoadingAnimation = "pref_skipLoadingAnimation"
         static let useLocalCSARouter = "pref_useLocalCSARouter"
         static let useFlowServer = "pref_useFlowServer"
+        static let simulateLiveTrains = "pref_simulateLiveTrains"
         static let handedness = "pref_handedness"
+        static let showLiveVehiclesOnMap = "pref_showLiveVehiclesOnMap"
+        static let showBusPolylinesOnMap = "pref_showBusPolylinesOnMap"
+        static let selectedCityId = "pref_selectedCityId"
+        static let autoDetectCity = "pref_autoDetectCity"
 
         static var allPrefixedKeys: [String] {
             [
@@ -223,7 +228,12 @@ final class UserPreferencesManager: ObservableObject {
                 skipLoadingAnimation,
                 useLocalCSARouter,
                 useFlowServer,
-                handedness
+                simulateLiveTrains,
+                handedness,
+                showLiveVehiclesOnMap,
+                showBusPolylinesOnMap,
+                selectedCityId,
+                autoDetectCity
             ]
         }
     }
@@ -330,10 +340,46 @@ final class UserPreferencesManager: ObservableObject {
         }
     }
 
+    @Published var simulateLiveTrains: Bool {
+        didSet {
+            guard !isBatchUpdating else { return }
+            defaults.set(simulateLiveTrains, forKey: Keys.simulateLiveTrains)
+            LiveVehiclePositionService.shared.resetServerLiveTrainsCache()
+        }
+    }
+
     @Published var handedness: HandednessMode {
         didSet {
             guard !isBatchUpdating else { return }
             defaults.set(handedness.rawValue, forKey: Keys.handedness)
+        }
+    }
+
+    @Published var showLiveVehiclesOnMap: Bool {
+        didSet {
+            guard !isBatchUpdating else { return }
+            defaults.set(showLiveVehiclesOnMap, forKey: Keys.showLiveVehiclesOnMap)
+        }
+    }
+
+    @Published var showBusPolylinesOnMap: Bool {
+        didSet {
+            guard !isBatchUpdating else { return }
+            defaults.set(showBusPolylinesOnMap, forKey: Keys.showBusPolylinesOnMap)
+        }
+    }
+
+    @Published var selectedCityId: FlowCityId {
+        didSet {
+            guard !isBatchUpdating else { return }
+            defaults.set(selectedCityId.rawValue, forKey: Keys.selectedCityId)
+        }
+    }
+
+    @Published var autoDetectCity: Bool {
+        didSet {
+            guard !isBatchUpdating else { return }
+            defaults.set(autoDetectCity, forKey: Keys.autoDetectCity)
         }
     }
 
@@ -382,8 +428,31 @@ final class UserPreferencesManager: ObservableObject {
             self.useFlowServer = true
         }
 
+        self.simulateLiveTrains = sharedDefaults.bool(forKey: Keys.simulateLiveTrains)
+
         let rawHandedness = sharedDefaults.string(forKey: Keys.handedness) ?? HandednessMode.right.rawValue
         self.handedness = HandednessMode(rawValue: rawHandedness) ?? .right
+
+        if sharedDefaults.object(forKey: Keys.showLiveVehiclesOnMap) != nil {
+            self.showLiveVehiclesOnMap = sharedDefaults.bool(forKey: Keys.showLiveVehiclesOnMap)
+        } else {
+            self.showLiveVehiclesOnMap = true
+        }
+
+        if sharedDefaults.object(forKey: Keys.showBusPolylinesOnMap) != nil {
+            self.showBusPolylinesOnMap = sharedDefaults.bool(forKey: Keys.showBusPolylinesOnMap)
+        } else {
+            self.showBusPolylinesOnMap = true
+        }
+
+        let rawCity = sharedDefaults.string(forKey: Keys.selectedCityId) ?? FlowCityId.paris.rawValue
+        self.selectedCityId = FlowCityId(rawValue: rawCity) ?? .paris
+
+        if sharedDefaults.object(forKey: Keys.autoDetectCity) != nil {
+            self.autoDetectCity = sharedDefaults.bool(forKey: Keys.autoDetectCity)
+        } else {
+            self.autoDetectCity = true
+        }
     }
 
     /// Initiales affichées dans l'avatar utilisateur (vide si aucun nom renseigné).
@@ -454,7 +523,12 @@ final class UserPreferencesManager: ObservableObject {
         skipLoadingAnimation = false
         useLocalCSARouter = true
         useFlowServer = true
+        simulateLiveTrains = false
         handedness = .right
+        showLiveVehiclesOnMap = true
+        showBusPolylinesOnMap = true
+        selectedCityId = .paris
+        autoDetectCity = true
         isBatchUpdating = false
 
         LocalCSARoutingService.shared.isEnabled = true

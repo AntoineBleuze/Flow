@@ -1,7 +1,7 @@
 import Foundation
 
 /// Erreurs de lecture/écriture des données horaires compactes CSA.
-enum CSADataLoaderError: Error, LocalizedError, Equatable {
+nonisolated enum CSADataLoaderError: Error, LocalizedError, Equatable {
     case resourceNotFound(String)
     case invalidMagic
     case unsupportedVersion(UInt32)
@@ -28,7 +28,7 @@ enum CSADataLoaderError: Error, LocalizedError, Equatable {
 }
 
 /// Chargeur haute performance pour le format binaire plat `FCSA` v1 et le JSON compact indexé par `Int32`.
-enum CSADataLoader {
+nonisolated enum CSADataLoader {
     static let formatMagic: [UInt8] = [0x46, 0x43, 0x53, 0x41] // "FCSA"
     static let formatVersion: UInt32 = 1
 
@@ -237,7 +237,7 @@ enum CSADataLoader {
 
     // MARK: - Décodage JSON Compact
 
-    private struct CompactJSONPayload: Decodable {
+    nonisolated private struct CompactJSONPayload: Decodable {
         let version: Int
         let lines: [CSALine]
         let stops: [Stop]
@@ -309,7 +309,7 @@ enum CSADataLoader {
 
 // MARK: - Curseur binaire sans allocation
 
-private struct BinaryCursor {
+nonisolated private struct BinaryCursor {
     let buffer: UnsafeRawBufferPointer
     var offset: Int = 0
 

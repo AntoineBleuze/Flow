@@ -1,7 +1,7 @@
 import Foundation
 
 /// Modèle interne de décodage pour les pondérations d'affluence
-private struct AffluenceWeightsData: Codable {
+private nonisolated struct AffluenceWeightsData: Codable, Sendable {
     let version: String?
     let description: String?
     let surface_lines: [String: Int]
@@ -12,8 +12,16 @@ private struct AffluenceWeightsData: Codable {
 /// Service d'estimation d'affluence pour le réseau Île-de-France Mobilités
 /// Exploite les données de validations Open Data (lignes ferrées et surface/tram/bus),
 /// les courbes horaires types et le sens pendulaire domicile-travail.
-final class CrowdAffluenceService: @unchecked Sendable {
+nonisolated final class CrowdAffluenceService: @unchecked Sendable {
     static let shared = CrowdAffluenceService()
+
+    private static let parisCalendar: Calendar = {
+        var cal = Calendar(identifier: .gregorian)
+        if let tz = TimeZone(identifier: "Europe/Paris") {
+            cal.timeZone = tz
+        }
+        return cal
+    }()
 
     private let lock = NSLock()
     private var isLoaded = false
@@ -37,8 +45,12 @@ final class CrowdAffluenceService: @unchecked Sendable {
         "saint-denis", "bobigny", "villejuif", "cretéil", "créteil", "boulogne"
     ]
 
-    private init() {
-        loadData()
+    private init() {}
+
+    func preloadAsync() {
+        Task.detached(priority: .utility) {
+            self.loadData()
+        }
     }
 
     // MARK: - Chargement des données de référence
@@ -167,6 +179,7 @@ final class CrowdAffluenceService: @unchecked Sendable {
         stationName: String?,
         date: Date
     ) -> EstimatedAffluence {
+        loadData()
         // 1. Score de base selon la ligne et le mode
         let (baseScore, volumeTier) = computeBaseLineScore(lineCode: lineCode, transportType: transportType)
 
@@ -297,12 +310,7 @@ final class CrowdAffluenceService: @unchecked Sendable {
     }
 
     private func computeTimeFactor(for date: Date) -> (multiplier: Double, label: String) {
-        var calendar = Calendar(identifier: .gregorian)
-        if let tz = TimeZone(identifier: "Europe/Paris") {
-            calendar.timeZone = tz
-        }
-
-        let comps = calendar.dateComponents([.weekday, .hour, .minute], from: date)
+        let comps = Self.parisCalendar.dateComponents([.weekday, .hour, .minute], from: date)
         let weekday = comps.weekday ?? 2 // 1 = Dimanche, 2 = Lundi... 7 = Samedi
         let hour = comps.hour ?? 12
         let minute = comps.minute ?? 0
@@ -350,11 +358,7 @@ final class CrowdAffluenceService: @unchecked Sendable {
             return (1.0, "")
         }
 
-        var calendar = Calendar(identifier: .gregorian)
-        if let tz = TimeZone(identifier: "Europe/Paris") {
-            calendar.timeZone = tz
-        }
-        let comps = calendar.dateComponents([.weekday, .hour, .minute], from: date)
+        let comps = Self.parisCalendar.dateComponents([.weekday, .hour, .minute], from: date)
         let weekday = comps.weekday ?? 2
         let hour = comps.hour ?? 12
         let minute = comps.minute ?? 0

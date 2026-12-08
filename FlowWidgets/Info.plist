@@ -2,6 +2,15 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>UIAppFonts</key>
+	<array>
+		<string>IDFVoyageur-Regular.otf</string>
+		<string>IDFVoyageur-Medium.otf</string>
+		<string>IDFVoyageur-Bold.otf</string>
+		<string>GrandParis-Regular.otf</string>
+		<string>GrandParis-Medium.otf</string>
+		<string>GrandParis-Bold.otf</string>
+	</array>
 	<key>NSExtension</key>
 	<dict>
 		<key>NSExtensionPointIdentifier</key>

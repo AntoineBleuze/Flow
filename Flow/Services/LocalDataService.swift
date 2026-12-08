@@ -5,7 +5,7 @@ import SwiftUI
 
 /// Represents either a list of stations or a list of branches in directional fields.
 /// Some lines (RER C, D, E) use branch objects {id, stations} in fields like `sud` or `est`.
-enum StationsOrBranches: Codable {
+nonisolated enum StationsOrBranches: Codable, Sendable {
     case stations([LocalStation])
     case branches([LocalBranch])
     
@@ -47,7 +47,7 @@ enum StationsOrBranches: Codable {
     }
 }
 
-struct LocalLineData: Codable {
+nonisolated struct LocalLineData: Codable, Sendable {
     let id: String
     let type: String
     let couleur: String
@@ -420,7 +420,7 @@ struct LocalLineData: Codable {
     }
 }
 
-struct LocalBranch: Codable {
+nonisolated struct LocalBranch: Codable, Sendable {
     let id: String
     let stations: [LocalStation]
     let junction: String?
@@ -428,7 +428,7 @@ struct LocalBranch: Codable {
     let row: Int?
 }
 
-struct LocalStation: Codable, Identifiable {
+nonisolated struct LocalStation: Codable, Identifiable, Sendable {
     var id: String { nom }
     let nom: String
     let correspondances: [String]
@@ -454,7 +454,7 @@ struct LocalStation: Codable, Identifiable {
     }
 }
 
-struct LocalNetworkData: Codable {
+nonisolated struct LocalNetworkData: Codable, Sendable {
     let reseau: String
     let version: String
     let description: String?
@@ -463,7 +463,7 @@ struct LocalNetworkData: Codable {
 
 // MARK: - Service
 
-class LocalDataService {
+nonisolated class LocalDataService: @unchecked Sendable {
     static let shared = LocalDataService()
     
     private(set) var networkData: LocalNetworkData?

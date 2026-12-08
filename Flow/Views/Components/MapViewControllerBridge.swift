@@ -78,6 +78,9 @@ struct MapViewControllerBridge: UIViewRepresentable {
     @Environment(\.horizontalSizeClass) var horizontalSizeClass
     @ObservedObject var locationManager = LocationManager.shared
     @ObservedObject var navigationManager = NavigationManager.shared
+    @ObservedObject var preferences = UserPreferencesManager.shared
+    @ObservedObject var navCoordinator = NavigationCoordinator.shared
+    @ObservedObject var trafficService = TrafficService.shared
     var journey: Journey?  // Optional journey to display
     var focusedLinePreview: FocusedLinePreview? = nil  // Optional full line + stops preview
     var focusedSectionId: String? = nil  // Optional section to focus on
@@ -142,10 +145,49 @@ struct MapViewControllerBridge: UIViewRepresentable {
 
         #if canImport(UIKit)
         // Ajouter un geste pour détecter le déplacement manuel de l'utilisateur
-        let panGesture = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePanGesture(_:)))
-        panGesture.delegate = context.coordinator
-        mapView.addGestureRecognizer(panGesture)
+        if !(mapView.gestureRecognizers?.contains(where: { $0.name == "flowPanGesture" }) ?? false) {
+            let panGesture = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePanGesture(_:)))
+            panGesture.name = "flowPanGesture"
+            panGesture.delegate = context.coordinator
+            mapView.addGestureRecognizer(panGesture)
+        }
+        if useMainMap && showAnnotations,
+           !(mapView.gestureRecognizers?.contains(where: { $0.name == "flowLiveVehicleTap" }) ?? false) {
+            let tapGesture = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleLiveVehicleTap(_:)))
+            tapGesture.name = "flowLiveVehicleTap"
+            tapGesture.cancelsTouchesInView = false
+            tapGesture.delegate = context.coordinator
+            mapView.addGestureRecognizer(tapGesture)
+        }
+        #else
+        if useMainMap && showAnnotations,
+           !(mapView.gestureRecognizers.contains(where: { $0 is NSClickGestureRecognizer && $0.target === context.coordinator })) {
+            let clickGesture = NSClickGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleLiveVehicleClick(_:)))
+            mapView.addGestureRecognizer(clickGesture)
+        }
         #endif
+
+        if useMainMap && showAnnotations {
+            let overlayView: LiveVehicleOverlayView
+            if let existing = mapView.subviews.compactMap({ $0 as? LiveVehicleOverlayView }).first {
+                overlayView = existing
+            } else {
+                let created = LiveVehicleOverlayView(frame: mapView.bounds)
+                #if canImport(UIKit)
+                created.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+                #else
+                created.autoresizingMask = [.width, .height]
+                #endif
+                mapView.addSubview(created)
+                overlayView = created
+            }
+            overlayView.mapView = mapView
+            overlayView.onFollowedVehicleUpdated = { [weak mapView, weak coordinator = context.coordinator] vehicle in
+                guard let mapView, let coordinator else { return }
+                coordinator.handleFollowedVehicleUpdate(vehicle, on: mapView)
+            }
+            context.coordinator.liveVehicleOverlayView = overlayView
+        }
 
         return mapView
     }
@@ -185,7 +227,7 @@ struct MapViewControllerBridge: UIViewRepresentable {
         case .foldedSingleScreen:
             if horizontalSizeClass == .compact {
                 return UIEdgeInsets(top: 0, left: 0, bottom: compactBottomMargin(for: mapView), right: 0)
-            } else if UIDevice.current.userInterfaceIdiom == .pad && selectedStation != nil {
+            } else if UIDevice.current.userInterfaceIdiom == .pad && (selectedStation != nil || navCoordinator.selectedLiveVehicle != nil) {
                 return UIEdgeInsets(top: 0, left: 396, bottom: 0, right: 0)
             }
             return .zero
@@ -258,6 +300,16 @@ struct MapViewControllerBridge: UIViewRepresentable {
         let viewportMarginChanged = leadingInsetChanged && mapView.bounds.width > 0
         #endif
 
+        // Handle City Switch Camera
+        if context.coordinator.lastCityCameraTrigger != navCoordinator.cityCameraTrigger {
+            context.coordinator.lastCityCameraTrigger = navCoordinator.cityCameraTrigger
+            if let region = navCoordinator.cityCameraTarget {
+                context.coordinator.hasInstalledStandardOverlays = false
+                context.coordinator.lastSelectedStationId = nil
+                mapView.setRegion(region, animated: true)
+            }
+        }
+
         // Handle Recenter Trigger (forced recenter)
         if context.coordinator.lastRecenterTrigger != recenterTrigger {
             context.coordinator.lastRecenterTrigger = recenterTrigger
@@ -303,6 +355,7 @@ struct MapViewControllerBridge: UIViewRepresentable {
         // If showAnnotations is false, clear everything and skip updates (background mode)
         if !showAnnotations {
             context.coordinator.hasInstalledStandardOverlays = false
+            context.coordinator.liveVehicleOverlayView?.isLiveEnabled = false
             mapView.removeOverlays(mapView.overlays)
             mapView.removeAnnotations(mapView.annotations.filter { !($0 is MKUserLocation || $0 is SimulatedUserAnnotation) })
             return
@@ -472,9 +525,18 @@ struct MapViewControllerBridge: UIViewRepresentable {
             }
         }
 
+        // Handle Station Platform Plan & Track Highlighting
+        let shouldZoomPlatform = context.coordinator.lastPlatformCameraTrigger != navCoordinator.platformCameraTrigger
+        context.coordinator.lastPlatformCameraTrigger = navCoordinator.platformCameraTrigger
+        context.coordinator.syncStationPlatforms(
+            navCoordinator.highlightedStationPlatform,
+            on: mapView,
+            zoomToPlatform: shouldZoomPlatform
+        )
+
         // 3D Camera Pitch implementation for selected station
         if let station = selectedStation, isValidCoordinate(station.coordinate) {
-            if journey == nil && focusedLinePreview == nil {
+            if journey == nil && focusedLinePreview == nil && !shouldZoomPlatform && navCoordinator.highlightedStationPlatform == nil {
                 let isNewStation = context.coordinator.lastSelectedStationId != station.id
                 if isNewStation || viewportMarginChanged {
                     context.coordinator.lastSelectedStationId = station.id
@@ -499,13 +561,18 @@ struct MapViewControllerBridge: UIViewRepresentable {
                         }
                         #endif
                     }
-                    let distance = isNewStation ? 1200 : max(600, mapView.camera.centerCoordinateDistance)
-                    let pitch = isNewStation ? 45 : mapView.camera.pitch
+                    let overview = Coordinator.stationOverviewCameraTarget(
+                        for: station,
+                        activeCategories: data.activeCategories,
+                        favoriteStationIds: FavoritesService.shared.favoriteStationIds
+                    )
+                    let distance = isNewStation ? overview.distance : max(600, mapView.camera.centerCoordinateDistance)
+                    let pitch = isNewStation ? 25 : mapView.camera.pitch
                     let heading = mapView.camera.heading
                     #if canImport(UIKit)
-                    let targetCoord = station.coordinate
+                    let targetCoord = overview.center
                     #else
-                    let targetCoord = macAdjustedCenterCoordinate(for: station.coordinate, distance: distance, heading: heading, in: mapView)
+                    let targetCoord = macAdjustedCenterCoordinate(for: overview.center, distance: distance, heading: heading, in: mapView)
                     #endif
                     let applyCamera = {
                         let camera = MKMapCamera(lookingAtCenter: targetCoord, fromDistance: distance, pitch: pitch, heading: heading)
@@ -515,6 +582,10 @@ struct MapViewControllerBridge: UIViewRepresentable {
                         DispatchQueue.main.async(execute: applyCamera)
                     } else {
                         applyCamera()
+                    }
+                    if isNewStation {
+                        context.coordinator.lastSelectedStationCoordinate = overview.center
+                        context.coordinator.updateAnnotations(in: mapView.region, for: mapView)
                     }
                 }
             }
@@ -526,6 +597,7 @@ struct MapViewControllerBridge: UIViewRepresentable {
                 context.coordinator.syncExplorationExits(for: nil, on: mapView)
 
                 if journey == nil && focusedLinePreview == nil {
+                    context.coordinator.updateAnnotations(in: mapView.region, for: mapView)
                     if let lastCoord = lastCoord, isValidCoordinate(lastCoord) {
                         #if canImport(UIKit)
                         let resetCoord = lastCoord
@@ -586,7 +658,7 @@ struct MapViewControllerBridge: UIViewRepresentable {
         let stationsChanged = context.coordinator.lastStationsRevision != data.stationsRevision
         let categoriesChanged = context.coordinator.lastActiveCategories != data.activeCategories
         if categoriesChanged || stationsChanged {
-            if stationsChanged {
+            if stationsChanged || categoriesChanged {
                 let existingStationAnnos = mapView.annotations.filter { $0 is StationAnnotation }
                 if !existingStationAnnos.isEmpty {
                     mapView.removeAnnotations(existingStationAnnos)
@@ -595,6 +667,53 @@ struct MapViewControllerBridge: UIViewRepresentable {
             context.coordinator.lastStationsRevision = data.stationsRevision
             context.coordinator.lastActiveCategories = data.activeCategories
             context.coordinator.updateAnnotations(in: mapView.region, for: mapView)
+        }
+
+        // Rafraîchir les annotations quand le référentiel de couleurs de bus termine son chargement
+        if context.coordinator.lastColorsRevision != data.colorsRevision {
+            context.coordinator.lastColorsRevision = data.colorsRevision
+            for annotation in mapView.annotations where annotation is StationAnnotation {
+                if let view = mapView.view(for: annotation) as? StationSwiftUIAnnotationView {
+                    view.refreshAppearance()
+                }
+            }
+        }
+
+        // Synchroniser la couche de blobs temps réel avec les filtres, favoris et véhicule sélectionné
+        if useMainMap {
+            LiveVehiclePositionService.shared.syncTrafficStatuses(from: trafficService.lines)
+            if let liveOverlay = context.coordinator.liveVehicleOverlayView {
+                liveOverlay.activeCategories = data.activeCategories
+                liveOverlay.favoriteLines = FavoritesService.shared.favoriteLinesList
+                liveOverlay.focusedLinePreview = focusedLinePreview
+                liveOverlay.activeJourney = journey
+                liveOverlay.selectedVehicleId = navCoordinator.selectedLiveVehicle?.id
+                liveOverlay.isLiveEnabled = preferences.showLiveVehiclesOnMap
+            }
+            context.coordinator.syncSelectedVehicleHighlight(
+                navCoordinator.selectedLiveVehicle,
+                isShowingJourneyOrLine: journey != nil || focusedLinePreview != nil,
+                on: mapView
+            )
+            if let selectedVehicle = navCoordinator.selectedLiveVehicle,
+               context.coordinator.lastZoomedLiveVehicleId != selectedVehicle.id {
+                context.coordinator.lastZoomedLiveVehicleId = selectedVehicle.id
+                let distance = min(max(1200.0, mapView.camera.centerCoordinateDistance), 6500.0)
+                #if canImport(UIKit)
+                let targetCoord = selectedVehicle.coordinate
+                #else
+                let targetCoord = macAdjustedCenterCoordinate(for: selectedVehicle.coordinate, distance: distance, heading: mapView.camera.heading, in: mapView)
+                #endif
+                let camera = MKMapCamera(
+                    lookingAtCenter: targetCoord,
+                    fromDistance: distance,
+                    pitch: mapView.camera.pitch,
+                    heading: mapView.camera.heading
+                )
+                mapView.setCamera(camera, animated: true)
+            } else if navCoordinator.selectedLiveVehicle == nil {
+                context.coordinator.lastZoomedLiveVehicleId = nil
+            }
         }
     }
 
@@ -667,10 +786,17 @@ struct MapViewControllerBridge: UIViewRepresentable {
                 }
             }
 
+            var sectionFinalCoordinates: [CLLocationCoordinate2D] = []
             if !routeCoordinates.isEmpty {
                 let finalCoordinates = usedTransitTrace
-                    ? routeCoordinates
+                    ? MapDataService.gaussianSmoothArcLength(
+                        routeCoordinates,
+                        sigmaMeters: 70.0,
+                        stepMeters: 12.0,
+                        simplifyToleranceMeters: 0.25
+                    )
                     : MapDataService.smoothCoordinates(routeCoordinates, passes: 3, maxCornerOffsetMeters: 28.0)
+                sectionFinalCoordinates = finalCoordinates
                 let cleanLineName = (display.code ?? display.label ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 let status = TrafficService.shared.lines.first(where: {
                     $0.lineId.lowercased() == cleanLineName.lowercased()
@@ -700,10 +826,18 @@ struct MapViewControllerBridge: UIViewRepresentable {
                 allCoordinates.append(contentsOf: finalCoordinates)
             }
 
-            // Add start/end markers for sections
+            // Add start/end markers for sections, aligned to the drawn section polyline endpoints
             let currentZoomLevel = StationMapZoomLevel.from(latitudeDelta: mapView.region.span.latitudeDelta)
             let sectionTransportType = section.display_informations?.transportType ?? .metro
-            if let fromPlace = section.from, let fromCoord = fromPlace.coordinate, isValidCoordinate(fromCoord) {
+            if let fromPlace = section.from, let rawFromCoord = fromPlace.coordinate, isValidCoordinate(rawFromCoord) {
+                let fromCoord: CLLocationCoordinate2D
+                if let firstPt = sectionFinalCoordinates.first,
+                   CLLocation(latitude: rawFromCoord.latitude, longitude: rawFromCoord.longitude)
+                    .distance(from: CLLocation(latitude: firstPt.latitude, longitude: firstPt.longitude)) <= 300.0 {
+                    fromCoord = firstPt
+                } else {
+                    fromCoord = rawFromCoord
+                }
                 let annotation = StationAnnotation(
                     station: MapStation(
                         id: fromPlace.id ?? UUID().uuidString, name: fromPlace.name ?? "",
@@ -734,7 +868,15 @@ struct MapViewControllerBridge: UIViewRepresentable {
                 }
             }
             
-            if let toPlace = section.to, let toCoord = toPlace.coordinate, isValidCoordinate(toCoord) {
+            if let toPlace = section.to, let rawToCoord = toPlace.coordinate, isValidCoordinate(rawToCoord) {
+                let toCoord: CLLocationCoordinate2D
+                if let lastPt = sectionFinalCoordinates.last,
+                   CLLocation(latitude: rawToCoord.latitude, longitude: rawToCoord.longitude)
+                    .distance(from: CLLocation(latitude: lastPt.latitude, longitude: lastPt.longitude)) <= 300.0 {
+                    toCoord = lastPt
+                } else {
+                    toCoord = rawToCoord
+                }
                 let annotation = StationAnnotation(
                     station: MapStation(
                         id: toPlace.id ?? UUID().uuidString, name: toPlace.name ?? "",
@@ -842,9 +984,10 @@ struct MapViewControllerBridge: UIViewRepresentable {
 
         let focusedLine = StationLine(name: preview.lineName, type: preview.type)
         let stopAnnotations = preview.stops.map { stop in
-            StationAnnotation(
+            let coord = Coordinator.snappedLineCoordinate(for: stop, line: focusedLine)
+            return StationAnnotation(
                 station: stop,
-                coordinate: stop.coordinate,
+                coordinate: coord,
                 focusedLine: focusedLine,
                 showStationName: true,
                 zoomLevel: .medium,
@@ -972,8 +1115,12 @@ struct MapViewControllerBridge: UIViewRepresentable {
                 }
             }
         }
-        for stop in preview.stops where isValidCoordinate(stop.coordinate) {
-            allCoordinates.append(stop.coordinate)
+        let focusedLine = StationLine(name: preview.lineName, type: preview.type)
+        for stop in preview.stops {
+            let stopCoord = Coordinator.snappedLineCoordinate(for: stop, line: focusedLine)
+            if isValidCoordinate(stopCoord) {
+                allCoordinates.append(stopCoord)
+            }
         }
 
         guard !allCoordinates.isEmpty else { return }
@@ -1058,28 +1205,41 @@ struct MapViewControllerBridge: UIViewRepresentable {
         let currentFavorites = FavoritesService.shared.favoriteLinesList
         let currentFavCount = currentFavorites.count
 
+        let showBusPolylines = preferences.showBusPolylinesOnMap
         if coordinator.hasInstalledStandardOverlays
             && coordinator.lastCachedOverlaysCount == data.cachedOverlays.count
+            && coordinator.lastOverlaysRevision == data.overlaysRevision
             && coordinator.lastOverlayCategories == data.activeCategories
             && coordinator.lastOverlayFavoritesCount == currentFavCount
             && coordinator.lastOverlayFavorites == currentFavorites
         {
+            if coordinator.lastShowBusPolylines != showBusPolylines {
+                coordinator.lastShowBusPolylines = showBusPolylines
+                coordinator.updateBusOverlays(in: mapView.region, for: mapView)
+            }
             return
         }
+        coordinator.lastShowBusPolylines = showBusPolylines
 
         if !data.cachedOverlays.isEmpty {
             let activeOverlays = data.cachedOverlays.filter { overlay in
                 isLineEnabledOrFavorite(overlay.lineName, type: overlay.type)
             }
-            if !mapView.overlays.isEmpty {
-                mapView.removeOverlays(mapView.overlays)
+            let toRemove = mapView.overlays.filter { !($0 is StationPlatformPolygon || $0 is StationPlatformPolyline) }
+            if !toRemove.isEmpty {
+                mapView.removeOverlays(toRemove)
+                coordinator.installedBusOverlays.removeAll()
+                coordinator.installedBusLineKeys.removeAll()
+                coordinator.installedBusSpacingBucket = -1
             }
             mapView.addOverlays(activeOverlays, level: .aboveRoads)
             coordinator.lastCachedOverlaysCount = data.cachedOverlays.count
+            coordinator.lastOverlaysRevision = data.overlaysRevision
             coordinator.lastOverlayCategories = data.activeCategories
             coordinator.lastOverlayFavoritesCount = currentFavCount
             coordinator.lastOverlayFavorites = currentFavorites
             coordinator.hasInstalledStandardOverlays = true
+            coordinator.updateBusOverlays(in: mapView.region, for: mapView)
             return
         }
 
@@ -1096,6 +1256,9 @@ struct MapViewControllerBridge: UIViewRepresentable {
         
         if currentOverlaysCount != expectedOverlayCount {
             mapView.removeOverlays(mapView.overlays)
+            coordinator.installedBusOverlays.removeAll()
+            coordinator.installedBusLineKeys.removeAll()
+            coordinator.installedBusSpacingBucket = -1
 
             var casingOverlays: [ColoredPolyline] = []
             var fillOverlays: [ColoredPolyline] = []
@@ -1136,10 +1299,12 @@ struct MapViewControllerBridge: UIViewRepresentable {
 
         if !data.lines.isEmpty {
             coordinator.lastCachedOverlaysCount = 0
+            coordinator.lastOverlaysRevision = -1
             coordinator.lastOverlayCategories = data.activeCategories
             coordinator.lastOverlayFavoritesCount = currentFavCount
             coordinator.lastOverlayFavorites = currentFavorites
             coordinator.hasInstalledStandardOverlays = true
+            coordinator.updateBusOverlays(in: mapView.region, for: mapView)
         }
     }
 
@@ -1272,11 +1437,19 @@ struct MapViewControllerBridge: UIViewRepresentable {
         var lastRecenterTrigger = false
         var lastSimulatedTrackingMode: MKUserTrackingMode = .none
         var lastStationsRevision: Int = -1
+        var lastColorsRevision: Int = -1
         var lastOverlayCategories: Set<String> = []
         var lastOverlayFavoritesCount: Int = -1
         var lastOverlayFavorites: Set<String> = []
         var lastCachedOverlaysCount: Int = -1
+        var lastOverlaysRevision: Int = -1
         var hasInstalledStandardOverlays: Bool = false
+        var lastShowBusPolylines: Bool? = nil
+        static let busPolylineMaxLatitudeDelta: CLLocationDegrees = 0.014
+        var installedBusOverlays: [ColoredPolyline] = []
+        var installedBusLineKeys: Set<String> = []
+        var installedBusSpacingBucket: Int = -1
+        var busOverlayTask: Task<Void, Never>?
         var lastBottomMargin: CGFloat = 0
         var lastLeadingInset: CGFloat = 0
         var isProgrammaticTrackingUpdate: Bool = false
@@ -1284,6 +1457,13 @@ struct MapViewControllerBridge: UIViewRepresentable {
         var lastNavJourneyId: String?
         var navStartUserLocation: CLLocationCoordinate2D?
         var userPannedDuringNavigation: Bool = false
+        weak var liveVehicleOverlayView: LiveVehicleOverlayView?
+        var lastZoomedLiveVehicleId: String?
+        var lastCityCameraTrigger: Int = 0
+        var lastPlatformCameraTrigger: Int = 0
+        var lastPlatformKey: String = ""
+        var installedPlatformOverlays: [MKOverlay] = []
+        var installedPlatformAnnotations: [StationPlatformBadgeAnnotation] = []
 
         init(_ parent: MapViewControllerBridge) {
             self.parent = parent
@@ -1373,6 +1553,23 @@ struct MapViewControllerBridge: UIViewRepresentable {
                 return arrowView
             }
 
+            if let platformAnno = annotation as? StationPlatformBadgeAnnotation {
+                #if canImport(UIKit)
+                let reuseId = "stationPlatformBadge"
+                let view = (mapView.dequeueReusableAnnotationView(withIdentifier: reuseId) as? StationPlatformBadgeAnnotationView)
+                    ?? StationPlatformBadgeAnnotationView(annotation: platformAnno, reuseIdentifier: reuseId)
+                view.configure(with: platformAnno)
+                return view
+                #else
+                let reuseId = "stationPlatformBadgeMac"
+                let marker = (mapView.dequeueReusableAnnotationView(withIdentifier: reuseId) as? MKMarkerAnnotationView)
+                    ?? MKMarkerAnnotationView(annotation: platformAnno, reuseIdentifier: reuseId)
+                marker.glyphText = platformAnno.labelText
+                marker.markerTintColor = platformAnno.isHighlighted ? .systemBlue : .systemGray
+                return marker
+                #endif
+            }
+
             if annotation is StationAnnotation {
                 let view = mapView.dequeueReusableAnnotationView(
                     withIdentifier: MKMapViewDefaultAnnotationViewReuseIdentifier, for: annotation)
@@ -1418,22 +1615,57 @@ struct MapViewControllerBridge: UIViewRepresentable {
         }
 
         func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
+            if let platformPoly = overlay as? StationPlatformPolygon {
+                let renderer = MKPolygonRenderer(polygon: platformPoly)
+                if platformPoly.isHighlighted {
+                    renderer.fillColor = UIColor.systemBlue.withAlphaComponent(0.45)
+                    renderer.strokeColor = UIColor.systemBlue
+                    renderer.lineWidth = 3.0
+                } else {
+                    renderer.fillColor = UIColor.systemTeal.withAlphaComponent(0.18)
+                    renderer.strokeColor = UIColor.systemTeal.withAlphaComponent(0.55)
+                    renderer.lineWidth = 1.2
+                }
+                return renderer
+            }
+
+            if let platformLine = overlay as? StationPlatformPolyline {
+                let renderer = MKPolylineRenderer(polyline: platformLine)
+                if platformLine.isHighlighted {
+                    renderer.strokeColor = UIColor.systemBlue
+                    renderer.lineWidth = 6.0
+                } else {
+                    renderer.strokeColor = UIColor.systemTeal.withAlphaComponent(0.55)
+                    renderer.lineWidth = 2.5
+                }
+                renderer.lineCap = .round
+                return renderer
+            }
+
             if let coloredPolyline = overlay as? ColoredPolyline {
                 let renderer = BorderedPolylineRenderer(polyline: coloredPolyline)
                 renderer.lineJoin = .round
                 renderer.lineCap = .round
                 renderer.alpha = 1.0
 
-                if coloredPolyline.isCasing {
+                if coloredPolyline.type == .bus {
+                    if coloredPolyline.isCasing {
+                        renderer.strokeColor = UIColor.black.withAlphaComponent(0.12)
+                        renderer.lineWidth = 2.4
+                    } else {
+                        renderer.strokeColor = coloredPolyline.color.withAlphaComponent(0.92)
+                        renderer.lineWidth = 2.0
+                    }
+                } else if coloredPolyline.isCasing {
                     renderer.strokeColor = UIColor.black.withAlphaComponent(0.22)
-                    renderer.lineWidth = 4.8
+                    renderer.lineWidth = 5.8
                 } else {
                     renderer.strokeColor = coloredPolyline.color
                     if coloredPolyline.isDashed || ["15", "16", "17", "18"].contains(coloredPolyline.lineName) {
                         renderer.lineDashPattern = [8, 6] as [NSNumber]
-                        renderer.lineWidth = 2.8
+                        renderer.lineWidth = 3.4
                     } else {
-                        renderer.lineWidth = 3.6
+                        renderer.lineWidth = 4.4
                     }
                 }
 
@@ -1473,6 +1705,9 @@ struct MapViewControllerBridge: UIViewRepresentable {
                 }
 
                 if parent.selectedStation != nil, let lastTime = lastSelectionTime, Date().timeIntervalSince(lastTime) < 0.8 {
+                    if stationAnnotation.isUnifiedHub {
+                        return
+                    }
                     mapView.selectAnnotation(stationAnnotation, animated: false)
                     return
                 }
@@ -1503,6 +1738,7 @@ struct MapViewControllerBridge: UIViewRepresentable {
 
         func mapViewDidChangeVisibleRegion(_ mapView: MKMapView) {
             guard parent.useMainMap else { return }
+            liveVehicleOverlayView?.reprojectDuringCameraMove()
             let heading = mapView.camera.heading
             let currentHeading = NavigationCoordinator.shared.mapHeading
             let wasRotated = isHeadingRotated(currentHeading)
@@ -1535,6 +1771,7 @@ struct MapViewControllerBridge: UIViewRepresentable {
                 }
             }
             updateAnnotations(in: mapView.region, for: mapView)
+            updateBusOverlays(in: mapView.region, for: mapView)
         }
 
 
@@ -1551,10 +1788,21 @@ struct MapViewControllerBridge: UIViewRepresentable {
 
         nonisolated private static func normalizeLineKey(_ name: String, type: TransportType) -> String {
             let upper = name.uppercased().trimmingCharacters(in: .whitespacesAndNewlines)
+            if type == .metro {
+                if upper == "3B" { return "3BIS" }
+                if upper == "7B" { return "7BIS" }
+            }
             if type == .tram && upper.hasPrefix("T") && upper.count > 1 {
                 return String(upper.dropFirst())
             }
             return upper
+        }
+
+        nonisolated private static func approxMetersDistance(_ a: CLLocationCoordinate2D, _ b: CLLocationCoordinate2D) -> Double {
+            let latMid = (a.latitude + b.latitude) * 0.5 * .pi / 180.0
+            let dx = (b.longitude - a.longitude) * cos(latMid) * 111_319.5
+            let dy = (b.latitude - a.latitude) * 111_319.5
+            return hypot(dx, dy)
         }
 
         nonisolated private static func activeNonBusLines(
@@ -1581,7 +1829,7 @@ struct MapViewControllerBridge: UIViewRepresentable {
             }
         }
 
-        nonisolated private static func snappedLineCoordinate(
+        nonisolated static func snappedLineCoordinate(
             for station: MapStation,
             line: StationLine
         ) -> CLLocationCoordinate2D {
@@ -1595,29 +1843,41 @@ struct MapViewControllerBridge: UIViewRepresentable {
             return CLLocationCoordinate2D(latitude: avgLat, longitude: avgLon)
         }
 
+        nonisolated private static func anchorCoordinateOnPolyline(
+            for entries: [(line: StationLine, coord: CLLocationCoordinate2D)]
+        ) -> CLLocationCoordinate2D {
+            let avgLat = entries.reduce(0.0) { $0 + $1.coord.latitude } / Double(entries.count)
+            let avgLon = entries.reduce(0.0) { $0 + $1.coord.longitude } / Double(entries.count)
+            let centroid = CLLocationCoordinate2D(latitude: avgLat, longitude: avgLon)
+
+            let excludedShuttleNames: Set<String> = ["ORLYVAL", "CDGVAL", "FUNI"]
+            let railEntries = entries.filter {
+                ($0.line.type == .metro || $0.line.type == .rer)
+                    && !excludedShuttleNames.contains($0.line.name.uppercased())
+            }
+            let pool = railEntries.isEmpty ? entries : railEntries
+            return pool.min { approxMetersDistance($0.coord, centroid) < approxMetersDistance($1.coord, centroid) }?.coord ?? entries[0].coord
+        }
+
         nonisolated private static func unifiedCoordinate(
             for station: MapStation,
             activeLines: [StationLine]
         ) -> CLLocationCoordinate2D {
-            var lineCentroids: [CLLocationCoordinate2D] = []
-            lineCentroids.reserveCapacity(activeLines.count)
+            var lineEntries: [(line: StationLine, coord: CLLocationCoordinate2D)] = []
+            lineEntries.reserveCapacity(activeLines.count)
 
             for line in activeLines {
                 let normLine = normalizeLineKey(line.name, type: line.type)
                 let matchingPlatforms = station.platforms.filter { plat in
                     plat.type == line.type && normalizeLineKey(plat.lineName, type: plat.type) == normLine
                 }
-                if !matchingPlatforms.isEmpty {
-                    let avgLat = matchingPlatforms.reduce(0.0) { $0 + $1.coordinate.latitude } / Double(matchingPlatforms.count)
-                    let avgLon = matchingPlatforms.reduce(0.0) { $0 + $1.coordinate.longitude } / Double(matchingPlatforms.count)
-                    lineCentroids.append(CLLocationCoordinate2D(latitude: avgLat, longitude: avgLon))
+                for plat in matchingPlatforms {
+                    lineEntries.append((line: line, coord: plat.coordinate))
                 }
             }
 
-            guard !lineCentroids.isEmpty else { return station.coordinate }
-            let avgLat = lineCentroids.reduce(0.0) { $0 + $1.latitude } / Double(lineCentroids.count)
-            let avgLon = lineCentroids.reduce(0.0) { $0 + $1.longitude } / Double(lineCentroids.count)
-            return CLLocationCoordinate2D(latitude: avgLat, longitude: avgLon)
+            guard !lineEntries.isEmpty else { return station.coordinate }
+            return anchorCoordinateOnPolyline(for: lineEntries)
         }
 
         nonisolated private static func buildUnifiedMegaPoleStation(
@@ -1667,16 +1927,50 @@ struct MapViewControllerBridge: UIViewRepresentable {
             )
         }
 
-        nonisolated private static func buildAnnotations(
+        nonisolated static func stationOverviewCameraTarget(
+            for station: MapStation,
+            activeCategories: Set<String>,
+            favoriteStationIds: Set<String>
+        ) -> (center: CLLocationCoordinate2D, distance: CLLocationDistance) {
+            let activeLines = activeNonBusLines(
+                for: station,
+                activeCategories: activeCategories,
+                favoriteStationIds: favoriteStationIds
+            )
+            var coords: [CLLocationCoordinate2D] = activeLines.map {
+                snappedLineCoordinate(for: station, line: $0)
+            }
+            if coords.isEmpty {
+                coords = [station.coordinate]
+            }
+
+            let minLat = coords.map(\.latitude).min() ?? station.coordinate.latitude
+            let maxLat = coords.map(\.latitude).max() ?? station.coordinate.latitude
+            let minLon = coords.map(\.longitude).min() ?? station.coordinate.longitude
+            let maxLon = coords.map(\.longitude).max() ?? station.coordinate.longitude
+
+            let center = CLLocationCoordinate2D(
+                latitude: (minLat + maxLat) / 2.0,
+                longitude: (minLon + maxLon) / 2.0
+            )
+            let sw = CLLocation(latitude: minLat, longitude: minLon)
+            let ne = CLLocation(latitude: maxLat, longitude: maxLon)
+            let spanMeters = sw.distance(from: ne)
+            let distance = min(2400.0, max(650.0, spanMeters * 2.8))
+            return (center, distance)
+        }
+
+        nonisolated static func buildAnnotations(
             for stations: [MapStation],
             zoomLevel: StationMapZoomLevel,
             activeCategories: Set<String>,
-            favoriteStationIds: Set<String>
+            favoriteStationIds: Set<String>,
+            forceIndividualPlatforms: Bool = false
         ) -> [StationAnnotation] {
             var result: [StationAnnotation] = []
             result.reserveCapacity(stations.count)
 
-            if zoomLevel == .minimal {
+            if zoomLevel == .minimal && !forceIndividualPlatforms {
                 var megaPoleBuckets: [String: (rule: MegaPoleRule, stations: [MapStation])] = [:]
                 var orderedPoleKeys: [String] = []
                 var remainingStations: [MapStation] = []
@@ -1730,19 +2024,49 @@ struct MapViewControllerBridge: UIViewRepresentable {
                         favoriteStationIds: favoriteStationIds
                     )
                     if activeLines.count >= 2 || (station.isHub && !activeLines.isEmpty) {
-                        let coord = unifiedCoordinate(for: station, activeLines: activeLines)
-                        result.append(
-                            StationAnnotation(
-                                station: station,
-                                coordinate: coord,
-                                focusedLine: nil,
-                                showStationName: false,
-                                zoomLevel: zoomLevel,
-                                isUnifiedHub: true,
-                                isMajorHub: activeLines.count >= 4,
-                                annotationIdOverride: "unified__\(station.id)"
-                            )
-                        )
+                        let linePoints = activeLines.map { (line: $0, coord: snappedLineCoordinate(for: station, line: $0)) }
+                        var clusters: [[(line: StationLine, coord: CLLocationCoordinate2D)]] = []
+                        for item in linePoints {
+                            if let matchIdx = clusters.firstIndex(where: { cluster in
+                                approxMetersDistance(cluster[0].coord, item.coord) <= 75.0
+                            }) {
+                                clusters[matchIdx].append(item)
+                            } else {
+                                clusters.append([item])
+                            }
+                        }
+
+                        for (clusterIdx, cluster) in clusters.enumerated() {
+                            if cluster.count == 1 {
+                                let entry = cluster[0]
+                                result.append(
+                                    StationAnnotation(
+                                        station: station,
+                                        coordinate: entry.coord,
+                                        focusedLine: entry.line,
+                                        showStationName: false,
+                                        zoomLevel: zoomLevel,
+                                        isUnifiedHub: false,
+                                        isMajorHub: false,
+                                        annotationIdOverride: "minimal__\(station.id)__\(entry.line.type.rawValue)_\(entry.line.name)"
+                                    )
+                                )
+                            } else {
+                                let coord = anchorCoordinateOnPolyline(for: cluster)
+                                result.append(
+                                    StationAnnotation(
+                                        station: station,
+                                        coordinate: coord,
+                                        focusedLine: nil,
+                                        showStationName: false,
+                                        zoomLevel: zoomLevel,
+                                        isUnifiedHub: true,
+                                        isMajorHub: activeLines.count >= 4,
+                                        annotationIdOverride: "unified__\(station.id)__\(clusterIdx)"
+                                    )
+                                )
+                            }
+                        }
                     } else if let singleLine = activeLines.first {
                         let coord = snappedLineCoordinate(for: station, line: singleLine)
                         result.append(
@@ -1798,23 +2122,24 @@ struct MapViewControllerBridge: UIViewRepresentable {
                 for line in activeLines {
                     var coord = snappedLineCoordinate(for: station, line: line)
 
-                    // Éviter la superposition exacte uniquement en dernier recours si deux marqueurs sont à < 6 m
-                    let coordLoc = CLLocation(latitude: coord.latitude, longitude: coord.longitude)
-                    let collisionCount = placedCoords.filter {
-                        CLLocation(latitude: $0.latitude, longitude: $0.longitude).distance(from: coordLoc) < 6.0
-                    }.count
-                    if collisionCount > 0 {
-                        coord = CLLocationCoordinate2D(
-                            latitude: coord.latitude,
-                            longitude: coord.longitude + 0.00008 * Double(collisionCount)
-                        )
+                    // Les lignes ferrées sont déjà dissociées le long de leur propre polyline dans snapStationsToPolylines ;
+                    // ne jamais décaler horizontalement un point ferré hors de sa polyline.
+                    if line.type == .bus {
+                        let collisionCount = placedCoords.filter {
+                            approxMetersDistance($0, coord) < 6.0
+                        }.count
+                        if collisionCount > 0 {
+                            coord = CLLocationCoordinate2D(
+                                latitude: coord.latitude,
+                                longitude: coord.longitude + 0.00008 * Double(collisionCount)
+                            )
+                        }
                     }
                     placedCoords.append(coord)
 
                     // Afficher le nom sur le premier quai et sur tout autre quai éloigné (>= 55 m)
-                    let finalLoc = CLLocation(latitude: coord.latitude, longitude: coord.longitude)
                     let hasCloseNamedMarker = namedCoords.contains {
-                        CLLocation(latitude: $0.latitude, longitude: $0.longitude).distance(from: finalLoc) < 55.0
+                        approxMetersDistance($0, coord) < 55.0
                     }
                     let shouldShowName = namedCoords.isEmpty || !hasCloseNamedMarker
                     if shouldShowName {
@@ -1898,6 +2223,7 @@ struct MapViewControllerBridge: UIViewRepresentable {
             let stationData = self.parent.data
             let activeCategories = stationData.activeCategories
             let favoriteStationIds = FavoritesService.shared.favoriteStationIds
+            let isolatedStation = self.parent.selectedStation
 
             currentTask = Task.detached(priority: .userInitiated) { [weak self] in
                 guard let self = self else { return }
@@ -1905,32 +2231,61 @@ struct MapViewControllerBridge: UIViewRepresentable {
                 var detail = "cancelled"
                 defer { FlowPerformanceProfiler.endInterval(token, detail: detail) }
 
-                let visibleStations = await stationData.fetchStations(in: region)
-                if Task.isCancelled { return }
-                let newZoomLevel = StationMapZoomLevel.from(latitudeDelta: region.span.latitudeDelta)
-                let targetAnnotations = Self.buildAnnotations(
-                    for: visibleStations,
-                    zoomLevel: newZoomLevel,
-                    activeCategories: activeCategories,
-                    favoriteStationIds: favoriteStationIds
-                )
+                let newZoomLevel: StationMapZoomLevel
+                let targetAnnotations: [StationAnnotation]
+                if let isolatedStation {
+                    newZoomLevel = .detailed
+                    targetAnnotations = Self.buildAnnotations(
+                        for: [isolatedStation],
+                        zoomLevel: .detailed,
+                        activeCategories: activeCategories,
+                        favoriteStationIds: favoriteStationIds,
+                        forceIndividualPlatforms: true
+                    )
+                    detail = "isolated=\(isolatedStation.name),targets=\(targetAnnotations.count)"
+                } else {
+                    let visibleStations = await stationData.fetchStations(in: region)
+                    if Task.isCancelled { return }
+                    newZoomLevel = StationMapZoomLevel.from(latitudeDelta: region.span.latitudeDelta)
+                    targetAnnotations = Self.buildAnnotations(
+                        for: visibleStations,
+                        zoomLevel: newZoomLevel,
+                        activeCategories: activeCategories,
+                        favoriteStationIds: favoriteStationIds
+                    )
+                    detail = "stations=\(visibleStations.count),targets=\(targetAnnotations.count),zoom=\(newZoomLevel.rawValue)"
+                }
                 if Task.isCancelled { return }
                 let targetIDs = Set(targetAnnotations.map { $0.annotationId })
-                detail = "stations=\(visibleStations.count),targets=\(targetAnnotations.count),zoom=\(newZoomLevel.rawValue)"
 
                 await MainActor.run {
                     // 1. Mise à jour des annotations de stations (une annotation par quai ferré)
                     let currentAnnotations = mapView.annotations.compactMap {
                         $0 as? StationAnnotation
                     }
-                    let currentIDs = Set(currentAnnotations.map { $0.annotationId })
+                    let targetById = Dictionary(targetAnnotations.map { ($0.annotationId, $0) }, uniquingKeysWith: { first, _ in first })
                     let selectedAnnotationIDs = Set(
                         mapView.selectedAnnotations.compactMap { ($0 as? StationAnnotation)?.annotationId }
                     )
 
-                    let annotationsToAdd = targetAnnotations.filter { !currentIDs.contains($0.annotationId) }
+                    let movedExistingIDs: Set<String> = Set(currentAnnotations.compactMap { existing in
+                        guard let target = targetById[existing.annotationId] else { return nil }
+                        return Self.approxMetersDistance(existing.coordinate, target.coordinate) > 1.0 ? existing.annotationId : nil
+                    })
+
+                    let retainedIDs = Set(currentAnnotations.map(\.annotationId))
+                        .intersection(targetIDs)
+                        .subtracting(movedExistingIDs)
+
+                    let annotationsToAdd = targetAnnotations.filter { !retainedIDs.contains($0.annotationId) }
                     let annotationsToRemove = currentAnnotations.filter {
-                        !targetIDs.contains($0.annotationId) && !selectedAnnotationIDs.contains($0.annotationId)
+                        if isolatedStation != nil {
+                            return !retainedIDs.contains($0.annotationId)
+                        }
+                        if movedExistingIDs.contains($0.annotationId) {
+                            return true
+                        }
+                        return !targetIDs.contains($0.annotationId) && !selectedAnnotationIDs.contains($0.annotationId)
                     }
 
                     if !annotationsToRemove.isEmpty {
@@ -1938,7 +2293,7 @@ struct MapViewControllerBridge: UIViewRepresentable {
                     }
 
                     // Mettre à jour le niveau de zoom des annotations conservées si le seuil a changé
-                    for existingAnnotation in currentAnnotations where targetIDs.contains(existingAnnotation.annotationId) {
+                    for existingAnnotation in currentAnnotations where retainedIDs.contains(existingAnnotation.annotationId) {
                         if existingAnnotation.zoomLevel != newZoomLevel {
                             existingAnnotation.zoomLevel = newZoomLevel
                             if let view = mapView.view(for: existingAnnotation) as? StationSwiftUIAnnotationView {
@@ -1967,7 +2322,118 @@ struct MapViewControllerBridge: UIViewRepresentable {
                     if self.parent.journey == nil {
                         self.syncExplorationExits(for: self.parent.selectedStation, on: mapView)
                     }
+                    self.updateBusOverlays(in: mapView.region, for: mapView)
                 }
+            }
+        }
+
+        func updateBusOverlays(in region: MKCoordinateRegion, for mapView: MKMapView) {
+            let shouldShowBusPolylines = parent.useMainMap
+                && parent.showAnnotations
+                && parent.journey == nil
+                && parent.focusedLinePreview == nil
+                && parent.preferences.showBusPolylinesOnMap
+                && MapDataService.shared.activeCategories.contains("Bus")
+                && region.span.latitudeDelta <= Self.busPolylineMaxLatitudeDelta
+
+            guard shouldShowBusPolylines else {
+                busOverlayTask?.cancel()
+                busOverlayTask = nil
+                if !installedBusOverlays.isEmpty {
+                    mapView.removeOverlays(installedBusOverlays)
+                    installedBusOverlays.removeAll()
+                    installedBusLineKeys.removeAll()
+                    installedBusSpacingBucket = -1
+                }
+                return
+            }
+
+            let metersPerPoint = (region.span.latitudeDelta * 111_319.5) / max(1.0, Double(mapView.bounds.height))
+            let ribbonSpacingMeters = max(0.30, metersPerPoint * 2.05)
+            let spacingBucket = Int((log2(max(0.1, ribbonSpacingMeters)) * 4.0).rounded())
+
+            let minLat = region.center.latitude - region.span.latitudeDelta * 0.55
+            let maxLat = region.center.latitude + region.span.latitudeDelta * 0.55
+            let minLon = region.center.longitude - region.span.longitudeDelta * 0.55
+            let maxLon = region.center.longitude + region.span.longitudeDelta * 0.55
+
+            var scoresByLine: [String: (name: String, score: Double)] = [:]
+            for annotation in mapView.annotations {
+                guard let stationAnnotation = annotation as? StationAnnotation else { continue }
+                let coord = stationAnnotation.coordinate
+                guard coord.latitude >= minLat, coord.latitude <= maxLat,
+                      coord.longitude >= minLon, coord.longitude <= maxLon else { continue }
+
+                let distSq = pow((coord.latitude - region.center.latitude) * 111.0, 2)
+                    + pow((coord.longitude - region.center.longitude) * 73.0, 2)
+                let proximityBoost = 1.0 / (1.0 + distSq * 4.0)
+
+                for line in stationAnnotation.station.lines where line.type == .bus {
+                    let trimmed = line.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let key = trimmed.uppercased()
+                    guard !key.isEmpty else { continue }
+                    if let existing = scoresByLine[key] {
+                        scoresByLine[key] = (existing.name, existing.score + 1.0 + proximityBoost)
+                    } else {
+                        scoresByLine[key] = (trimmed, 1.0 + proximityBoost)
+                    }
+                }
+            }
+
+            let topLineNames = scoresByLine.values
+                .sorted { $0.score > $1.score }
+                .prefix(16)
+                .map { $0.name }
+            let targetKeys = Set(topLineNames.map { $0.uppercased() })
+
+            if targetKeys.isEmpty {
+                busOverlayTask?.cancel()
+                busOverlayTask = nil
+                if !installedBusOverlays.isEmpty {
+                    mapView.removeOverlays(installedBusOverlays)
+                    installedBusOverlays.removeAll()
+                    installedBusLineKeys.removeAll()
+                    installedBusSpacingBucket = -1
+                }
+                return
+            }
+
+            if targetKeys == installedBusLineKeys && spacingBucket == installedBusSpacingBucket && !installedBusOverlays.isEmpty {
+                return
+            }
+
+            busOverlayTask?.cancel()
+            busOverlayTask = Task { @MainActor [weak self, weak mapView] in
+                try? await Task.sleep(for: .milliseconds(180))
+                guard !Task.isCancelled, let self, let mapView else { return }
+
+                let stillValid = self.parent.useMainMap
+                    && self.parent.showAnnotations
+                    && self.parent.journey == nil
+                    && self.parent.focusedLinePreview == nil
+                    && UserPreferencesManager.shared.showBusPolylinesOnMap
+                    && MapDataService.shared.activeCategories.contains("Bus")
+                    && mapView.region.span.latitudeDelta <= Self.busPolylineMaxLatitudeDelta
+                guard stillValid else { return }
+
+                let newOverlays = await MapDataService.shared.fetchVisibleBusOverlays(
+                    for: topLineNames,
+                    near: mapView.region.center,
+                    laneSpacingMeters: ribbonSpacingMeters
+                )
+                guard !Task.isCancelled else { return }
+
+                if !self.installedBusOverlays.isEmpty {
+                    mapView.removeOverlays(self.installedBusOverlays)
+                    self.installedBusOverlays.removeAll()
+                }
+
+                if !newOverlays.isEmpty {
+                    mapView.addOverlays(newOverlays, level: .aboveRoads)
+                    self.installedBusOverlays = newOverlays
+                }
+                self.installedBusLineKeys = targetKeys
+                self.installedBusSpacingBucket = spacingBucket
             }
         }
         
@@ -1977,10 +2443,170 @@ struct MapViewControllerBridge: UIViewRepresentable {
                 userPannedDuringNavigation = true
                 DispatchQueue.main.async {
                     self.parent.userTrackingMode = .none
+                    if NavigationCoordinator.shared.isFollowingLiveVehicle {
+                        NavigationCoordinator.shared.isFollowingLiveVehicle = false
+                    }
+                }
+            }
+        }
+
+        @objc func handleLiveVehicleTap(_ gesture: UITapGestureRecognizer) {
+            guard gesture.state == .ended,
+                  let mapView = gesture.view as? MKMapView,
+                  let overlayView = liveVehicleOverlayView,
+                  overlayView.isLiveEnabled else { return }
+
+            let pointInOverlay = gesture.location(in: overlayView)
+            guard let match = overlayView.nearestVehicleMatch(to: pointInOverlay, tolerance: 28.0) else {
+                return
+            }
+
+            // Céder uniquement si le doigt est directement sur la pastille d'une gare (et plus proche de celle-ci que du train)
+            for annotation in mapView.annotations where annotation is StationAnnotation {
+                if let annoView = mapView.view(for: annotation), !annoView.isHidden {
+                    let stationScreenPt = mapView.convert(annotation.coordinate, toPointTo: overlayView)
+                    let stationDist = hypot(stationScreenPt.x - pointInOverlay.x, stationScreenPt.y - pointInOverlay.y)
+                    if stationDist <= 18.0 && stationDist < match.distance {
+                        return
+                    }
+                }
+            }
+
+            UserPreferencesManager.shared.triggerHapticImpact()
+            for selected in mapView.selectedAnnotations {
+                mapView.deselectAnnotation(selected, animated: true)
+            }
+            DispatchQueue.main.async {
+                NavigationCoordinator.shared.selectLiveVehicle(match.vehicle)
+            }
+        }
+        #else
+        @objc func handleLiveVehicleClick(_ gesture: NSClickGestureRecognizer) {
+            guard let mapView = gesture.view as? MKMapView,
+                  let overlayView = liveVehicleOverlayView,
+                  overlayView.isLiveEnabled else { return }
+
+            let pointInOverlay = gesture.location(in: overlayView)
+            if let vehicle = overlayView.vehicle(near: pointInOverlay, tolerance: 28.0) {
+                for selected in mapView.selectedAnnotations {
+                    mapView.deselectAnnotation(selected, animated: true)
+                }
+                DispatchQueue.main.async {
+                    NavigationCoordinator.shared.selectLiveVehicle(vehicle)
                 }
             }
         }
         #endif
+
+        func handleFollowedVehicleUpdate(_ vehicle: LiveVehicle, on mapView: MKMapView) {
+            guard NavigationCoordinator.shared.isFollowingLiveVehicle,
+                  NavigationCoordinator.shared.selectedLiveVehicle?.id == vehicle.id else {
+                return
+            }
+            #if canImport(UIKit)
+            mapView.setCenter(vehicle.coordinate, animated: false)
+            #else
+            let distance = max(800.0, mapView.camera.centerCoordinateDistance)
+            let adjusted = parent.macAdjustedCenterCoordinate(
+                for: vehicle.coordinate,
+                distance: distance,
+                heading: mapView.camera.heading,
+                in: mapView
+            )
+            mapView.setCenter(adjusted, animated: false)
+            #endif
+        }
+
+        func syncSelectedVehicleHighlight(_ vehicle: LiveVehicle?, isShowingJourneyOrLine: Bool, on mapView: MKMapView) {
+            // La polyline de la ligne est déjà affichée sur la carte : ne pas tracer de ligne droite par-dessus.
+        }
+
+        func syncStationPlatforms(_ payload: HighlightedStationPlatform?, on mapView: MKMapView, zoomToPlatform: Bool) {
+            guard let payload else {
+                if !lastPlatformKey.isEmpty || !installedPlatformOverlays.isEmpty || !installedPlatformAnnotations.isEmpty {
+                    lastPlatformKey = ""
+                    if !installedPlatformOverlays.isEmpty {
+                        mapView.removeOverlays(installedPlatformOverlays)
+                        installedPlatformOverlays.removeAll()
+                    }
+                    if !installedPlatformAnnotations.isEmpty {
+                        mapView.removeAnnotations(installedPlatformAnnotations)
+                        installedPlatformAnnotations.removeAll()
+                    }
+                }
+                return
+            }
+
+            let key = "\(payload.uicCode)|\(payload.selectedTrackRef ?? "")|\(payload.platforms.count)"
+            if key != lastPlatformKey {
+                lastPlatformKey = key
+                if !installedPlatformOverlays.isEmpty {
+                    mapView.removeOverlays(installedPlatformOverlays)
+                    installedPlatformOverlays.removeAll()
+                }
+                if !installedPlatformAnnotations.isEmpty {
+                    mapView.removeAnnotations(installedPlatformAnnotations)
+                    installedPlatformAnnotations.removeAll()
+                }
+
+                var overlaysToAdd: [MKOverlay] = []
+                var annosToAdd: [StationPlatformBadgeAnnotation] = []
+
+                for platform in payload.platforms {
+                    let coords = platform.clCoordinates
+                    guard coords.count >= 2 else { continue }
+                    let isHighlighted = StationPlatformService.matchesTrackRef(platform, queryRef: payload.selectedTrackRef)
+
+                    if platform.isPolygon == true && coords.count >= 3 {
+                        let poly = StationPlatformPolygon(coordinates: coords, count: coords.count)
+                        poly.platformRef = platform.refs.first ?? platform.label
+                        poly.isHighlighted = isHighlighted
+                        overlaysToAdd.append(poly)
+                    } else {
+                        let line = StationPlatformPolyline(coordinates: coords, count: coords.count)
+                        line.platformRef = platform.refs.first ?? platform.label
+                        line.isHighlighted = isHighlighted
+                        overlaysToAdd.append(line)
+                    }
+
+                    if !platform.refs.isEmpty {
+                        let text = platform.refs.joined(separator: "/")
+                        let anno = StationPlatformBadgeAnnotation(
+                            coordinate: platform.centerCoordinate,
+                            labelText: text,
+                            subtitle: platform.level.map { "Niveau \($0)" },
+                            isHighlighted: isHighlighted
+                        )
+                        annosToAdd.append(anno)
+                    }
+                }
+
+                if !overlaysToAdd.isEmpty {
+                    mapView.addOverlays(overlaysToAdd, level: .aboveRoads)
+                    installedPlatformOverlays = overlaysToAdd
+                }
+                if !annosToAdd.isEmpty {
+                    mapView.addAnnotations(annosToAdd)
+                    installedPlatformAnnotations = annosToAdd
+                }
+            }
+
+            if zoomToPlatform {
+                let targetCoord: CLLocationCoordinate2D
+                if let matched = payload.platforms.first(where: { StationPlatformService.matchesTrackRef($0, queryRef: payload.selectedTrackRef) }) {
+                    targetCoord = matched.centerCoordinate
+                } else {
+                    targetCoord = payload.stationCoordinate
+                }
+                let camera = MKMapCamera(
+                    lookingAtCenter: targetCoord,
+                    fromDistance: 520,
+                    pitch: 28,
+                    heading: mapView.camera.heading
+                )
+                mapView.setCamera(camera, animated: true)
+            }
+        }
     }
 }
 
@@ -2227,7 +2853,8 @@ class StationSwiftUIAnnotationView: MKAnnotationView {
         let station = stationAnnotation.station
 
         let activeCategoriesHash = MapDataService.shared.activeCategories.hashValue
-        let renderKey = "\(stationAnnotation.annotationId)|z\(stationAnnotation.zoomLevel.rawValue)|s\(stationAnnotation.isSelected ? 1 : 0)|n\(stationAnnotation.showStationName ? 1 : 0)|u\(stationAnnotation.isUnifiedHub ? 1 : 0)|m\(stationAnnotation.isMajorHub ? 1 : 0)|f\(stationAnnotation.isFocusedLineStop ? 1 : 0)|c\(activeCategoriesHash)"
+        let colorsRev = MapDataService.shared.colorsRevision
+        let renderKey = "\(stationAnnotation.annotationId)|z\(stationAnnotation.zoomLevel.rawValue)|s\(stationAnnotation.isSelected ? 1 : 0)|n\(stationAnnotation.showStationName ? 1 : 0)|u\(stationAnnotation.isUnifiedHub ? 1 : 0)|m\(stationAnnotation.isMajorHub ? 1 : 0)|f\(stationAnnotation.isFocusedLineStop ? 1 : 0)|c\(activeCategoriesHash)|col\(colorsRev)"
         if lastRenderedKey == renderKey, hostingController != nil {
             return
         }
@@ -2259,6 +2886,9 @@ class StationSwiftUIAnnotationView: MKAnnotationView {
             #if canImport(UIKit)
             newHC.view.backgroundColor = .clear
             newHC.safeAreaRegions = []
+            #else
+            newHC.safeAreaRegions = []
+            newHC.sizingOptions = []
             #endif
             addSubview(newHC.view)
             self.hostingController = newHC

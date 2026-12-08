@@ -3,7 +3,7 @@ import Foundation
 // MARK: - Structures de données légères CSA (Phase 1)
 
 /// Arrêt ou station parente du graphe de transport local indexé par entier 32 bits.
-struct Stop: Sendable, Equatable, Codable, Identifiable {
+nonisolated struct Stop: Sendable, Equatable, Codable, Identifiable {
     let id: Int32
     let name: String
     let latitude: Double
@@ -27,7 +27,7 @@ struct Stop: Sendable, Equatable, Codable, Identifiable {
 
 /// Connexion élémentaire entre deux arrêts consécutifs d'une même course (24 octets contigus).
 /// Stockée dans un `ContiguousArray<Connection>` trié par `departureTime` croissant.
-struct Connection: Sendable, Equatable, Codable {
+nonisolated struct Connection: Sendable, Equatable, Codable {
     let departureStop: Int32
     let arrivalStop: Int32
     let departureTime: Int32 // Secondes depuis minuit (peut dépasser 86400 après minuit)
@@ -53,7 +53,7 @@ struct Connection: Sendable, Equatable, Codable {
 }
 
 /// Mode de transport compacté sur 1 octet.
-enum CSATransportMode: UInt8, Sendable, Equatable, Codable {
+nonisolated enum CSATransportMode: UInt8, Sendable, Equatable, Codable {
     case tram = 0
     case metro = 1
     case rer = 2
@@ -74,7 +74,7 @@ enum CSATransportMode: UInt8, Sendable, Equatable, Codable {
 }
 
 /// Métadonnées compactes d'une ligne indexée par `Int32`.
-struct CSALine: Sendable, Equatable, Codable, Identifiable {
+nonisolated struct CSALine: Sendable, Equatable, Codable, Identifiable {
     let id: Int32
     let code: String
     let name: String
@@ -83,7 +83,7 @@ struct CSALine: Sendable, Equatable, Codable, Identifiable {
 }
 
 /// Correspondance piétonne orientée entre deux arrêts/quais, avec malus éventuel de confort.
-struct CSAFootpath: Sendable, Equatable, Codable {
+nonisolated struct CSAFootpath: Sendable, Equatable, Codable {
     let fromStop: Int32
     let toStop: Int32
     let durationSeconds: Int32
@@ -105,7 +105,7 @@ struct CSAFootpath: Sendable, Equatable, Codable {
 // MARK: - Modèles de parcours reconstruit (Phases 2–4)
 
 /// Tronçon effectué à bord d'un véhicule (même `tripId`).
-struct CSARideLeg: Sendable, Equatable {
+nonisolated struct CSARideLeg: Sendable, Equatable {
     let lineId: Int32
     let tripId: Int32
     let departureStop: Int32
@@ -125,7 +125,7 @@ struct CSARideLeg: Sendable, Equatable {
 }
 
 /// Tronçon de marche / correspondance entre deux quais ou stations.
-struct CSAFootpathLeg: Sendable, Equatable {
+nonisolated struct CSAFootpathLeg: Sendable, Equatable {
     let fromStop: Int32
     let toStop: Int32
     let departureTime: Int32
@@ -151,7 +151,7 @@ struct CSAFootpathLeg: Sendable, Equatable {
 }
 
 /// Étape élémentaire d'un itinéraire CSA.
-enum CSAJourneyStep: Sendable, Equatable {
+nonisolated enum CSAJourneyStep: Sendable, Equatable {
     case ride(CSARideLeg)
     case transfer(CSAFootpathLeg)
 
@@ -171,7 +171,7 @@ enum CSAJourneyStep: Sendable, Equatable {
 }
 
 /// Itinéraire complet issu du moteur CSA.
-struct CSAJourney: Sendable, Equatable {
+nonisolated struct CSAJourney: Sendable, Equatable {
     let originStop: Int32
     let destinationStop: Int32
     let queryDepartureTime: Int32
@@ -239,7 +239,7 @@ struct CSAJourney: Sendable, Equatable {
 // MARK: - Conteneur réseau en mémoire indexé O(1)
 
 /// Réseau horaire complet optimisé pour le balayage linéaire CSA.
-final class CSANetworkData: Sendable {
+nonisolated final class CSANetworkData: Sendable {
     let stops: ContiguousArray<Stop>
     let lines: ContiguousArray<CSALine>
     let transfers: ContiguousArray<CSAFootpath>
@@ -334,17 +334,40 @@ final class CSANetworkData: Sendable {
             if conn.tripId > maxTrip {
                 maxTrip = conn.tripId
             }
-            for sid in [Int(conn.departureStop), Int(conn.arrivalStop)] where sid >= 0 && sid < stopCount {
-                let existing = stopLine[sid]
+            let depSid = Int(conn.departureStop)
+            if depSid >= 0 && depSid < stopCount {
+                let existing = stopLine[depSid]
                 if existing == -1 {
-                    stopLine[sid] = conn.lineId
+                    stopLine[depSid] = conn.lineId
                 } else if existing != conn.lineId {
-                    stopLine[sid] = -2
+                    stopLine[depSid] = -2
+                }
+            }
+            let arrSid = Int(conn.arrivalStop)
+            if arrSid >= 0 && arrSid < stopCount {
+                let existing = stopLine[arrSid]
+                if existing == -1 {
+                    stopLine[arrSid] = conn.lineId
+                } else if existing != conn.lineId {
+                    stopLine[arrSid] = -2
                 }
             }
         }
         self.primaryLineByStop = stopLine
         self.tripSlotCount = max(0, Int(maxTrip) + 1)
+    }
+
+    init(copying base: CSANetworkData, replacingOutgoingFootpaths footpaths: [[CSAFootpath]]) {
+        self.stops = base.stops
+        self.lines = base.lines
+        self.transfers = ContiguousArray(footpaths.flatMap { $0 })
+        self.connections = base.connections
+        self.childStopsByParent = base.childStopsByParent
+        self.outgoingFootpaths = footpaths
+        self.primaryLineByStop = base.primaryLineByStop
+        self.tripSlotCount = base.tripSlotCount
+        self.stopIdsByNormalizedName = base.stopIdsByNormalizedName
+        self.lineIdByNormalizedCode = base.lineIdByNormalizedCode
     }
 
     /// Vérifie que le tableau `ContiguousArray<Connection>` est trié par `departureTime` croissant.

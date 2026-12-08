@@ -330,62 +330,59 @@ class FlowServerService: ObservableObject {
     private func handleWebSocketMessage(_ text: String) {
         guard let data = text.data(using: .utf8) else { return }
 
-        do {
-            let message = try JSONDecoder().decode(WebSocketMessage.self, from: data)
+        Task.detached(priority: .utility) { [weak self] in
+            do {
+                let message = try JSONDecoder().decode(WebSocketMessage.self, from: data)
 
-            switch message.type {
-            case "traffic_update":
-                if let trafficData = message.data {
-                    let disruptions = trafficData.disruptions ?? []
-                    print("📥 [WS] Push reçu: \(disruptions.count) perturbations")
+                await MainActor.run {
+                    guard let self else { return }
+                    switch message.type {
+                    case "traffic_update":
+                        if let trafficData = message.data {
+                            let disruptions = trafficData.disruptions ?? []
+                            print("📥 [WS] Push reçu: \(disruptions.count) perturbations")
+                            self.latestDisruptions = disruptions
+                            self.lastPushUpdate = Date()
 
-                    DispatchQueue.main.async {
-                        self.latestDisruptions = disruptions
-                        self.lastPushUpdate = Date()
+                            // Mettre en cache les couleurs des lignes perturbées
+                            MapDataService.shared.cacheColorsFromDisruptions(disruptions)
 
-                        // Mettre en cache les couleurs des lignes perturbées
-                        MapDataService.shared.cacheColorsFromDisruptions(disruptions)
+                            // Notifier le TrafficService pour mettre à jour l'UI
+                            NotificationCenter.default.post(
+                                name: .flowServerTrafficUpdate,
+                                object: nil,
+                                userInfo: ["disruptions": disruptions]
+                            )
+                        }
+                    case "departure_update":
+                        if let departures = message.data?.departures {
+                            print("📥 [WS] Push départs: \(departures.count) départs")
+                            MapDataService.shared.cacheColors(from: departures)
 
-                        // Notifier le TrafficService pour mettre à jour l'UI
-                        NotificationCenter.default.post(
-                            name: .flowServerTrafficUpdate,
-                            object: nil,
-                            userInfo: ["disruptions": disruptions]
-                        )
+                            NotificationCenter.default.post(
+                                name: .flowServerDepartureUpdate,
+                                object: nil,
+                                userInfo: ["departures": departures]
+                            )
+                        }
+                    case "station_update":
+                        if let departures = message.data?.departures {
+                            print("📥 [WS] Push station globale: \(departures.count) départs")
+                            MapDataService.shared.cacheColors(from: departures)
+
+                            NotificationCenter.default.post(
+                                name: .flowServerStationUpdate,
+                                object: nil,
+                                userInfo: ["departures": departures]
+                            )
+                        }
+                    default:
+                        print("📩 [WS] Message inconnu: \(message.type)")
                     }
                 }
-            case "departure_update":
-                if let departures = message.data?.departures {
-                    print("📥 [WS] Push départs: \(departures.count) départs")
-                    DispatchQueue.main.async {
-                        // Mettre en cache les couleurs des lignes des départs
-                        MapDataService.shared.cacheColors(from: departures)
-
-                        NotificationCenter.default.post(
-                            name: .flowServerDepartureUpdate,
-                            object: nil,
-                            userInfo: ["departures": departures]
-                        )
-                    }
-                }
-            case "station_update":
-                if let departures = message.data?.departures {
-                    print("📥 [WS] Push station globale: \(departures.count) départs")
-                    DispatchQueue.main.async {
-                        MapDataService.shared.cacheColors(from: departures)
-
-                        NotificationCenter.default.post(
-                            name: .flowServerStationUpdate,
-                            object: nil,
-                            userInfo: ["departures": departures]
-                        )
-                    }
-                }
-            default:
-                print("📩 [WS] Message inconnu: \(message.type)")
+            } catch {
+                print("❌ [WS] Erreur parsing message: \(error.localizedDescription)")
             }
-        } catch {
-            print("❌ [WS] Erreur parsing message: \(error.localizedDescription)")
         }
     }
 
@@ -694,14 +691,14 @@ struct EquipmentCount: Codable, Equatable, Sendable {
 
 // MARK: - Modèles WebSocket
 
-struct WebSocketMessage: Decodable {
+nonisolated struct WebSocketMessage: Decodable, Sendable {
     let type: String
     let timestamp: String?
     let data: ServerResponse?
 }
 
 /// Réponse serveur pour les infos trafic ou départs
-struct ServerResponse: Decodable {
+nonisolated struct ServerResponse: Decodable, Sendable {
     let disruptions: [Disruption]?
     let departures: [Departure]?
 }
@@ -712,4 +709,239 @@ extension Notification.Name {
     static let flowServerTrafficUpdate = Notification.Name("flowServerTrafficUpdate")
     static let flowServerDepartureUpdate = Notification.Name("flowServerDepartureUpdate")
     static let flowServerStationUpdate = Notification.Name("flowServerStationUpdate")
+}
+
+// MARK: - Multi-Villes & SNCF (REST)
+
+nonisolated struct ServerRegionalDepartureDTO: Codable, Sendable {
+    let id: String
+    let routeId: String
+    let lineCode: String
+    let direction: String
+    let departureTime: String
+    let baseDepartureTime: String?
+    let delayMinutes: Int?
+    let isCancelled: Bool
+    let realtimeStatus: String?
+    let platform: String?
+    let trainNumber: String?
+    let network: String
+    let mode: String
+    let colorHex: String?
+    let textColorHex: String?
+    let source: String
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case routeId = "route_id"
+        case lineCode = "line_code"
+        case direction
+        case departureTime = "departure_time"
+        case baseDepartureTime = "base_departure_time"
+        case delayMinutes = "delay_minutes"
+        case isCancelled = "is_cancelled"
+        case realtimeStatus = "realtime_status"
+        case platform
+        case trainNumber = "train_number"
+        case network
+        case mode
+        case colorHex = "color_hex"
+        case textColorHex = "text_color_hex"
+        case source
+    }
+}
+
+nonisolated struct ServerRegionalDeparturesResponse: Codable, Sendable {
+    let departures: [ServerRegionalDepartureDTO]
+}
+
+nonisolated struct ServerRegionalAlertDTO: Codable, Sendable {
+    let id: String
+    let routeIds: [String]
+    let lineCodes: [String]
+    let title: String
+    let message: String
+    let severity: String
+    let effect: String
+    let source: String
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case routeIds = "route_ids"
+        case lineCodes = "line_codes"
+        case title
+        case message
+        case severity
+        case effect
+        case source
+    }
+}
+
+nonisolated struct ServerRegionalTrafficResponse: Codable, Sendable {
+    let city: String
+    let alerts: [ServerRegionalAlertDTO]
+}
+
+extension FlowServerService {
+    func fetchRegionalDepartures(
+        city: FlowCityId,
+        stopIds: [String],
+        stationName: String?
+    ) async -> [ServerRegionalDepartureDTO]? {
+        guard isEnabled, !stopIds.isEmpty else { return nil }
+        guard var components = URLComponents(string: "\(baseURL)/api/regional/\(city.rawValue)/departures") else {
+            return nil
+        }
+        var items = [URLQueryItem(name: "stop_ids", value: stopIds.joined(separator: ","))]
+        if let stationName, !stationName.isEmpty {
+            items.append(URLQueryItem(name: "station_name", value: stationName))
+        }
+        components.queryItems = items
+        guard let url = components.url else { return nil }
+
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 7.0
+        let urlSession = session
+        return await Task.detached(priority: .userInitiated) {
+            do {
+                let (data, resp) = try await urlSession.data(for: req)
+                guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                    return nil
+                }
+                let decoded = try JSONDecoder().decode(ServerRegionalDeparturesResponse.self, from: data)
+                return decoded.departures
+            } catch {
+                return nil
+            }
+        }.value
+    }
+
+    func fetchRegionalTraffic(city: FlowCityId) async -> [ServerRegionalAlertDTO]? {
+        guard isEnabled else { return nil }
+        guard let url = URL(string: "\(baseURL)/api/regional/\(city.rawValue)/traffic") else { return nil }
+
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 7.0
+        let urlSession = session
+        return await Task.detached(priority: .userInitiated) {
+            do {
+                let (data, resp) = try await urlSession.data(for: req)
+                guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                    return nil
+                }
+                let decoded = try JSONDecoder().decode(ServerRegionalTrafficResponse.self, from: data)
+                return decoded.alerts
+            } catch {
+                return nil
+            }
+        }.value
+    }
+
+    func fetchSNCFDepartures(uic: String) async -> [ServerRegionalDepartureDTO]? {
+        guard isEnabled else { return nil }
+        guard let encoded = uic.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+              let url = URL(string: "\(baseURL)/api/sncf/departures/\(encoded)") else {
+            return nil
+        }
+
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 8.0
+        let urlSession = session
+        return await Task.detached(priority: .userInitiated) {
+            do {
+                let (data, resp) = try await urlSession.data(for: req)
+                guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                    return nil
+                }
+                let decoded = try JSONDecoder().decode(ServerRegionalDeparturesResponse.self, from: data)
+                return decoded.departures
+            } catch {
+                return nil
+            }
+        }.value
+    }
+
+    func fetchVehicleJourney(id: String, force: Bool = false) async -> VehicleJourneyResponse? {
+        guard isEnabled else { return nil }
+        guard let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+              let url = URL(string: "\(baseURL)/api/vehicle-journey/\(encoded)\(force ? "?force=true" : "")") else {
+            return nil
+        }
+
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 8.0
+        let urlSession = session
+        return await Task.detached(priority: .userInitiated) {
+            do {
+                let (data, resp) = try await urlSession.data(for: req)
+                guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                    return nil
+                }
+                return try JSONDecoder().decode(VehicleJourneyResponse.self, from: data)
+            } catch {
+                return nil
+            }
+        }.value
+    }
+
+    static func liveTrainsEndpointURL(baseURL: String, simulate: Bool) -> URL? {
+        URL(string: "\(baseURL)/api/live-trains\(simulate ? "?simulate=true" : "")")
+    }
+
+    func fetchLiveTrains(simulate: Bool = false) async -> [ServerLiveTrainDTO]? {
+        guard isEnabled else { return nil }
+        guard let url = Self.liveTrainsEndpointURL(baseURL: baseURL, simulate: simulate) else {
+            return nil
+        }
+
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 10.0
+        let urlSession = session
+        return await Task.detached(priority: .userInitiated) {
+            do {
+                let (data, resp) = try await urlSession.data(for: req)
+                guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                    return nil
+                }
+                let decoded = try JSONDecoder().decode(ServerLiveTrainsResponse.self, from: data)
+                return decoded.trains
+            } catch {
+                return nil
+            }
+        }.value
+    }
+}
+
+nonisolated struct ServerLiveTrainsResponse: Decodable, Sendable {
+    let updatedAt: UInt64?
+    let trains: [ServerLiveTrainDTO]
+
+    enum CodingKeys: String, CodingKey {
+        case updatedAt = "updated_at"
+        case trains
+    }
+}
+
+nonisolated struct ServerLiveTrainDTO: Decodable, Sendable, Identifiable {
+    let id: String
+    let vehicleJourneyId: String
+    let lineCode: String
+    let transportType: String
+    let colorHex: String
+    let missionCode: String?
+    let originName: String
+    let terminusName: String
+    let stops: [VehicleJourneyStop]
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case vehicleJourneyId = "vehicle_journey_id"
+        case lineCode = "line_code"
+        case transportType = "transport_type"
+        case colorHex = "color_hex"
+        case missionCode = "mission_code"
+        case originName = "origin_name"
+        case terminusName = "terminus_name"
+        case stops
+    }
 }

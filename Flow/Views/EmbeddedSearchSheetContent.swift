@@ -619,8 +619,8 @@ struct EmbeddedSearchSheetContent: View {
         searchResults = immediateRanked
 
         let tokenVariants = StationSuggestionEngine.accentVariants(for: tokens[0])
-        let parisCenter = CLLocationCoordinate2D(latitude: 48.8566, longitude: 2.3522)
-        let searchCenter = userLocation ?? parisCenter
+        let activeCityCenter = CityManager.shared.activeCity.defaultCenter
+        let searchCenter = userLocation ?? activeCityCenter
         let container = SwiftDataStack.shared.container
 
         // 2. Recherche asynchrone débouclée hors @MainActor (SwiftData bus + MapKit)

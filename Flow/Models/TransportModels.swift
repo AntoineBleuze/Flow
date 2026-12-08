@@ -1,7 +1,7 @@
 import Foundation
 import SwiftUI
 
-enum TransportType: String, CaseIterable, Identifiable, Codable {
+nonisolated enum TransportType: String, CaseIterable, Identifiable, Codable, Sendable {
     case metro = "Métro"
     case tram = "Tramway"
     case rer = "RER"
@@ -89,7 +89,7 @@ enum TransportType: String, CaseIterable, Identifiable, Codable {
     }
 }
 
-enum LineStatus: Int, Comparable {
+nonisolated enum LineStatus: Int, Comparable, Sendable {
     case interrupted = 0  // Rouge: Interruptions exceptionnelles
     case disrupted = 1  // Orange: Perturbations (légers retards)
     case works = 2  // Jaune: Travaux
@@ -129,6 +129,7 @@ enum LineStatus: Int, Comparable {
         }
     }
 
+    @MainActor
     func color(for colorScheme: ColorScheme) -> Color {
         switch self {
         case .works:
@@ -211,7 +212,7 @@ enum LineStatus: Int, Comparable {
     }
 }
 
-struct TransportLine: Identifiable {
+nonisolated struct TransportLine: Identifiable, Sendable {
     let id = UUID()
     let type: TransportType
     let lineId: String  // ex: "1", "A", "T3a"
@@ -276,7 +277,7 @@ struct TransportLine: Identifiable {
     }
 }
 
-struct TrafficInfo: Identifiable {
+nonisolated struct TrafficInfo: Identifiable, Sendable {
     let id: String
     let title: String
     let message: String
@@ -308,7 +309,7 @@ struct TrafficInfo: Identifiable {
     }
 }
 
-enum TrafficPeriod {
+nonisolated enum TrafficPeriod: Sendable {
     case active
     case future
     case past
@@ -336,7 +337,7 @@ struct LineReportResponse: Codable {
     }
 }
 
-struct Disruption: Codable, Identifiable {
+nonisolated struct Disruption: Codable, Identifiable, Sendable {
     let id: String
     let status: String?
     let cause: String?
@@ -359,7 +360,7 @@ struct Disruption: Codable, Identifiable {
         case updatedAt = "updated_at"
     }
 
-    struct Severity: Codable {
+    nonisolated struct Severity: Codable, Sendable {
         let color: String?
         let priority: Int?
         let name: String?
@@ -367,22 +368,22 @@ struct Disruption: Codable, Identifiable {
     }
 }
 
-struct DisruptionMessage: Codable {
+nonisolated struct DisruptionMessage: Codable, Sendable {
     let text: String?
     let channel: Channel?
 
-    struct Channel: Codable {
+    nonisolated struct Channel: Codable, Sendable {
         let name: String?
         let content_type: String?
     }
 }
 
-struct ApplicationPeriod: Codable {
+nonisolated struct ApplicationPeriod: Codable, Sendable {
     let begin: String
     let end: String
 }
 
-struct ImpactedObject: Codable {
+nonisolated struct ImpactedObject: Codable, Sendable {
     let ptObject: PtObject?
     let impactedStops: [ImpactedStop]?
     let impactedSection: ImpactedSection?
@@ -394,13 +395,13 @@ struct ImpactedObject: Codable {
     }
 }
 
-struct PtObject: Codable {
+nonisolated struct PtObject: Codable, Sendable {
     let id: String?
     let name: String?
     let line: NavitiaLine?  // Renamed to avoid conflict with TransportLine
 
     // Helper struct for nested Line object in Navitia response
-    struct NavitiaLine: Codable {
+    nonisolated struct NavitiaLine: Codable, Sendable {
         let id: String?
         let code: String?
         let name: String?
@@ -418,13 +419,13 @@ struct PtObject: Codable {
         }
     }
 
-    struct CommercialMode: Codable {
+    nonisolated struct CommercialMode: Codable, Sendable {
         let id: String?
         let name: String?  // "Metro", "RER", etc.
     }
 }
 
-struct ImpactedStop: Codable {
+nonisolated struct ImpactedStop: Codable, Sendable {
     let stopPoint: StopPointInfo?
     let cause: String?
 
@@ -433,17 +434,17 @@ struct ImpactedStop: Codable {
         case cause
     }
 
-    struct StopPointInfo: Codable {
+    nonisolated struct StopPointInfo: Codable, Sendable {
         let id: String?
         let name: String?
     }
 }
 
-struct ImpactedSection: Codable {
+nonisolated struct ImpactedSection: Codable, Sendable {
     let from: SectionPoint?
     let to: SectionPoint?
 
-    struct SectionPoint: Codable {
+    nonisolated struct SectionPoint: Codable, Sendable {
         let name: String?
         let id: String?
     }
@@ -479,7 +480,7 @@ struct RouteScheduleResponse: Codable {
         let commercial_modes: [CommercialMode]?
     }
     
-    struct CommercialMode: Codable {
+    nonisolated struct CommercialMode: Codable, Sendable {
         let id: String
         let name: String
     }

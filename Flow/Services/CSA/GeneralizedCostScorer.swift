@@ -3,7 +3,7 @@ import Foundation
 // MARK: - Système de scoring en Temps Perçu & Dominance de Pareto (Phase 4)
 
 /// Détail des composantes du coût généralisé d'un itinéraire CSA.
-struct CSAScoreBreakdown: Sendable, Equatable {
+nonisolated struct CSAScoreBreakdown: Sendable, Equatable {
     let totalDurationSeconds: Int32
     let transferCount: Int
     let walkingSeconds: Int32
@@ -18,7 +18,7 @@ struct CSAScoreBreakdown: Sendable, Equatable {
 }
 
 /// Itinéraire CSA enrichi de son score multi-critères (temps perçu en secondes équivalentes).
-struct ScoredJourney: Sendable, Equatable {
+nonisolated struct ScoredJourney: Sendable, Equatable {
     let journey: CSAJourney
     let score: Double
     let breakdown: CSAScoreBreakdown
@@ -26,7 +26,7 @@ struct ScoredJourney: Sendable, Equatable {
 
 /// Évaluateur multi-critères de coût généralisé (Temps perçu) :
 /// `Score = T_total + (P_changement × N_corr) + (α × T_marche) + (β × T_attente) + M_confort`
-struct GeneralizedCostScorer: Sendable, Equatable {
+nonisolated struct GeneralizedCostScorer: Sendable, Equatable {
     /// Pénalité fixe par correspondance ($P_{\text{changement}}$, défaut : 360 s = 6 min).
     var transferPenaltySeconds: Double
     /// Coefficient de pénibilité de la marche ($\alpha$, défaut : 1.6).

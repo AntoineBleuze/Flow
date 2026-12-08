@@ -15,6 +15,7 @@ struct AppMapView: View {
 
     @ObservedObject var data = MapDataService.shared
     @ObservedObject var navigationManager = NavigationManager.shared
+    @ObservedObject private var preferences = UserPreferencesManager.shared
 
     private var selectedStationBinding: Binding<MapStation?> {
         Binding(
@@ -111,6 +112,50 @@ struct AppMapView: View {
                     .transition(.move(edge: .top).combined(with: .opacity))
                     .zIndex(20)
                 }
+
+                if showControls, let platformPlan = coordinator.highlightedStationPlatform {
+                    VStack {
+                        HStack(spacing: 10) {
+                            Image(systemName: "train.side.front.car")
+                                .font(.system(size: 16, weight: .bold))
+                                .foregroundColor(.blue)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(platformPlan.stationName)
+                                    .font(.system(.subheadline, design: .rounded).weight(.bold))
+                                    .foregroundColor(.primary)
+                                    .lineLimit(1)
+                                if let track = platformPlan.selectedTrackRef, !track.isEmpty {
+                                    Text("Plan des quais • Voie \(track)")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundColor(.blue)
+                                } else {
+                                    Text("Plan des quais (\(platformPlan.platforms.count) quais)")
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                }
+                            }
+                            Button(action: {
+                                coordinator.clearHighlightedPlatform()
+                            }) {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 20, weight: .semibold))
+                                    .foregroundColor(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .glassEffect(.regular.interactive(), in: Capsule())
+                        .shadow(color: Color.black.opacity(0.22), radius: 8, y: 4)
+                        .padding(.top, 58)
+
+                        Spacer()
+                    }
+                    .padding(.leading, leadingPanelInset)
+                    .frame(maxWidth: .infinity)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .zIndex(20)
+                }
                 
                 if showControls {
                     let toolbarMetrics = mapToolbarMetrics(for: mapGeo.size)
@@ -126,8 +171,8 @@ struct AppMapView: View {
                 }
 
             #if canImport(UIKit)
-            // iPad: Station detail panel at bottom-left (resizable) - only when not in Duo dual-screen mode
-            if duoPosture != .unfoldedDualScreen && UIDevice.current.userInterfaceIdiom == .pad, let station = coordinator.selectedStation {
+            // iPad: Station or LiveVehicle detail panel at bottom-left (resizable) - only when not in Duo dual-screen mode
+            if duoPosture != .unfoldedDualScreen && UIDevice.current.userInterfaceIdiom == .pad && (coordinator.selectedStation != nil || coordinator.selectedLiveVehicle != nil) {
                 GeometryReader { geometry in
                     let maxAvailableHeight = geometry.size.height - 96
                     VStack {
@@ -155,14 +200,25 @@ struct AppMapView: View {
                                             }
                                     )
 
-                                StationDetailSheet(
-                                    station: station,
-                                    onDismiss: {
-                                         withAnimation(.easeInOut(duration: 0.3)) {
-                                             coordinator.selectedStation = nil
-                                         }
-                                    }
-                                )
+                                if let station = coordinator.selectedStation {
+                                    StationDetailSheet(
+                                        station: station,
+                                        onDismiss: {
+                                            withAnimation(.easeInOut(duration: 0.3)) {
+                                                coordinator.selectedStation = nil
+                                            }
+                                        }
+                                    )
+                                } else if let liveVehicle = coordinator.selectedLiveVehicle {
+                                    LiveVehicleDetailSheet(
+                                        initialVehicle: liveVehicle,
+                                        onDismiss: {
+                                            withAnimation(.easeInOut(duration: 0.3)) {
+                                                coordinator.clearLiveVehicle()
+                                            }
+                                        }
+                                    )
+                                }
                             }
                             .frame(width: 380, height: min(maxAvailableHeight, max(350, iPadPanelHeight - iPadPanelDragOffset)))
                             .background(colorScheme == .dark ? Color.black.opacity(0.05) : Color.white.opacity(0.05))
@@ -314,6 +370,26 @@ struct AppMapView: View {
                                     }
                                 }
                             }
+                        }
+
+                        Divider()
+
+                        Button(action: {
+                            preferences.showLiveVehiclesOnMap.toggle()
+                        }) {
+                            Label(
+                                "Trains en direct",
+                                systemImage: preferences.showLiveVehiclesOnMap ? "checkmark" : "sparkles"
+                            )
+                        }
+
+                        Button(action: {
+                            preferences.showBusPolylinesOnMap.toggle()
+                        }) {
+                            Label(
+                                "Lignes de bus",
+                                systemImage: preferences.showBusPolylinesOnMap ? "checkmark" : "bus"
+                            )
                         }
                     } label: {
                         Image(systemName: data.activeCategories.count < 4 ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")

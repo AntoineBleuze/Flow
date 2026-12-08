@@ -1,0 +1,2333 @@
+{
+  "stations": [
+    {
+      "uicCode": "87271494",
+      "name": "Aéroport Charles de Gaulle 2 TGV",
+      "cityId": "paris",
+      "lat": 49.003652,
+      "lon": 2.570892,
+      "services": [
+        "OUIGO",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "aeroport charles de gaulle 2 tgv",
+        "aeroport-charles-de-gaulle-2-tgv",
+        "cdg 2 tgv",
+        "aeroport cdg 2 tgv",
+        "roissy cdg tgv",
+        "charles de gaulle 2",
+        "ryt"
+      ]
+    },
+    {
+      "uicCode": "87545244",
+      "name": "Juvisy",
+      "cityId": "paris",
+      "lat": 48.68917,
+      "lon": 2.38267,
+      "services": [
+        "OUIGO"
+      ],
+      "aliases": [
+        "juvisy",
+        "juvisy sur orge",
+        "juvisy-sur-orge",
+        "gare de juvisy",
+        "jys"
+      ]
+    },
+    {
+      "uicCode": "87111849",
+      "name": "Marne-la-Vallée Chessy",
+      "cityId": "paris",
+      "lat": 48.869856,
+      "lon": 2.78272,
+      "services": [
+        "OUIGO",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "marne la vallee chessy",
+        "marne-la-vallee-chessy",
+        "mlv"
+      ]
+    },
+    {
+      "uicCode": "87393702",
+      "name": "Massy TGV",
+      "cityId": "paris",
+      "lat": 48.725758,
+      "lon": 2.261254,
+      "services": [
+        "OUIGO",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "massy tgv",
+        "massy-tgv",
+        "mpw"
+      ]
+    },
+    {
+      "uicCode": "87547000",
+      "name": "Paris Austerlitz",
+      "cityId": "paris",
+      "lat": 48.842285,
+      "lon": 2.364891,
+      "services": [
+        "Intercités",
+        "Intercités de nuit",
+        "OUIGO",
+        "TER"
+      ],
+      "aliases": [
+        "paris austerlitz",
+        "paris-austerlitz",
+        "austerlitz",
+        "gare d austerlitz",
+        "paz"
+      ]
+    },
+    {
+      "uicCode": "87686667",
+      "name": "Paris Bercy",
+      "cityId": "paris",
+      "lat": 48.83917,
+      "lon": 2.38278,
+      "services": [
+        "Intercités",
+        "TER"
+      ],
+      "aliases": [
+        "paris bercy",
+        "paris-bercy",
+        "paris bercy bourgogne pays d auvergne",
+        "paris-bercy-bourgogne-pays-d-auvergne",
+        "gare de bercy",
+        "bercy",
+        "paris bercy bourgogne - pays d auvergne",
+        "pby"
+      ]
+    },
+    {
+      "uicCode": "87686006",
+      "name": "Paris Gare de Lyon",
+      "cityId": "paris",
+      "lat": 48.844888,
+      "lon": 2.37352,
+      "services": [
+        "Intercités",
+        "OUIGO",
+        "TER",
+        "TGV INOUI",
+        "TGV Lyria"
+      ],
+      "aliases": [
+        "paris gare de lyon",
+        "paris-gare-de-lyon",
+        "gare de lyon",
+        "paris lyon",
+        "ply"
+      ]
+    },
+    {
+      "uicCode": "87113001",
+      "name": "Paris Gare de l'Est",
+      "cityId": "paris",
+      "lat": 48.876742,
+      "lon": 2.358424,
+      "services": [
+        "ICE",
+        "OUIGO",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "paris gare de l est",
+        "paris-gare-de-l-est",
+        "paris est",
+        "paris-est",
+        "gare de l est",
+        "pes"
+      ]
+    },
+    {
+      "uicCode": "87271007",
+      "name": "Paris Gare du Nord",
+      "cityId": "paris",
+      "lat": 48.880185,
+      "lon": 2.355151,
+      "services": [
+        "TER",
+        "TGV INOUI",
+        "Eurostar"
+      ],
+      "aliases": [
+        "paris gare du nord",
+        "paris-gare-du-nord",
+        "gare du nord",
+        "paris nord",
+        "paris-nord",
+        "pno"
+      ]
+    },
+    {
+      "uicCode": "87391003",
+      "name": "Paris Montparnasse",
+      "cityId": "paris",
+      "lat": 48.841172,
+      "lon": 2.320514,
+      "services": [
+        "OUIGO",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "paris montparnasse",
+        "paris-montparnasse",
+        "montparnasse",
+        "gare montparnasse",
+        "pmp"
+      ]
+    },
+    {
+      "uicCode": "87384008",
+      "name": "Paris Saint-Lazare",
+      "cityId": "paris",
+      "lat": 48.876242,
+      "lon": 2.325331,
+      "services": [
+        "TER"
+      ],
+      "aliases": [
+        "paris saint lazare",
+        "paris-saint-lazare",
+        "saint-lazare",
+        "st-lazare",
+        "gare saint-lazare",
+        "psl",
+        "paris st lazare"
+      ]
+    },
+    {
+      "uicCode": "87393009",
+      "name": "Versailles Chantiers",
+      "cityId": "paris",
+      "lat": 48.795826,
+      "lon": 2.135883,
+      "services": [
+        "OUIGO",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "versailles chantiers",
+        "versailles-chantiers",
+        "vcr"
+      ]
+    },
+    {
+      "uicCode": "87282624",
+      "name": "Lyon Jean Macé",
+      "cityId": "lyon",
+      "lat": 45.74495,
+      "lon": 4.84139,
+      "services": [
+        "TER"
+      ],
+      "aliases": [
+        "lyon jean mace",
+        "lyon-jean-mace",
+        "ljc"
+      ]
+    },
+    {
+      "uicCode": "87723197",
+      "name": "Lyon Part-Dieu",
+      "cityId": "lyon",
+      "lat": 45.760559,
+      "lon": 4.859355,
+      "services": [
+        "ICE",
+        "Intercités",
+        "OUIGO",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "lyon part dieu",
+        "lyon-part-dieu",
+        "part-dieu",
+        "part dieu",
+        "lyd"
+      ]
+    },
+    {
+      "uicCode": "87722025",
+      "name": "Lyon Perrache",
+      "cityId": "lyon",
+      "lat": 45.748476,
+      "lon": 4.825733,
+      "services": [
+        "Intercités",
+        "OUIGO",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "lyon perrache",
+        "lyon-perrache",
+        "lpr"
+      ]
+    },
+    {
+      "uicCode": "87762906",
+      "name": "Lyon Saint-Exupéry TGV",
+      "cityId": "lyon",
+      "lat": 45.721109,
+      "lon": 5.074969,
+      "services": [
+        "OUIGO",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "lyon saint exupery tgv",
+        "lyon-saint-exupery-tgv",
+        "sxa",
+        "lyon st exupery tgv"
+      ]
+    },
+    {
+      "uicCode": "87751081",
+      "name": "Marseille Blancarde",
+      "cityId": "marseille",
+      "lat": 43.296144,
+      "lon": 5.406559,
+      "services": [
+        "Intercités de nuit",
+        "TER"
+      ],
+      "aliases": [
+        "marseille blancarde",
+        "marseille-blancarde",
+        "mbc"
+      ]
+    },
+    {
+      "uicCode": "87751008",
+      "name": "Marseille Saint-Charles",
+      "cityId": "marseille",
+      "lat": 43.302666,
+      "lon": 5.380407,
+      "services": [
+        "ICE",
+        "Intercités",
+        "OUIGO",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "marseille saint charles",
+        "marseille-saint-charles",
+        "marseille st-charles",
+        "saint-charles",
+        "st-charles",
+        "msc",
+        "marseille st charles"
+      ]
+    },
+    {
+      "uicCode": "87581009",
+      "name": "Bordeaux Saint-Jean",
+      "cityId": "bordeaux",
+      "lat": 44.825873,
+      "lon": -0.556697,
+      "services": [
+        "Intercités",
+        "OUIGO",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "bordeaux saint jean",
+        "bordeaux-saint-jean",
+        "bordeaux st-jean",
+        "saint-jean",
+        "bxj",
+        "bordeaux st jean"
+      ]
+    },
+    {
+      "uicCode": "87611004",
+      "name": "Toulouse Matabiau",
+      "cityId": "toulouse",
+      "lat": 43.611206,
+      "lon": 1.453616,
+      "services": [
+        "Intercités",
+        "Intercités de nuit",
+        "OUIGO",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "toulouse matabiau",
+        "toulouse-matabiau",
+        "tse"
+      ]
+    },
+    {
+      "uicCode": "87223263",
+      "name": "Lille Europe",
+      "cityId": "lille",
+      "lat": 50.639224,
+      "lon": 3.075796,
+      "services": [
+        "TER",
+        "TGV INOUI",
+        "Eurostar"
+      ],
+      "aliases": [
+        "lille europe",
+        "lille-europe",
+        "lew"
+      ]
+    },
+    {
+      "uicCode": "87286005",
+      "name": "Lille Flandres",
+      "cityId": "lille",
+      "lat": 50.636577,
+      "lon": 3.06987,
+      "services": [
+        "OUIGO",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "lille flandres",
+        "lille-flandres",
+        "llf"
+      ]
+    },
+    {
+      "uicCode": "87481002",
+      "name": "Nantes",
+      "cityId": "nantes",
+      "lat": 47.216148,
+      "lon": -1.542356,
+      "services": [
+        "Intercités",
+        "OUIGO",
+        "TER",
+        "TGV INOUI",
+        "Tram-train"
+      ],
+      "aliases": [
+        "nantes",
+        "nts"
+      ]
+    },
+    {
+      "uicCode": "87212027",
+      "name": "Strasbourg",
+      "cityId": "strasbourg",
+      "lat": 48.584967,
+      "lon": 7.734584,
+      "services": [
+        "ICE",
+        "OUIGO",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "strasbourg",
+        "stg"
+      ]
+    },
+    {
+      "uicCode": "87471003",
+      "name": "Rennes",
+      "cityId": "rennes",
+      "lat": 48.103517,
+      "lon": -1.672744,
+      "services": [
+        "OUIGO",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "rennes",
+        "res"
+      ]
+    },
+    {
+      "uicCode": "87773002",
+      "name": "Montpellier Saint-Roch",
+      "cityId": "montpellier",
+      "lat": 43.604738,
+      "lon": 3.880674,
+      "services": [
+        "Intercités",
+        "Intercités de nuit",
+        "OUIGO",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "montpellier saint roch",
+        "montpellier-saint-roch",
+        "montpellier st-roch",
+        "saint-roch",
+        "mpl",
+        "montpellier st roch"
+      ]
+    },
+    {
+      "uicCode": "87688887",
+      "name": "Montpellier Sud de France",
+      "cityId": "montpellier",
+      "lat": 43.594787,
+      "lon": 3.924623,
+      "services": [
+        "OUIGO",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "montpellier sud de france",
+        "montpellier-sud-de-france",
+        "msf"
+      ]
+    },
+    {
+      "uicCode": "87756254",
+      "name": "Nice Saint-Augustin",
+      "cityId": "nice",
+      "lat": 43.670728,
+      "lon": 7.216199,
+      "services": [
+        "TER"
+      ],
+      "aliases": [
+        "nice saint augustin",
+        "nice-saint-augustin",
+        "nice st-augustin",
+        "saint-augustin",
+        "nia",
+        "nice st augustin"
+      ]
+    },
+    {
+      "uicCode": "87756056",
+      "name": "Nice-Ville",
+      "cityId": "nice",
+      "lat": 43.704556,
+      "lon": 7.261904,
+      "services": [
+        "Intercités de nuit",
+        "OUIGO",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "nice ville",
+        "nice-ville",
+        "nice",
+        "gare de nice",
+        "nic"
+      ]
+    },
+    {
+      "uicCode": "87586008",
+      "name": "Agen",
+      "cityId": null,
+      "lat": 44.208311,
+      "lon": 0.620932,
+      "services": [
+        "Intercités",
+        "OUIGO",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "agen",
+        "agn"
+      ]
+    },
+    {
+      "uicCode": "87319012",
+      "name": "Aix-en-Provence TGV",
+      "cityId": null,
+      "lat": 43.455237,
+      "lon": 5.317534,
+      "services": [
+        "ICE",
+        "OUIGO",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "aix en provence tgv",
+        "aix-en-provence-tgv",
+        "axv"
+      ]
+    },
+    {
+      "uicCode": "87313874",
+      "name": "Amiens",
+      "cityId": null,
+      "lat": 49.890746,
+      "lon": 2.312592,
+      "services": [
+        "TER"
+      ],
+      "aliases": [
+        "amiens",
+        "ams"
+      ]
+    },
+    {
+      "uicCode": "87484006",
+      "name": "Angers Saint-Laud",
+      "cityId": null,
+      "lat": 47.464647,
+      "lon": -0.55682,
+      "services": [
+        "Intercités",
+        "OUIGO",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "angers saint laud",
+        "angers-saint-laud",
+        "asl",
+        "angers st laud"
+      ]
+    },
+    {
+      "uicCode": "87583005",
+      "name": "Angoulême",
+      "cityId": null,
+      "lat": 45.653572,
+      "lon": 0.164608,
+      "services": [
+        "OUIGO",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "angouleme",
+        "ang"
+      ]
+    },
+    {
+      "uicCode": "87746008",
+      "name": "Annecy",
+      "cityId": null,
+      "lat": 45.901965,
+      "lon": 6.121835,
+      "services": [
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "annecy",
+        "any"
+      ]
+    },
+    {
+      "uicCode": "87757674",
+      "name": "Antibes",
+      "cityId": null,
+      "lat": 43.585784,
+      "lon": 7.119498,
+      "services": [
+        "Intercités de nuit",
+        "OUIGO",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "antibes",
+        "atb"
+      ]
+    },
+    {
+      "uicCode": "87342014",
+      "name": "Arras",
+      "cityId": null,
+      "lat": 50.286673,
+      "lon": 2.781942,
+      "services": [
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "arras",
+        "arr"
+      ]
+    },
+    {
+      "uicCode": "87476200",
+      "name": "Auray",
+      "cityId": null,
+      "lat": 47.68022,
+      "lon": -2.999995,
+      "services": [
+        "OUIGO",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "auray",
+        "ary"
+      ]
+    },
+    {
+      "uicCode": "87765008",
+      "name": "Avignon Centre",
+      "cityId": null,
+      "lat": 43.9419,
+      "lon": 4.805281,
+      "services": [
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "avignon centre",
+        "avignon-centre",
+        "avi"
+      ]
+    },
+    {
+      "uicCode": "87318964",
+      "name": "Avignon TGV",
+      "cityId": null,
+      "lat": 43.921586,
+      "lon": 4.786079,
+      "services": [
+        "ICE",
+        "OUIGO",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "avignon tgv",
+        "avignon-tgv",
+        "avv"
+      ]
+    },
+    {
+      "uicCode": "87673004",
+      "name": "Bayonne",
+      "cityId": null,
+      "lat": 43.496801,
+      "lon": -1.470306,
+      "services": [
+        "Intercités",
+        "Intercités de nuit",
+        "OUIGO",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "bayonne",
+        "bye"
+      ]
+    },
+    {
+      "uicCode": "87300822",
+      "name": "Belfort - Montbéliard TGV",
+      "cityId": null,
+      "lat": 47.585937,
+      "lon": 6.897687,
+      "services": [
+        "ICE",
+        "OUIGO",
+        "TGV INOUI",
+        "TGV Lyria"
+      ],
+      "aliases": [
+        "belfort montbeliard tgv",
+        "belfort-montbeliard-tgv",
+        "bfb"
+      ]
+    },
+    {
+      "uicCode": "87745000",
+      "name": "Bellegarde-sur-Valserine",
+      "cityId": null,
+      "lat": 46.109425,
+      "lon": 5.823483,
+      "services": [
+        "TER",
+        "TGV INOUI",
+        "TGV Lyria"
+      ],
+      "aliases": [
+        "bellegarde sur valserine",
+        "bellegarde-sur-valserine",
+        "bgd"
+      ]
+    },
+    {
+      "uicCode": "87444299",
+      "name": "Bernay",
+      "cityId": null,
+      "lat": 49.087102,
+      "lon": 0.595634,
+      "services": [
+        "TER"
+      ],
+      "aliases": [
+        "bernay",
+        "bey"
+      ]
+    },
+    {
+      "uicCode": "87300863",
+      "name": "Besançon Franche-Comté TGV",
+      "cityId": null,
+      "lat": 47.307361,
+      "lon": 5.953195,
+      "services": [
+        "ICE",
+        "OUIGO",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "besancon franche comte tgv",
+        "besancon-franche-comte-tgv",
+        "bfc"
+      ]
+    },
+    {
+      "uicCode": "87718007",
+      "name": "Besançon Viotte",
+      "cityId": null,
+      "lat": 47.247019,
+      "lon": 6.022003,
+      "services": [
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "besancon viotte",
+        "besancon-viotte",
+        "bnv"
+      ]
+    },
+    {
+      "uicCode": "87673400",
+      "name": "Biarritz",
+      "cityId": null,
+      "lat": 43.459397,
+      "lon": -1.545915,
+      "services": [
+        "Intercités",
+        "OUIGO",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "biarritz",
+        "biz"
+      ]
+    },
+    {
+      "uicCode": "87574004",
+      "name": "Blois - Chambord",
+      "cityId": null,
+      "lat": 47.585445,
+      "lon": 1.323823,
+      "services": [
+        "OUIGO",
+        "TER"
+      ],
+      "aliases": [
+        "blois chambord",
+        "blois-chambord",
+        "blo"
+      ]
+    },
+    {
+      "uicCode": "87743005",
+      "name": "Bourg-en-Bresse",
+      "cityId": null,
+      "lat": 46.200351,
+      "lon": 5.215063,
+      "services": [
+        "TER",
+        "TGV Lyria"
+      ],
+      "aliases": [
+        "bourg en bresse",
+        "bourg-en-bresse",
+        "bgb"
+      ]
+    },
+    {
+      "uicCode": "87576207",
+      "name": "Bourges",
+      "cityId": null,
+      "lat": 47.094145,
+      "lon": 2.394255,
+      "services": [
+        "Intercités",
+        "TER"
+      ],
+      "aliases": [
+        "bourges",
+        "bgs"
+      ]
+    },
+    {
+      "uicCode": "87474007",
+      "name": "Brest",
+      "cityId": null,
+      "lat": 48.38811,
+      "lon": -4.478903,
+      "services": [
+        "OUIGO",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "brest",
+        "brt"
+      ]
+    },
+    {
+      "uicCode": "87594002",
+      "name": "Brive-la-Gaillarde",
+      "cityId": null,
+      "lat": 45.152618,
+      "lon": 1.528655,
+      "services": [
+        "Intercités",
+        "TER"
+      ],
+      "aliases": [
+        "brive la gaillarde",
+        "brive-la-gaillarde",
+        "blg"
+      ]
+    },
+    {
+      "uicCode": "87781005",
+      "name": "Béziers",
+      "cityId": null,
+      "lat": 43.33633,
+      "lon": 3.218873,
+      "services": [
+        "Intercités",
+        "Intercités de nuit",
+        "OUIGO",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "beziers",
+        "bzs"
+      ]
+    },
+    {
+      "uicCode": "87444000",
+      "name": "Caen",
+      "cityId": null,
+      "lat": 49.176354,
+      "lon": -0.347613,
+      "services": [
+        "TER"
+      ],
+      "aliases": [
+        "caen",
+        "cae"
+      ]
+    },
+    {
+      "uicCode": "87281071",
+      "name": "Calais - Fréthun",
+      "cityId": null,
+      "lat": 50.901221,
+      "lon": 1.810891,
+      "services": [
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "calais frethun",
+        "calais-frethun",
+        "fhs"
+      ]
+    },
+    {
+      "uicCode": "87757625",
+      "name": "Cannes",
+      "cityId": null,
+      "lat": 43.553839,
+      "lon": 7.019682,
+      "services": [
+        "Intercités de nuit",
+        "OUIGO",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "cannes",
+        "can"
+      ]
+    },
+    {
+      "uicCode": "87615286",
+      "name": "Carcassonne",
+      "cityId": null,
+      "lat": 43.218029,
+      "lon": 2.351824,
+      "services": [
+        "Intercités",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "carcassonne",
+        "cne"
+      ]
+    },
+    {
+      "uicCode": "87725002",
+      "name": "Chalon-sur-Saône",
+      "cityId": null,
+      "lat": 46.781612,
+      "lon": 4.843454,
+      "services": [
+        "ICE",
+        "Intercités",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "chalon sur saone",
+        "chalon-sur-saone",
+        "css"
+      ]
+    },
+    {
+      "uicCode": "87741009",
+      "name": "Chambéry - Challes-les-Eaux",
+      "cityId": null,
+      "lat": 45.571302,
+      "lon": 5.919547,
+      "services": [
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "chambery challes les eaux",
+        "chambery-challes-les-eaux",
+        "crl"
+      ]
+    },
+    {
+      "uicCode": "87171926",
+      "name": "Champagne-Ardenne TGV",
+      "cityId": null,
+      "lat": 49.214806,
+      "lon": 3.994632,
+      "services": [
+        "OUIGO",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "champagne ardenne tgv",
+        "champagne-ardenne-tgv",
+        "cgv"
+      ]
+    },
+    {
+      "uicCode": "87444877",
+      "name": "Cherbourg-en-Cotentin",
+      "cityId": null,
+      "lat": 49.633505,
+      "lon": -1.621515,
+      "services": [
+        "TER"
+      ],
+      "aliases": [
+        "cherbourg en cotentin",
+        "cherbourg-en-cotentin",
+        "cbu"
+      ]
+    },
+    {
+      "uicCode": "87174003",
+      "name": "Châlons-en-Champagne",
+      "cityId": null,
+      "lat": 48.955252,
+      "lon": 4.348656,
+      "services": [
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "chalons en champagne",
+        "chalons-en-champagne",
+        "cmp"
+      ]
+    },
+    {
+      "uicCode": "87597005",
+      "name": "Châteauroux",
+      "cityId": null,
+      "lat": 46.809737,
+      "lon": 1.699536,
+      "services": [
+        "Intercités",
+        "TER"
+      ],
+      "aliases": [
+        "chateauroux",
+        "ctx"
+      ]
+    },
+    {
+      "uicCode": "87734004",
+      "name": "Clermont-Ferrand",
+      "cityId": null,
+      "lat": 45.778945,
+      "lon": 3.100543,
+      "services": [
+        "Intercités",
+        "TER"
+      ],
+      "aliases": [
+        "clermont ferrand",
+        "clermont-ferrand",
+        "clf"
+      ]
+    },
+    {
+      "uicCode": "87182014",
+      "name": "Colmar",
+      "cityId": null,
+      "lat": 48.073201,
+      "lon": 7.346967,
+      "services": [
+        "OUIGO",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "colmar",
+        "cmr"
+      ]
+    },
+    {
+      "uicCode": "87673202",
+      "name": "Dax",
+      "cityId": null,
+      "lat": 43.720472,
+      "lon": -1.050301,
+      "services": [
+        "Intercités de nuit",
+        "OUIGO",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "dax"
+      ]
+    },
+    {
+      "uicCode": "87713040",
+      "name": "Dijon",
+      "cityId": null,
+      "lat": 47.32337,
+      "lon": 5.027208,
+      "services": [
+        "Intercités",
+        "OUIGO",
+        "TER",
+        "TGV INOUI",
+        "TGV Lyria"
+      ],
+      "aliases": [
+        "dijon",
+        "djv"
+      ]
+    },
+    {
+      "uicCode": "87345009",
+      "name": "Douai",
+      "cityId": null,
+      "lat": 50.371677,
+      "lon": 3.089986,
+      "services": [
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "douai",
+        "doi"
+      ]
+    },
+    {
+      "uicCode": "87281006",
+      "name": "Dunkerque",
+      "cityId": null,
+      "lat": 51.03047,
+      "lon": 2.368961,
+      "services": [
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "dunkerque",
+        "dkq"
+      ]
+    },
+    {
+      "uicCode": "87747006",
+      "name": "Grenoble",
+      "cityId": null,
+      "lat": 45.191493,
+      "lon": 5.714584,
+      "services": [
+        "OUIGO",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "grenoble",
+        "gre"
+      ]
+    },
+    {
+      "uicCode": "87473207",
+      "name": "Guingamp",
+      "cityId": null,
+      "lat": 48.555659,
+      "lon": -3.143343,
+      "services": [
+        "OUIGO",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "guingamp",
+        "ggp"
+      ]
+    },
+    {
+      "uicCode": "87313882",
+      "name": "Haute Picardie TGV",
+      "cityId": null,
+      "lat": 49.859182,
+      "lon": 2.8319,
+      "services": [
+        "OUIGO",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "haute picardie tgv",
+        "haute-picardie-tgv",
+        "hpi"
+      ]
+    },
+    {
+      "uicCode": "87683243",
+      "name": "Joigny",
+      "cityId": null,
+      "lat": 47.973843,
+      "lon": 3.393082,
+      "services": [
+        "TER"
+      ],
+      "aliases": [
+        "joigny",
+        "joi"
+      ]
+    },
+    {
+      "uicCode": "87481754",
+      "name": "La Baule-Escoublac",
+      "cityId": null,
+      "lat": 47.28869,
+      "lon": -2.389102,
+      "services": [
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "la baule escoublac",
+        "la-baule-escoublac",
+        "lbe"
+      ]
+    },
+    {
+      "uicCode": "87486019",
+      "name": "La Roche-sur-Yon",
+      "cityId": null,
+      "lat": 46.67212,
+      "lon": -1.435621,
+      "services": [
+        "Intercités",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "la roche sur yon",
+        "la-roche-sur-yon",
+        "lry"
+      ]
+    },
+    {
+      "uicCode": "87485003",
+      "name": "La Rochelle",
+      "cityId": null,
+      "lat": 46.15269,
+      "lon": -1.145305,
+      "services": [
+        "Intercités",
+        "OUIGO",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "la rochelle",
+        "la-rochelle",
+        "lre"
+      ]
+    },
+    {
+      "uicCode": "87683268",
+      "name": "Laroche - Migennes",
+      "cityId": null,
+      "lat": 47.960998,
+      "lon": 3.513191,
+      "services": [
+        "TER"
+      ],
+      "aliases": [
+        "laroche migennes",
+        "laroche-migennes",
+        "lar"
+      ]
+    },
+    {
+      "uicCode": "87478404",
+      "name": "Laval",
+      "cityId": null,
+      "lat": 48.076206,
+      "lon": -0.760907,
+      "services": [
+        "OUIGO",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "laval",
+        "lal"
+      ]
+    },
+    {
+      "uicCode": "87694109",
+      "name": "Le Creusot - Montceau-les-Mines - Montchanin TGV",
+      "cityId": null,
+      "lat": 46.765343,
+      "lon": 4.499513,
+      "services": [
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "le creusot montceau les mines montchanin tgv",
+        "le-creusot-montceau-les-mines-montchanin-tgv",
+        "lcm"
+      ]
+    },
+    {
+      "uicCode": "87413013",
+      "name": "Le Havre",
+      "cityId": null,
+      "lat": 49.492996,
+      "lon": 0.125677,
+      "services": [
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "le havre",
+        "le-havre",
+        "lha"
+      ]
+    },
+    {
+      "uicCode": "87396002",
+      "name": "Le Mans",
+      "cityId": null,
+      "lat": 47.995689,
+      "lon": 0.192578,
+      "services": [
+        "OUIGO",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "le mans",
+        "le-mans",
+        "len"
+      ]
+    },
+    {
+      "uicCode": "87755447",
+      "name": "Les Arcs - Draguignan",
+      "cityId": null,
+      "lat": 43.455524,
+      "lon": 6.482498,
+      "services": [
+        "Intercités de nuit",
+        "OUIGO",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "les arcs draguignan",
+        "les-arcs-draguignan",
+        "lac"
+      ]
+    },
+    {
+      "uicCode": "87543017",
+      "name": "Les Aubrais",
+      "cityId": null,
+      "lat": 47.926801,
+      "lon": 1.906629,
+      "services": [
+        "Intercités",
+        "Intercités de nuit",
+        "OUIGO",
+        "TER"
+      ],
+      "aliases": [
+        "les aubrais",
+        "les-aubrais",
+        "lab"
+      ]
+    },
+    {
+      "uicCode": "87592006",
+      "name": "Limoges Bénédictins",
+      "cityId": null,
+      "lat": 45.836089,
+      "lon": 1.267356,
+      "services": [
+        "Intercités",
+        "TER"
+      ],
+      "aliases": [
+        "limoges benedictins",
+        "limoges-benedictins",
+        "lim"
+      ]
+    },
+    {
+      "uicCode": "87444265",
+      "name": "Lisieux",
+      "cityId": null,
+      "lat": 49.138299,
+      "lon": 0.231143,
+      "services": [
+        "TER"
+      ],
+      "aliases": [
+        "lisieux",
+        "lis"
+      ]
+    },
+    {
+      "uicCode": "87313049",
+      "name": "Longueau",
+      "cityId": null,
+      "lat": 49.86344,
+      "lon": 2.35215,
+      "services": [
+        "TER"
+      ],
+      "aliases": [
+        "longueau",
+        "lua"
+      ]
+    },
+    {
+      "uicCode": "87476002",
+      "name": "Lorient Bretagne Sud",
+      "cityId": null,
+      "lat": 47.755597,
+      "lon": -3.366221,
+      "services": [
+        "OUIGO",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "lorient bretagne sud",
+        "lorient-bretagne-sud",
+        "lrt"
+      ]
+    },
+    {
+      "uicCode": "87142109",
+      "name": "Lorraine TGV",
+      "cityId": null,
+      "lat": 48.947773,
+      "lon": 6.169838,
+      "services": [
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "lorraine tgv",
+        "lorraine-tgv",
+        "tgl"
+      ]
+    },
+    {
+      "uicCode": "87671339",
+      "name": "Lourdes",
+      "cityId": null,
+      "lat": 43.10037,
+      "lon": -0.042174,
+      "services": [
+        "Intercités",
+        "Intercités de nuit",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "lourdes",
+        "lds"
+      ]
+    },
+    {
+      "uicCode": "87184408",
+      "name": "Meroux",
+      "cityId": null,
+      "lat": 47.58659,
+      "lon": 6.89903,
+      "services": [
+        "TER"
+      ],
+      "aliases": [
+        "meroux",
+        "mox"
+      ]
+    },
+    {
+      "uicCode": "87192039",
+      "name": "Metz",
+      "cityId": null,
+      "lat": 49.109545,
+      "lon": 6.176593,
+      "services": [
+        "OUIGO",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "metz",
+        "mze"
+      ]
+    },
+    {
+      "uicCode": "87147322",
+      "name": "Meuse TGV",
+      "cityId": null,
+      "lat": 48.978549,
+      "lon": 5.270954,
+      "services": [
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "meuse tgv",
+        "meuse-tgv",
+        "tgm"
+      ]
+    },
+    {
+      "uicCode": "87684001",
+      "name": "Montargis",
+      "cityId": null,
+      "lat": 48.006862,
+      "lon": 2.742783,
+      "services": [
+        "TER"
+      ],
+      "aliases": [
+        "montargis",
+        "msr"
+      ]
+    },
+    {
+      "uicCode": "87611244",
+      "name": "Montauban Ville Bourbon",
+      "cityId": null,
+      "lat": 44.014387,
+      "lon": 1.341496,
+      "services": [
+        "Intercités",
+        "Intercités de nuit",
+        "OUIGO",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "montauban ville bourbon",
+        "montauban-ville-bourbon",
+        "mbn"
+      ]
+    },
+    {
+      "uicCode": "87764001",
+      "name": "Montélimar",
+      "cityId": null,
+      "lat": 44.559079,
+      "lon": 4.744792,
+      "services": [
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "montelimar",
+        "mtr"
+      ]
+    },
+    {
+      "uicCode": "87474338",
+      "name": "Morlaix",
+      "cityId": null,
+      "lat": 48.57797,
+      "lon": -3.832514,
+      "services": [
+        "OUIGO",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "morlaix",
+        "mxr"
+      ]
+    },
+    {
+      "uicCode": "87696328",
+      "name": "Moulins sur Allier",
+      "cityId": null,
+      "lat": 46.561346,
+      "lon": 3.338842,
+      "services": [
+        "Intercités",
+        "TER"
+      ],
+      "aliases": [
+        "moulins sur allier",
+        "moulins-sur-allier",
+        "msa"
+      ]
+    },
+    {
+      "uicCode": "87182063",
+      "name": "Mulhouse",
+      "cityId": null,
+      "lat": 47.742224,
+      "lon": 7.342396,
+      "services": [
+        "ICE",
+        "OUIGO",
+        "TER",
+        "TGV INOUI",
+        "TGV Lyria"
+      ],
+      "aliases": [
+        "mulhouse",
+        "mse"
+      ]
+    },
+    {
+      "uicCode": "87725705",
+      "name": "Mâcon Loché TGV",
+      "cityId": null,
+      "lat": 46.282884,
+      "lon": 4.778876,
+      "services": [
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "macon loche tgv",
+        "macon-loche-tgv",
+        "mlh"
+      ]
+    },
+    {
+      "uicCode": "87141002",
+      "name": "Nancy",
+      "cityId": null,
+      "lat": 48.689861,
+      "lon": 6.174583,
+      "services": [
+        "Intercités",
+        "OUIGO",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "nancy",
+        "ncy"
+      ]
+    },
+    {
+      "uicCode": "87781104",
+      "name": "Narbonne",
+      "cityId": null,
+      "lat": 43.190387,
+      "lon": 3.00591,
+      "services": [
+        "Intercités",
+        "Intercités de nuit",
+        "OUIGO",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "narbonne",
+        "nbn"
+      ]
+    },
+    {
+      "uicCode": "87696005",
+      "name": "Nevers",
+      "cityId": null,
+      "lat": 46.987282,
+      "lon": 3.150743,
+      "services": [
+        "Intercités",
+        "TER"
+      ],
+      "aliases": [
+        "nevers",
+        "nvs"
+      ]
+    },
+    {
+      "uicCode": "87485300",
+      "name": "Niort",
+      "cityId": null,
+      "lat": 46.319491,
+      "lon": -0.454639,
+      "services": [
+        "OUIGO",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "niort",
+        "nrt"
+      ]
+    },
+    {
+      "uicCode": "87276782",
+      "name": "Noyon",
+      "cityId": null,
+      "lat": 49.57736,
+      "lon": 3.00641,
+      "services": [
+        "TER"
+      ],
+      "aliases": [
+        "noyon",
+        "noy"
+      ]
+    },
+    {
+      "uicCode": "87775007",
+      "name": "Nîmes",
+      "cityId": null,
+      "lat": 43.832291,
+      "lon": 4.365845,
+      "services": [
+        "Intercités",
+        "Intercités de nuit",
+        "OUIGO",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "nimes",
+        "nms"
+      ]
+    },
+    {
+      "uicCode": "87703975",
+      "name": "Nîmes Pont du Gard",
+      "cityId": null,
+      "lat": 43.81681,
+      "lon": 4.50768,
+      "services": [
+        "OUIGO",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "nimes pont du gard",
+        "nimes-pont-du-gard",
+        "nim"
+      ]
+    },
+    {
+      "uicCode": "87543009",
+      "name": "Orléans",
+      "cityId": null,
+      "lat": 47.90796,
+      "lon": 1.904666,
+      "services": [
+        "TER"
+      ],
+      "aliases": [
+        "orleans",
+        "orl"
+      ]
+    },
+    {
+      "uicCode": "87672006",
+      "name": "Pau",
+      "cityId": null,
+      "lat": 43.291762,
+      "lon": -0.369626,
+      "services": [
+        "Intercités",
+        "Intercités de nuit",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "pau"
+      ]
+    },
+    {
+      "uicCode": "87784009",
+      "name": "Perpignan",
+      "cityId": null,
+      "lat": 42.696292,
+      "lon": 2.879779,
+      "services": [
+        "Intercités de nuit",
+        "OUIGO",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "perpignan",
+        "ppn"
+      ]
+    },
+    {
+      "uicCode": "87575001",
+      "name": "Poitiers",
+      "cityId": null,
+      "lat": 46.582275,
+      "lon": 0.333241,
+      "services": [
+        "OUIGO",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "poitiers",
+        "pst"
+      ]
+    },
+    {
+      "uicCode": "87474098",
+      "name": "Quimper",
+      "cityId": null,
+      "lat": 47.994455,
+      "lon": -4.092103,
+      "services": [
+        "OUIGO",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "quimper",
+        "qpr"
+      ]
+    },
+    {
+      "uicCode": "87171009",
+      "name": "Reims",
+      "cityId": null,
+      "lat": 49.258978,
+      "lon": 4.024435,
+      "services": [
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "reims",
+        "rms"
+      ]
+    },
+    {
+      "uicCode": "87411017",
+      "name": "Rouen Rive Droite",
+      "cityId": null,
+      "lat": 49.448764,
+      "lon": 1.094087,
+      "services": [
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "rouen rive droite",
+        "rouen-rive-droite",
+        "rrd"
+      ]
+    },
+    {
+      "uicCode": "87473009",
+      "name": "Saint-Brieuc",
+      "cityId": null,
+      "lat": 48.50758,
+      "lon": -2.765,
+      "services": [
+        "OUIGO",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "saint brieuc",
+        "saint-brieuc",
+        "sbc",
+        "st brieuc"
+      ]
+    },
+    {
+      "uicCode": "87677120",
+      "name": "Saint-Jean-de-Luz - Ciboure",
+      "cityId": null,
+      "lat": 43.385838,
+      "lon": -1.66122,
+      "services": [
+        "Intercités",
+        "OUIGO",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "saint jean de luz ciboure",
+        "saint-jean-de-luz-ciboure",
+        "sjz",
+        "st jean de luz ciboure"
+      ]
+    },
+    {
+      "uicCode": "87478107",
+      "name": "Saint-Malo",
+      "cityId": null,
+      "lat": 48.646859,
+      "lon": -2.004158,
+      "services": [
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "saint malo",
+        "saint-malo",
+        "smp",
+        "st malo"
+      ]
+    },
+    {
+      "uicCode": "87481705",
+      "name": "Saint-Nazaire",
+      "cityId": null,
+      "lat": 47.286412,
+      "lon": -2.211096,
+      "services": [
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "saint nazaire",
+        "saint-nazaire",
+        "sna",
+        "st nazaire"
+      ]
+    },
+    {
+      "uicCode": "87571240",
+      "name": "Saint-Pierre-des-Corps",
+      "cityId": null,
+      "lat": 47.386099,
+      "lon": 0.72355,
+      "services": [
+        "Intercités",
+        "OUIGO",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "saint pierre des corps",
+        "saint-pierre-des-corps",
+        "spc",
+        "st pierre des corps"
+      ]
+    },
+    {
+      "uicCode": "87296004",
+      "name": "Saint-Quentin",
+      "cityId": null,
+      "lat": 49.840048,
+      "lon": 3.297009,
+      "services": [
+        "TER"
+      ],
+      "aliases": [
+        "saint quentin",
+        "saint-quentin",
+        "sqt",
+        "st quentin"
+      ]
+    },
+    {
+      "uicCode": "87757526",
+      "name": "Saint-Raphaël Valescure",
+      "cityId": null,
+      "lat": 43.42356,
+      "lon": 6.769083,
+      "services": [
+        "Intercités de nuit",
+        "OUIGO",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "saint raphael valescure",
+        "saint-raphael-valescure",
+        "srv",
+        "st raphael valescure"
+      ]
+    },
+    {
+      "uicCode": "87726000",
+      "name": "Saint-Étienne Châteaucreux",
+      "cityId": null,
+      "lat": 45.443366,
+      "lon": 4.399722,
+      "services": [
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "saint etienne chateaucreux",
+        "saint-etienne-chateaucreux",
+        "sen",
+        "st etienne chateaucreux"
+      ]
+    },
+    {
+      "uicCode": "87683003",
+      "name": "Sens",
+      "cityId": null,
+      "lat": 48.197856,
+      "lon": 3.267833,
+      "services": [
+        "TER"
+      ],
+      "aliases": [
+        "sens",
+        "ses"
+      ]
+    },
+    {
+      "uicCode": "87271817",
+      "name": "Soissons",
+      "cityId": null,
+      "lat": 49.369198,
+      "lon": 3.338126,
+      "services": [
+        "TER"
+      ],
+      "aliases": [
+        "soissons",
+        "soi"
+      ]
+    },
+    {
+      "uicCode": "87485227",
+      "name": "Surgères",
+      "cityId": null,
+      "lat": 46.113238,
+      "lon": -0.762284,
+      "services": [
+        "OUIGO",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "surgeres",
+        "sge"
+      ]
+    },
+    {
+      "uicCode": "87773200",
+      "name": "Sète",
+      "cityId": null,
+      "lat": 43.412485,
+      "lon": 3.69656,
+      "services": [
+        "Intercités",
+        "Intercités de nuit",
+        "OUIGO",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "sete",
+        "ste"
+      ]
+    },
+    {
+      "uicCode": "87671008",
+      "name": "Tarbes",
+      "cityId": null,
+      "lat": 43.239955,
+      "lon": 0.069415,
+      "services": [
+        "Intercités",
+        "Intercités de nuit",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "tarbes",
+        "tbs"
+      ]
+    },
+    {
+      "uicCode": "87191007",
+      "name": "Thionville",
+      "cityId": null,
+      "lat": 49.353931,
+      "lon": 6.169543,
+      "services": [
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "thionville",
+        "thl"
+      ]
+    },
+    {
+      "uicCode": "87755009",
+      "name": "Toulon",
+      "cityId": "toulon",
+      "lat": 43.12837,
+      "lon": 5.929293,
+      "services": [
+        "Intercités de nuit",
+        "OUIGO",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "toulon",
+        "tln"
+      ]
+    },
+    {
+      "uicCode": "87286542",
+      "name": "Tourcoing",
+      "cityId": null,
+      "lat": 50.71683,
+      "lon": 3.16804,
+      "services": [
+        "OUIGO",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "tourcoing",
+        "trg"
+      ]
+    },
+    {
+      "uicCode": "87571000",
+      "name": "Tours",
+      "cityId": null,
+      "lat": 47.389781,
+      "lon": 0.693703,
+      "services": [
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "tours",
+        "trs"
+      ]
+    },
+    {
+      "uicCode": "87444372",
+      "name": "Trouville - Deauville",
+      "cityId": null,
+      "lat": 49.360005,
+      "lon": 0.084167,
+      "services": [
+        "TER"
+      ],
+      "aliases": [
+        "trouville deauville",
+        "trouville-deauville",
+        "tde"
+      ]
+    },
+    {
+      "uicCode": "87118000",
+      "name": "Troyes",
+      "cityId": null,
+      "lat": 48.296069,
+      "lon": 4.065281,
+      "services": [
+        "TER"
+      ],
+      "aliases": [
+        "troyes",
+        "toy"
+      ]
+    },
+    {
+      "uicCode": "87415877",
+      "name": "Val-de-Reuil",
+      "cityId": null,
+      "lat": 49.275437,
+      "lon": 1.224147,
+      "services": [
+        "TER"
+      ],
+      "aliases": [
+        "val de reuil",
+        "val-de-reuil",
+        "vdr"
+      ]
+    },
+    {
+      "uicCode": "87761007",
+      "name": "Valence",
+      "cityId": null,
+      "lat": 44.928049,
+      "lon": 4.893273,
+      "services": [
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "valence",
+        "vce"
+      ]
+    },
+    {
+      "uicCode": "87763029",
+      "name": "Valence TGV Rhône-Alpes Sud",
+      "cityId": null,
+      "lat": 44.991545,
+      "lon": 4.978703,
+      "services": [
+        "OUIGO",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "valence tgv rhone alpes sud",
+        "valence-tgv-rhone-alpes-sud",
+        "val"
+      ]
+    },
+    {
+      "uicCode": "87476606",
+      "name": "Vannes",
+      "cityId": null,
+      "lat": 47.665169,
+      "lon": -2.75245,
+      "services": [
+        "OUIGO",
+        "TER",
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "vannes",
+        "van"
+      ]
+    },
+    {
+      "uicCode": "87571216",
+      "name": "Vendôme - Villiers-sur-Loir TGV",
+      "cityId": null,
+      "lat": 47.821937,
+      "lon": 1.021143,
+      "services": [
+        "TGV INOUI"
+      ],
+      "aliases": [
+        "vendome villiers sur loir tgv",
+        "vendome-villiers-sur-loir-tgv",
+        "vdt"
+      ]
+    },
+    {
+      "uicCode": "87732008",
+      "name": "Vichy",
+      "cityId": null,
+      "lat": 46.126979,
+      "lon": 3.430448,
+      "services": [
+        "Intercités",
+        "TER"
+      ],
+      "aliases": [
+        "vichy",
+        "vhy"
+      ]
+    },
+    {
+      "uicCode": "87576009",
+      "name": "Vierzon",
+      "cityId": null,
+      "lat": 47.226497,
+      "lon": 2.059822,
+      "services": [
+        "Intercités",
+        "TER"
+      ],
+      "aliases": [
+        "vierzon",
+        "ver"
+      ]
+    },
+    {
+      "uicCode": "87387001",
+      "name": "Évreux Normandie",
+      "cityId": null,
+      "lat": 49.018748,
+      "lon": 1.149629,
+      "services": [
+        "TER"
+      ],
+      "aliases": [
+        "evreux normandie",
+        "evreux-normandie",
+        "evx"
+      ]
+    }
+  ]
+}
