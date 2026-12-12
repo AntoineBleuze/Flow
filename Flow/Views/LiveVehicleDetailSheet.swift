@@ -191,32 +191,67 @@ struct LiveVehicleDetailSheet: View {
         let bakedDelay = Double(activeVehicle.delaySeconds ?? 0)
         let effectiveNow = smoothedDelay.map { now.addingTimeInterval(bakedDelay - $0) } ?? now
 
-        // Trouver le segment actif à l'instant exact `effectiveNow` (en ignorant les arrêts supprimés)
+        // Trouver le segment actif et l'arrêt à quai exact à l'instant `effectiveNow`
+        // (logique alignée sur LiveVehiclePositionService.buildVehiclesFromServerLiveTrains)
         let activeIndices = cachedStops.indices.filter { !cachedStops[$0].isCancelled }
+        func arrDate(_ i: Int) -> Date {
+            cachedStops[i].arrivalDate ?? cachedStops[i].estimatedDate
+        }
+        func depDate(_ i: Int) -> Date {
+            cachedStops[i].estimatedDate
+        }
+
         var segIdx = activeIndices.first ?? 0
         var nextIdx = activeIndices.count >= 2 ? activeIndices[1] : segIdx
-        if let lastActive = activeIndices.last, effectiveNow >= cachedStops[lastActive].estimatedDate {
-            segIdx = activeIndices.count >= 2 ? activeIndices[activeIndices.count - 2] : lastActive
-            nextIdx = lastActive
+        var atPlatformPos: Int? = nil
+
+        if let firstPos = activeIndices.first, effectiveNow < arrDate(firstPos) {
+            atPlatformPos = 0
+        } else if let lastPos = activeIndices.last, effectiveNow >= depDate(lastPos) {
+            atPlatformPos = max(0, activeIndices.count - 1)
         } else if activeIndices.count >= 2 {
-            for pos in 0..<(activeIndices.count - 1) {
-                let i0 = activeIndices[pos]
-                let i1 = activeIndices[pos + 1]
-                if effectiveNow >= cachedStops[i0].estimatedDate && effectiveNow < cachedStops[i1].estimatedDate {
-                    segIdx = i0
-                    nextIdx = i1
+            for pos in 0..<activeIndices.count {
+                let i = activeIndices[pos]
+                if effectiveNow >= arrDate(i) && effectiveNow < depDate(i) {
+                    atPlatformPos = pos
                     break
-                } else if effectiveNow >= cachedStops[i1].estimatedDate {
-                    segIdx = i1
-                    nextIdx = pos + 2 < activeIndices.count ? activeIndices[pos + 2] : i1
+                }
+                if pos < activeIndices.count - 1 {
+                    let iNext = activeIndices[pos + 1]
+                    if effectiveNow >= depDate(i) && effectiveNow <= arrDate(iNext) {
+                        segIdx = i
+                        nextIdx = iNext
+                        break
+                    }
                 }
             }
         }
 
+        let totalSeg: Double
+        let elapsed: Double
+        let hasExplicitDwell: Bool
+        if let platPos = atPlatformPos, !activeIndices.isEmpty {
+            if platPos == activeIndices.count - 1 {
+                segIdx = activeIndices.count >= 2 ? activeIndices[activeIndices.count - 2] : activeIndices[platPos]
+                nextIdx = activeIndices[platPos]
+                totalSeg = max(15.0, arrDate(nextIdx).timeIntervalSince(depDate(segIdx)))
+                elapsed = totalSeg
+                hasExplicitDwell = true
+            } else {
+                segIdx = activeIndices[platPos]
+                nextIdx = activeIndices[min(activeIndices.count - 1, platPos + 1)]
+                totalSeg = max(15.0, arrDate(nextIdx).timeIntervalSince(depDate(segIdx)))
+                elapsed = min(0.0, effectiveNow.timeIntervalSince(depDate(segIdx)))
+                hasExplicitDwell = true
+            }
+        } else {
+            totalSeg = max(15.0, arrDate(nextIdx).timeIntervalSince(depDate(segIdx)))
+            elapsed = effectiveNow.timeIntervalSince(depDate(segIdx))
+            hasExplicitDwell = hasLiveStops && ((depDate(segIdx) > arrDate(segIdx)) || (depDate(nextIdx) > arrDate(nextIdx)))
+        }
+
         let prevStop = cachedStops[segIdx]
         let nextStop = cachedStops[nextIdx]
-        let totalSeg = max(1.0, nextStop.estimatedDate.timeIntervalSince(prevStop.estimatedDate))
-        let elapsed = effectiveNow.timeIntervalSince(prevStop.estimatedDate)
 
         let segMeters = LiveVehiclePositionService.shared.estimatedSegmentMeters(
             lineCode: activeVehicle.lineCode,
@@ -230,7 +265,7 @@ struct LiveVehicleDetailSheet: View {
             elapsedSeconds: elapsed,
             transportType: activeVehicle.transportType,
             lineCode: activeVehicle.lineCode,
-            hasExplicitDwell: hasLiveStops,
+            hasExplicitDwell: hasExplicitDwell,
             departureStationName: prevStop.stopName,
             arrivalStationName: nextStop.stopName
         )
@@ -608,7 +643,7 @@ struct LiveVehicleDetailSheet: View {
                             compositionTag(activeVehicle.composition)
                         }
 
-                        TimelineView(.periodic(from: .now, by: 1.0)) { context in
+                        TimelineView(.periodic(from: .now, by: 0.25)) { context in
                             let state = computeLiveState(at: context.date)
                             if let speed = state.estimatedSpeedKmh {
                                 let label = (state.isAtStation || speed == 0) ? "0 km/h" : "~\(speed) km/h"
@@ -619,7 +654,7 @@ struct LiveVehicleDetailSheet: View {
                                         .font(.system(size: 11, weight: .semibold, design: .rounded))
                                         .monospacedDigit()
                                         .contentTransition(.numericText())
-                                        .animation(.easeInOut(duration: 0.35), value: speed)
+                                        .animation(.linear(duration: 0.2), value: speed)
                                 }
                                 .foregroundColor(.secondary)
                                 .padding(.horizontal, 8)

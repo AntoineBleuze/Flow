@@ -1324,7 +1324,7 @@ class MapDataService: ObservableObject {
         
         let appVersion = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
         let cachedVersion = UserDefaults.standard.string(forKey: "cached_data_version")
-        let tracesVersion = "v15_exact_station_polyline_snap"
+        let tracesVersion = "v18_corridor_original_track_align"
         let cachedTracesVersion = UserDefaults.standard.string(forKey: "cached_traces_version")
         let buildStamp = Self.currentBuildFingerprint()
         let cachedBuildStamp = UserDefaults.standard.string(forKey: "cached_build_stamp")
@@ -3565,7 +3565,7 @@ class MapDataService: ObservableObject {
     /// en orientant la normale de manière cohérente même si les tracés sont en sens opposé.
     nonisolated static func applyParallelCorridorOffsets(
         to lines: [LineTrace],
-        laneSpacingMeters: Double = 5.0,
+        laneSpacingMeters: Double = 8.0,
         snapToCorridorCenter: Bool = false
     ) -> [LineTrace] {
         guard !lines.isEmpty else { return lines }
@@ -3616,7 +3616,7 @@ class MapDataService: ObservableObject {
         }
 
         let parallelCosThreshold = 0.72
-        let corridorRadiusMeters = 15.0
+        let corridorRadiusMeters = 20.0
 
         return Array<LineTrace>(unsafeUninitializedCapacity: preparedLines.count) { buffer, initializedCount in
             DispatchQueue.concurrentPerform(iterations: preparedLines.count) { lineIdx in
@@ -4542,6 +4542,54 @@ class MapDataService: ObservableObject {
                         coordinate: finalCoord,
                         type: platform.type,
                         lineName: platform.lineName
+                    ))
+                }
+
+                // Garantir qu'aucune ligne ferrée présente dans station.lines ne reste sans quai projeté sur sa polyline
+                for railLine in railLines {
+                    let normLine = normalizeLineKeyName(railLine.name, type: railLine.type)
+                    let lineKey = "\(railLine.type.rawValue)_\(normLine)"
+                    guard placedByLineKey[lineKey] == nil else { continue }
+                    let matchingPolylines = polylinesByKey[lineKey] ?? []
+                    guard !matchingPolylines.isEmpty else { continue }
+
+                    let snapLimit = (railLine.type == .metro || railLine.type == .rer) ? railMaxSnapDistance : maxSnapDistance
+                    guard let snapped = closestPointOnPolylines(station.coordinate, polylines: matchingPolylines, maxDist: snapLimit) else {
+                        continue
+                    }
+
+                    var finalCoord = snapped.coordinate
+                    let placedCoords = Array(placedByLineKey.values)
+                    if placedCoords.contains(where: { approxMetersDistance($0, finalCoord) < 18.0 }) {
+                        let baseSnapped = finalCoord
+                        let candidateOffsets: [Double] = [18, -18, 36, -36, 54, -54, 72, -72, 90, -90]
+                        var bestCandidate = baseSnapped
+                        var bestMinDist = placedCoords.map { approxMetersDistance($0, baseSnapped) }.min() ?? 0.0
+
+                        for offset in candidateOffsets {
+                            let candidate = slideAlongPolyline(baseSnapped, polylines: matchingPolylines, distanceMeters: offset)
+                            let minDist = placedCoords.map { approxMetersDistance($0, candidate) }.min() ?? .infinity
+                            if minDist >= 16.0 {
+                                bestCandidate = candidate
+                                break
+                            }
+                            if minDist > bestMinDist {
+                                bestMinDist = minDist
+                                bestCandidate = candidate
+                            }
+                        }
+                        finalCoord = bestCandidate
+                    }
+
+                    placedByLineKey[lineKey] = finalCoord
+                    snappedLineKeys.insert(lineKey)
+                    updatedPlatforms.append(StopPoint(
+                        id: "snapped_\(station.id)_\(lineKey)",
+                        stopAreaId: station.id,
+                        name: station.name,
+                        coordinate: finalCoord,
+                        type: railLine.type,
+                        lineName: railLine.name
                     ))
                 }
 

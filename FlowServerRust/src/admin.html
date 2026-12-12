@@ -369,6 +369,11 @@
               <input type="number" id="cfg-screens" name="screen_messages_interval_secs" min="5" max="3600" required>
               <span class="hint">1 requête/cycle (Écrans SIRI, quota 20 000/j)</span>
             </div>
+            <div class="field">
+              <label for="cfg-siri-global">Intervalle SIRI Global (s)</label>
+              <input type="number" id="cfg-siri-global" name="siri_global_interval_secs" min="15" max="3600" required>
+              <span class="hint">1 requête/cycle (Prochains passages globaux, quota séparé)</span>
+            </div>
           </div>
 
           <div class="grid">
@@ -378,11 +383,15 @@
             </div>
             <div class="checkbox-row">
               <input type="checkbox" id="cfg-global-en" name="global_rail_enabled">
-              <label for="cfg-global-en">Auto-refresh Départs Globaux activé</label>
+              <label for="cfg-global-en">Auto-refresh Départs Globaux (Navitia)</label>
             </div>
             <div class="checkbox-row">
               <input type="checkbox" id="cfg-screens-en" name="screen_messages_enabled">
               <label for="cfg-screens-en">Auto-refresh Écrans activé</label>
+            </div>
+            <div class="checkbox-row">
+              <input type="checkbox" id="cfg-siri-global-en" name="siri_global_enabled">
+              <label for="cfg-siri-global-en">SIRI Global Trains activé</label>
             </div>
           </div>
 
@@ -539,9 +548,11 @@
       cfgActive.value = data.config.active_refresh_secs;
       cfgElevators.value = data.config.elevators_refresh_hours;
       cfgScreens.value = data.config.screen_messages_interval_secs ?? 30;
+      document.getElementById('cfg-siri-global').value = data.config.siri_global_interval_secs ?? 60;
       cfgTrafficEn.checked = data.config.traffic_enabled;
       cfgGlobalEn.checked = data.config.global_rail_enabled;
       cfgScreensEn.checked = data.config.screen_messages_enabled ?? true;
+      document.getElementById('cfg-siri-global-en').checked = data.config.siri_global_enabled ?? true;
       updateQuotaPreview();
 
       document.getElementById('logs-box').textContent = (data.logs || []).slice(-80).join('\n');
@@ -786,6 +797,8 @@
           traffic_enabled: cfgTrafficEn.checked,
           global_rail_enabled: cfgGlobalEn.checked,
           screen_messages_enabled: cfgScreensEn.checked,
+          siri_global_interval_secs: Number(document.getElementById('cfg-siri-global').value),
+          siri_global_enabled: document.getElementById('cfg-siri-global-en').checked,
         };
         await apiFetch('/api/admin/config', {
           method: 'POST',

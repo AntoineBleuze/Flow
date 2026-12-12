@@ -83,6 +83,10 @@ final class APIKeyStore: ObservableObject {
     }
 
     func key(for identifier: FlowAPIKeyIdentifier) -> String {
+        // Les appels directs IDFM depuis l'appareil sont désactivés : seul FlowServer interroge l'API IDFM.
+        if identifier == .idfm {
+            return ""
+        }
         if let envValue = ProcessInfo.processInfo.environment[identifier.rawValue]?.trimmingCharacters(in: .whitespacesAndNewlines),
            !envValue.isEmpty {
             return envValue

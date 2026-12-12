@@ -106,6 +106,7 @@ class FlowServerService: ObservableObject {
                         }
                         if self.isEnabled {
                             self.connectWebSocket()
+                            LiveVehiclePositionService.shared.prefetchServerLiveTrainsIfNeeded()
                         }
                     }
                 }.resume()
@@ -115,6 +116,7 @@ class FlowServerService: ObservableObject {
                     self.baseURL = "https://\(self.primaryHost)"
                     if self.isEnabled {
                         self.connectWebSocket()
+                        LiveVehiclePositionService.shared.prefetchServerLiveTrainsIfNeeded()
                     }
                 }
             }
@@ -375,6 +377,11 @@ class FlowServerService: ObservableObject {
                                 object: nil,
                                 userInfo: ["departures": departures]
                             )
+                        }
+                    case "live_trains_delta":
+                        if !UserPreferencesManager.shared.simulateLiveTrains,
+                           let envelope = try? JSONDecoder().decode(ServerLiveTrainsDeltaEnvelope.self, from: data) {
+                            LiveVehiclePositionService.shared.applyServerLiveTrainsPushDelta(envelope.data)
                         }
                     default:
                         print("📩 [WS] Message inconnu: \(message.type)")
@@ -884,13 +891,38 @@ extension FlowServerService {
         }.value
     }
 
-    static func liveTrainsEndpointURL(baseURL: String, simulate: Bool) -> URL? {
-        URL(string: "\(baseURL)/api/live-trains\(simulate ? "?simulate=true" : "")")
+    static func liveTrainsEndpointURL(
+        baseURL: String,
+        simulate: Bool,
+        since: UInt64? = nil,
+        epoch: String? = nil
+    ) -> URL? {
+        guard var components = URLComponents(string: "\(baseURL)/api/live-trains") else {
+            return nil
+        }
+        var items: [URLQueryItem] = []
+        if simulate {
+            items.append(URLQueryItem(name: "simulate", value: "true"))
+        }
+        if let since {
+            items.append(URLQueryItem(name: "since", value: String(since)))
+        }
+        if let epoch, !epoch.isEmpty {
+            items.append(URLQueryItem(name: "epoch", value: epoch))
+        }
+        if !items.isEmpty {
+            components.queryItems = items
+        }
+        return components.url
     }
 
-    func fetchLiveTrains(simulate: Bool = false) async -> [ServerLiveTrainDTO]? {
+    func fetchLiveTrains(
+        simulate: Bool = false,
+        since: UInt64? = nil,
+        epoch: String? = nil
+    ) async -> ServerLiveTrainsResponse? {
         guard isEnabled else { return nil }
-        guard let url = Self.liveTrainsEndpointURL(baseURL: baseURL, simulate: simulate) else {
+        guard let url = Self.liveTrainsEndpointURL(baseURL: baseURL, simulate: simulate, since: since, epoch: epoch) else {
             return nil
         }
 
@@ -903,8 +935,7 @@ extension FlowServerService {
                 guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                     return nil
                 }
-                let decoded = try JSONDecoder().decode(ServerLiveTrainsResponse.self, from: data)
-                return decoded.trains
+                return try JSONDecoder().decode(ServerLiveTrainsResponse.self, from: data)
             } catch {
                 return nil
             }
@@ -912,13 +943,54 @@ extension FlowServerService {
     }
 }
 
+nonisolated struct ServerLiveTrainsDeltaEnvelope: Decodable, Sendable {
+    let type: String
+    let data: ServerLiveTrainsResponse
+}
+
 nonisolated struct ServerLiveTrainsResponse: Decodable, Sendable {
+    let mode: String?
+    let epoch: String?
+    let version: UInt64?
+    let baseVersion: UInt64?
     let updatedAt: UInt64?
-    let trains: [ServerLiveTrainDTO]
+    let trains: [ServerLiveTrainDTO]?
+    let added: [ServerLiveTrainDTO]?
+    let updated: [ServerLiveTrainDTO]?
+    let removed: [String]?
+
+    init(
+        mode: String? = nil,
+        epoch: String? = nil,
+        version: UInt64? = nil,
+        baseVersion: UInt64? = nil,
+        updatedAt: UInt64? = nil,
+        trains: [ServerLiveTrainDTO]? = nil,
+        added: [ServerLiveTrainDTO]? = nil,
+        updated: [ServerLiveTrainDTO]? = nil,
+        removed: [String]? = nil
+    ) {
+        self.mode = mode
+        self.epoch = epoch
+        self.version = version
+        self.baseVersion = baseVersion
+        self.updatedAt = updatedAt
+        self.trains = trains
+        self.added = added
+        self.updated = updated
+        self.removed = removed
+    }
 
     enum CodingKeys: String, CodingKey {
+        case mode
+        case epoch
+        case version
+        case baseVersion = "base_version"
         case updatedAt = "updated_at"
         case trains
+        case added
+        case updated
+        case removed
     }
 }
 
@@ -931,7 +1003,41 @@ nonisolated struct ServerLiveTrainDTO: Decodable, Sendable, Identifiable {
     let missionCode: String?
     let originName: String
     let terminusName: String
+    let departureTime: String?
+    let arrivalTime: String?
+    let theoreticalArrivalTime: String?
+    let expiresAtMs: UInt64?
     let stops: [VehicleJourneyStop]
+
+    init(
+        id: String,
+        vehicleJourneyId: String,
+        lineCode: String,
+        transportType: String,
+        colorHex: String,
+        missionCode: String?,
+        originName: String,
+        terminusName: String,
+        departureTime: String? = nil,
+        arrivalTime: String? = nil,
+        theoreticalArrivalTime: String? = nil,
+        expiresAtMs: UInt64? = nil,
+        stops: [VehicleJourneyStop]
+    ) {
+        self.id = id
+        self.vehicleJourneyId = vehicleJourneyId
+        self.lineCode = lineCode
+        self.transportType = transportType
+        self.colorHex = colorHex
+        self.missionCode = missionCode
+        self.originName = originName
+        self.terminusName = terminusName
+        self.departureTime = departureTime
+        self.arrivalTime = arrivalTime
+        self.theoreticalArrivalTime = theoreticalArrivalTime
+        self.expiresAtMs = expiresAtMs
+        self.stops = stops
+    }
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -942,6 +1048,10 @@ nonisolated struct ServerLiveTrainDTO: Decodable, Sendable, Identifiable {
         case missionCode = "mission_code"
         case originName = "origin_name"
         case terminusName = "terminus_name"
+        case departureTime = "departure_time"
+        case arrivalTime = "arrival_time"
+        case theoreticalArrivalTime = "theoretical_arrival_time"
+        case expiresAtMs = "expires_at_ms"
         case stops
     }
 }

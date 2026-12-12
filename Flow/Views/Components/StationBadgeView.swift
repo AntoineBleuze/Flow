@@ -385,6 +385,13 @@ struct StationBadgeView: View {
         return Color.gray
     }
 
+    var anchorHitBoxSize: CGSize {
+        if !isSelected && isModeIconZoom {
+            return CGSize(width: 24, height: 24)
+        }
+        return CGSize(width: 14, height: 14)
+    }
+
     /// Coordonnée exacte (dans la taille rendue de la vue) à aligner sur la coordonnée GPS de la station.
     func anchorPoint(in size: CGSize) -> CGPoint {
         if isSelected {

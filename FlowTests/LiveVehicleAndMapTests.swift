@@ -831,11 +831,7 @@ struct LiveVehicleAndMapTests {
         let stopNames = detail.stops.filter { !$0.isCancelled }.map(\.stopName)
         let cancelledNames = detail.stops.filter(\.isCancelled).map(\.stopName)
         #expect(stopNames == ["Bibliothèque François Mitterrand", "Juvisy", "Brétigny", "Saint-Martin d'Étampes"])
-        #expect(cancelledNames.contains("Ivry-sur-Seine"))
-        #expect(cancelledNames.contains("Vitry-sur-Seine"))
-        #expect(cancelledNames.contains("Les Ardoines"))
-        #expect(cancelledNames.contains("Choisy-le-Roi"))
-        #expect(cancelledNames.contains("Savigny-sur-Orge"))
+        #expect(cancelledNames.isEmpty)
         #expect(detail.currentSegmentIndex == 0)
         #expect(detail.stops.first(where: { $0.stopName == "Juvisy" })?.isNextStop == true)
 
@@ -1235,9 +1231,10 @@ struct LiveVehicleAndMapTests {
         #expect(emptyWithoutServer.isEmpty)
 
         let stopsV1: [VehicleJourneyStop] = [
-            VehicleJourneyStop(id: "s1", stopAreaId: nil, name: "Gare Saint-Lazare", lat: 48.8763, lon: 2.3253, arrivalTime: "115500", departureTime: "115600", baseArrivalTime: "115500", baseDepartureTime: "115600", skippedStop: false),
-            VehicleJourneyStop(id: "s2", stopAreaId: nil, name: "Asnières-sur-Seine", lat: 48.9061, lon: 2.2837, arrivalTime: "120000", departureTime: "120100", baseArrivalTime: "120000", baseDepartureTime: "120100", skippedStop: true),
-            VehicleJourneyStop(id: "s3", stopAreaId: nil, name: "Pontoise", lat: 49.0468, lon: 2.0958, arrivalTime: "123500", departureTime: "123600", baseArrivalTime: "123500", baseDepartureTime: "123600", skippedStop: false),
+            VehicleJourneyStop(id: "s1", stopAreaId: nil, name: "Gare Saint-Lazare", lat: 48.8763, lon: 2.3253, arrivalTime: "115500", departureTime: "115600", baseArrivalTime: "115500", baseDepartureTime: "115600", skippedStop: false, deletedStop: false),
+            VehicleJourneyStop(id: "s_exp", stopAreaId: nil, name: "Bécon-les-Bruyères", lat: 48.9054, lon: 2.2683, arrivalTime: "115800", departureTime: "115800", baseArrivalTime: "115800", baseDepartureTime: "115800", skippedStop: true, deletedStop: false),
+            VehicleJourneyStop(id: "s2", stopAreaId: nil, name: "Asnières-sur-Seine", lat: 48.9061, lon: 2.2837, arrivalTime: "120000", departureTime: "120100", baseArrivalTime: "120000", baseDepartureTime: "120100", skippedStop: false, deletedStop: true),
+            VehicleJourneyStop(id: "s3", stopAreaId: nil, name: "Pontoise", lat: 49.0468, lon: 2.0958, arrivalTime: "123500", departureTime: "123600", baseArrivalTime: "123500", baseDepartureTime: "123600", skippedStop: false, deletedStop: false),
         ]
         let serverTrain = ServerLiveTrainDTO(
             id: "live_vj_test_j",
@@ -1268,9 +1265,11 @@ struct LiveVehicleAndMapTests {
         #expect(train.dataSource == .siriRealTimeCalibrated)
         #expect(train.missionCode == "OPOC")
 
-        // 1er passage : l'arrêt supprimé est conservé avec isCancelled == true et isRealTime == true
+        // 1er passage : l'arrêt express sauté (Bécon) est masqué, l'arrêt réellement supprimé (Asnières) a isCancelled == true
         let detail1 = try #require(service.tripDetail(for: train, at: noon))
         #expect(detail1.stops.count == 3)
+        #expect(detail1.stops.contains(where: { $0.stopName == "Bécon-les-Bruyères" }) == false)
+        #expect(detail1.stops[1].stopName == "Asnières-sur-Seine")
         #expect(detail1.stops[1].isCancelled == true)
         #expect(detail1.stops[2].isRealTime == true)
         #expect(detail1.stops[2].delayMinutes == 0)
@@ -1279,7 +1278,8 @@ struct LiveVehicleAndMapTests {
         let stopsV2: [VehicleJourneyStop] = [
             stopsV1[0],
             stopsV1[1],
-            VehicleJourneyStop(id: "s3", stopAreaId: nil, name: "Pontoise", lat: 49.0468, lon: 2.0958, arrivalTime: "123900", departureTime: "124000", baseArrivalTime: "123900", baseDepartureTime: "124000", skippedStop: false),
+            stopsV1[2],
+            VehicleJourneyStop(id: "s3", stopAreaId: nil, name: "Pontoise", lat: 49.0468, lon: 2.0958, arrivalTime: "123900", departureTime: "124000", baseArrivalTime: "123900", baseDepartureTime: "124000", skippedStop: false, deletedStop: false),
         ]
         service.applyLiveJourneyStopsForTesting(vehicleId: train.id, stops: stopsV2, fetchedAt: noon.addingTimeInterval(30))
         let detail2 = try #require(service.tripDetail(for: train, at: noon.addingTimeInterval(30)))
@@ -1348,5 +1348,179 @@ struct LiveVehicleAndMapTests {
             includeEstimatedSchedule: false
         )
         #expect(activeAfter.isEmpty)
+    }
+
+    @Test("Delta sync adds new trains, updates delays & skipped stops in-place, and auto-expires 2 min after Option B arrival")
+    func deltaSyncAndAutoExpirationOptionB() async throws {
+        let deltaURL = FlowServerService.liveTrainsEndpointURL(
+            baseURL: "https://example.com",
+            simulate: false,
+            since: 42,
+            epoch: "e_123"
+        )
+        #expect(deltaURL?.absoluteString == "https://example.com/api/live-trains?since=42&epoch=e_123")
+
+        let service = LiveVehiclePositionService.shared
+        service.clearServerLiveTrainsForTesting()
+
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "Europe/Paris")!
+        let noon = cal.date(from: DateComponents(year: 2026, month: 12, day: 8, hour: 12, minute: 0, second: 0))!
+        let noonMs = UInt64(noon.timeIntervalSince1970 * 1000.0)
+
+        let rect = MKMapRect(
+            origin: MKMapPoint(CLLocationCoordinate2D(latitude: 49.1, longitude: 2.0)),
+            size: MKMapSize(width: 2_000_000, height: 2_000_000)
+        )
+
+        // 1) Full snapshot avec train A (arrivée 12:10, donc expire à 12:12) et train B (arrivée théorique 11:57, temps réel 12:03 -> Option B expire à 12:05)
+        let trainA = ServerLiveTrainDTO(
+            id: "live_a",
+            vehicleJourneyId: "a",
+            lineCode: "A",
+            transportType: "rer",
+            colorHex: "#E3051C",
+            missionCode: "ZEUS",
+            originName: "La Défense",
+            terminusName: "Nation",
+            expiresAtMs: noonMs + 720_000,
+            stops: [
+                VehicleJourneyStop(id: "a1", stopAreaId: nil, name: "La Défense", lat: 48.8918, lon: 2.2384, arrivalTime: "115500", departureTime: "115500", baseArrivalTime: "115500", baseDepartureTime: "115500", skippedStop: false),
+                VehicleJourneyStop(id: "a2", stopAreaId: nil, name: "Châtelet", lat: 48.8584, lon: 2.3470, arrivalTime: "120300", departureTime: "120300", baseArrivalTime: "120300", baseDepartureTime: "120300", skippedStop: false),
+                VehicleJourneyStop(id: "a3", stopAreaId: nil, name: "Nation", lat: 48.8483, lon: 2.3959, arrivalTime: "121000", departureTime: "121000", baseArrivalTime: "121000", baseDepartureTime: "121000", skippedStop: false),
+            ]
+        )
+        let trainB = ServerLiveTrainDTO(
+            id: "live_b",
+            vehicleJourneyId: "b",
+            lineCode: "B",
+            transportType: "rer",
+            colorHex: "#5291CE",
+            missionCode: "ELBA",
+            originName: "Denfert",
+            terminusName: "Gare du Nord",
+            expiresAtMs: noonMs + 300_000, // 12:03 + 2 min = 12:05
+            stops: [
+                VehicleJourneyStop(id: "b1", stopAreaId: nil, name: "Denfert-Rochereau", lat: 48.8339, lon: 2.3324, arrivalTime: "115200", departureTime: "115200", baseArrivalTime: "115000", baseDepartureTime: "115000", skippedStop: false),
+                VehicleJourneyStop(id: "b2", stopAreaId: nil, name: "Gare du Nord", lat: 48.8809, lon: 2.3553, arrivalTime: "120300", departureTime: "120300", baseArrivalTime: "115700", baseDepartureTime: "115700", skippedStop: false),
+            ]
+        )
+
+        service.applyServerLiveTrainsResponseForTesting(
+            ServerLiveTrainsResponse(mode: "full", epoch: "e_1", version: 1, trains: [trainA, trainB]),
+            at: noon
+        )
+
+        let initial = service.activeVehicles(
+            at: noon,
+            visibleRect: rect,
+            zoomLatitudeDelta: 0.2,
+            activeCategories: ["RER / Train"],
+            favoriteLines: [],
+            focusedLine: nil,
+            journey: nil,
+            selectedVehicleId: nil,
+            includeEstimatedSchedule: false
+        )
+        #expect(Set(initial.map(\.id)) == ["live_a", "live_b"])
+
+        // 2) Delta : train C ajouté, train A mis à jour (retard +4 min et arrêt Châtelet supprimé), train B inchangé
+        let trainAUpdated = ServerLiveTrainDTO(
+            id: "live_a",
+            vehicleJourneyId: "a",
+            lineCode: "A",
+            transportType: "rer",
+            colorHex: "#E3051C",
+            missionCode: "ZEUS",
+            originName: "La Défense",
+            terminusName: "Nation",
+            expiresAtMs: noonMs + 960_000,
+            stops: [
+                trainA.stops[0],
+                VehicleJourneyStop(id: "a2", stopAreaId: nil, name: "Châtelet", lat: 48.8584, lon: 2.3470, arrivalTime: "120300", departureTime: "120300", baseArrivalTime: "120300", baseDepartureTime: "120300", skippedStop: false, deletedStop: true),
+                VehicleJourneyStop(id: "a3", stopAreaId: nil, name: "Nation", lat: 48.8483, lon: 2.3959, arrivalTime: "121400", departureTime: "121400", baseArrivalTime: "121000", baseDepartureTime: "121000", skippedStop: false),
+            ]
+        )
+        let trainC = ServerLiveTrainDTO(
+            id: "live_c",
+            vehicleJourneyId: "c",
+            lineCode: "C",
+            transportType: "rer",
+            colorHex: "#F3D03E",
+            missionCode: "SARA",
+            originName: "Invalides",
+            terminusName: "Austerlitz",
+            expiresAtMs: noonMs + 900_000,
+            stops: [
+                VehicleJourneyStop(id: "c1", stopAreaId: nil, name: "Invalides", lat: 48.8623, lon: 2.3143, arrivalTime: "115800", departureTime: "115800", baseArrivalTime: "115800", baseDepartureTime: "115800", skippedStop: false),
+                VehicleJourneyStop(id: "c2", stopAreaId: nil, name: "Gare d'Austerlitz", lat: 48.8423, lon: 2.3652, arrivalTime: "121300", departureTime: "121300", baseArrivalTime: "121300", baseDepartureTime: "121300", skippedStop: false),
+            ]
+        )
+
+        service.applyServerLiveTrainsPushDelta(
+            ServerLiveTrainsResponse(
+                mode: "delta",
+                epoch: "e_1",
+                version: 2,
+                baseVersion: 1,
+                added: [trainC],
+                updated: [trainAUpdated],
+                removed: []
+            ),
+            at: noon.addingTimeInterval(20)
+        )
+
+        let afterDelta = service.activeVehicles(
+            at: noon.addingTimeInterval(20),
+            visibleRect: rect,
+            zoomLatitudeDelta: 0.2,
+            activeCategories: ["RER / Train"],
+            favoriteLines: [],
+            focusedLine: nil,
+            journey: nil,
+            selectedVehicleId: nil,
+            includeEstimatedSchedule: false
+        )
+        #expect(Set(afterDelta.map(\.id)) == ["live_a", "live_b", "live_c"])
+
+        let updatedA = try #require(afterDelta.first(where: { $0.id == "live_a" }))
+        let detailA = try #require(service.tripDetail(for: updatedA, at: noon.addingTimeInterval(20)))
+        #expect(detailA.stops[1].isCancelled == true)
+        #expect(detailA.stops[2].delayMinutes == 4)
+
+        // 3) Auto-suppression locale : à 12:05:05, train B (retardé à 12:03 + 2 min = 12:05) est purgé tout seul !
+        let at1205 = noon.addingTimeInterval(305)
+        let afterPrune = service.activeVehicles(
+            at: at1205,
+            visibleRect: rect,
+            zoomLatitudeDelta: 0.2,
+            activeCategories: ["RER / Train"],
+            favoriteLines: [],
+            focusedLine: nil,
+            journey: nil,
+            selectedVehicleId: nil,
+            includeEstimatedSchedule: false
+        )
+        #expect(Set(afterPrune.map(\.id)) == ["live_a", "live_c"])
+
+        // 4) Changement d'epoch force un remplacement complet propre
+        service.applyServerLiveTrainsResponseForTesting(
+            ServerLiveTrainsResponse(mode: "full", epoch: "e_2", version: 1, trains: [trainC]),
+            at: at1205
+        )
+        let afterEpochReset = service.activeVehicles(
+            at: at1205,
+            visibleRect: rect,
+            zoomLatitudeDelta: 0.2,
+            activeCategories: ["RER / Train"],
+            favoriteLines: [],
+            focusedLine: nil,
+            journey: nil,
+            selectedVehicleId: nil,
+            includeEstimatedSchedule: false
+        )
+        #expect(Set(afterEpochReset.map(\.id)) == ["live_c"])
+
+        service.clearServerLiveTrainsForTesting()
     }
 }

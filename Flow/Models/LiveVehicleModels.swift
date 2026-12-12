@@ -41,6 +41,7 @@ nonisolated struct LiveVehicleStopProgress: Identifiable, Sendable, Equatable {
     let stopName: String
     let coordinate: CLLocationCoordinate2D
     let scheduledTimeSeconds: Int32
+    let arrivalDate: Date?
     let estimatedDate: Date
     let isPassed: Bool
     let isNextStop: Bool
@@ -54,6 +55,7 @@ nonisolated struct LiveVehicleStopProgress: Identifiable, Sendable, Equatable {
         stopName: String,
         coordinate: CLLocationCoordinate2D,
         scheduledTimeSeconds: Int32,
+        arrivalDate: Date? = nil,
         estimatedDate: Date,
         isPassed: Bool,
         isNextStop: Bool,
@@ -66,6 +68,7 @@ nonisolated struct LiveVehicleStopProgress: Identifiable, Sendable, Equatable {
         self.stopName = stopName
         self.coordinate = coordinate
         self.scheduledTimeSeconds = scheduledTimeSeconds
+        self.arrivalDate = arrivalDate
         self.estimatedDate = estimatedDate
         self.isPassed = isPassed
         self.isNextStop = isNextStop
@@ -81,6 +84,7 @@ nonisolated struct LiveVehicleStopProgress: Identifiable, Sendable, Equatable {
             && lhs.coordinate.latitude == rhs.coordinate.latitude
             && lhs.coordinate.longitude == rhs.coordinate.longitude
             && lhs.scheduledTimeSeconds == rhs.scheduledTimeSeconds
+            && lhs.arrivalDate == rhs.arrivalDate
             && lhs.estimatedDate == rhs.estimatedDate
             && lhs.isPassed == rhs.isPassed
             && lhs.isNextStop == rhs.isNextStop

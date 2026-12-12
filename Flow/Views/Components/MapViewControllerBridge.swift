@@ -1657,15 +1657,17 @@ struct MapViewControllerBridge: UIViewRepresentable {
                         renderer.lineWidth = 2.0
                     }
                 } else if coloredPolyline.isCasing {
+                    let widths = Self.railLineWidths(for: mapView.region.span.latitudeDelta)
                     renderer.strokeColor = UIColor.black.withAlphaComponent(0.22)
-                    renderer.lineWidth = 5.8
+                    renderer.lineWidth = widths.casing
                 } else {
+                    let widths = Self.railLineWidths(for: mapView.region.span.latitudeDelta)
                     renderer.strokeColor = coloredPolyline.color
                     if coloredPolyline.isDashed || ["15", "16", "17", "18"].contains(coloredPolyline.lineName) {
                         renderer.lineDashPattern = [8, 6] as [NSNumber]
-                        renderer.lineWidth = 3.4
+                        renderer.lineWidth = widths.dashed
                     } else {
-                        renderer.lineWidth = 4.4
+                        renderer.lineWidth = widths.fill
                     }
                 }
 
@@ -1758,7 +1760,41 @@ struct MapViewControllerBridge: UIViewRepresentable {
             }
         }
 
+        private static func railLineWidths(for latitudeDelta: CLLocationDegrees) -> (fill: CGFloat, dashed: CGFloat, casing: CGFloat) {
+            if latitudeDelta >= 0.12 {
+                return (fill: 1.0, dashed: 0.9, casing: 1.4)
+            } else if latitudeDelta >= 0.05 {
+                return (fill: 1.4, dashed: 1.2, casing: 1.9)
+            } else if latitudeDelta >= 0.02 {
+                return (fill: 2.0, dashed: 1.7, casing: 2.7)
+            } else if latitudeDelta >= 0.008 {
+                return (fill: 3.0, dashed: 2.4, casing: 4.0)
+            } else {
+                return (fill: 4.4, dashed: 3.4, casing: 5.8)
+            }
+        }
+
+        private func updateRailOverlayWidths(on mapView: MKMapView) {
+            let widths = Self.railLineWidths(for: mapView.region.span.latitudeDelta)
+            for overlay in mapView.overlays {
+                guard let colored = overlay as? ColoredPolyline, colored.type != .bus,
+                      let renderer = mapView.renderer(for: overlay) as? MKPolylineRenderer else { continue }
+                let targetWidth: CGFloat
+                if colored.isCasing {
+                    targetWidth = widths.casing
+                } else if colored.isDashed || ["15", "16", "17", "18"].contains(colored.lineName) {
+                    targetWidth = widths.dashed
+                } else {
+                    targetWidth = widths.fill
+                }
+                if abs(renderer.lineWidth - targetWidth) > 0.05 {
+                    renderer.lineWidth = targetWidth
+                }
+            }
+        }
+
         func mapView(_ mapView: MKMapView, regionDidChangeAnimated animated: Bool) {
+            updateRailOverlayWidths(on: mapView)
             if parent.useMainMap {
                 let heading = mapView.camera.heading
                 let currentHeading = NavigationCoordinator.shared.mapHeading
@@ -2793,8 +2829,13 @@ class StationSwiftUIAnnotationView: MKAnnotationView {
 
     override init(annotation: MKAnnotation?, reuseIdentifier: String?) {
         super.init(annotation: annotation, reuseIdentifier: reuseIdentifier)
+        self.centerOffset = .zero
         #if canImport(UIKit)
         self.backgroundColor = .clear
+        self.clipsToBounds = false
+        #else
+        self.wantsLayer = true
+        self.layer?.masksToBounds = false
         #endif
         self.selectedZPriority = .max
         self.collisionMode = .circle
@@ -2818,7 +2859,7 @@ class StationSwiftUIAnnotationView: MKAnnotationView {
 
             #if canImport(UIKit)
             if animated && selected, let hostView = hostingController?.view {
-                let size = bounds.size
+                let size = hostView.bounds.size
                 let anchor = lastAnchorPoint
                 let startScale: CGFloat = 0.45
                 let tx = (1.0 - startScale) * (anchor.x - size.width / 2.0)
@@ -2885,6 +2926,7 @@ class StationSwiftUIAnnotationView: MKAnnotationView {
             let newHC = UIHostingController(rootView: badgeView)
             #if canImport(UIKit)
             newHC.view.backgroundColor = .clear
+            newHC.view.clipsToBounds = false
             newHC.safeAreaRegions = []
             #else
             newHC.safeAreaRegions = []
@@ -2910,23 +2952,35 @@ class StationSwiftUIAnnotationView: MKAnnotationView {
             Self.badgeSizeCache[renderKey] = size
         }
 
-        self.bounds = CGRect(origin: .zero, size: size)
-        if hc.view.frame != self.bounds {
-            hc.view.frame = self.bounds
+        // Garder bounds centré sur la coordonnée GPS (centerOffset = .zero) et décaler la sous-vue SwiftUI
+        let anchor = badgeView.anchorPoint(in: size)
+        self.lastAnchorPoint = anchor
+        self.centerOffset = .zero
+        self.bounds = CGRect(origin: .zero, size: badgeView.anchorHitBoxSize)
+        let hostFrame: CGRect
+        #if canImport(UIKit)
+        hostFrame = CGRect(
+            x: self.bounds.midX - anchor.x,
+            y: self.bounds.midY - anchor.y,
+            width: size.width,
+            height: size.height
+        )
+        #else
+        hostFrame = CGRect(
+            x: self.bounds.midX - anchor.x,
+            y: self.bounds.midY - (size.height - anchor.y),
+            width: size.width,
+            height: size.height
+        )
+        #endif
+        if hc.view.frame != hostFrame {
+            hc.view.frame = hostFrame
         }
         #if canImport(UIKit)
         if !hadExistingHC || stationAnnotation.isSelected {
             hc.view.layoutIfNeeded()
         }
         #endif
-
-        // Caler le point d'ancrage exact du marqueur (point, icône mode ou point sous ballon) sur la coordonnée GPS
-        let anchor = badgeView.anchorPoint(in: size)
-        self.lastAnchorPoint = anchor
-        self.centerOffset = CGPoint(
-            x: (size.width / 2.0) - anchor.x,
-            y: (size.height / 2.0) - anchor.y
-        )
         let hasPriorityMode = station.lines.contains { line in
             line.type == .metro || line.type == .rer || line.type == .tram || line.type == .transilien
         } || station.mainType == .metro || station.mainType == .rer || station.mainType == .tram || station.mainType == .transilien
@@ -2971,6 +3025,9 @@ class StationSwiftUIAnnotationView: MKAnnotationView {
 
     #if canImport(UIKit)
     override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        if let hostView = hostingController?.view, hostView.frame.contains(point) {
+            return true
+        }
         if bounds.contains(point) {
             return true
         }
@@ -2984,6 +3041,7 @@ class StationSwiftUIAnnotationView: MKAnnotationView {
     
     override func prepareForReuse() {
         super.prepareForReuse()
+        self.centerOffset = .zero
         #if canImport(UIKit)
         hostingController?.view.layer.removeAllAnimations()
         hostingController?.view.transform = .identity

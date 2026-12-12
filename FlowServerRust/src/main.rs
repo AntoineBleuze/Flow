@@ -44,9 +44,12 @@ use tower_http::cors::CorsLayer;
 const NAVITIA_BASE: &str = "https://prim.iledefrance-mobilites.fr/marketplace/v2/navitia";
 const SCREEN_MESSAGES_URL: &str =
     "https://prim.iledefrance-mobilites.fr/marketplace/general-message?LineRef=ALL";
+const SIRI_ESTIMATED_TIMETABLE_URL: &str =
+    "https://prim.iledefrance-mobilites.fr/marketplace/estimated-timetable?LineRef=ALL";
+const SIRI_GLOBAL_INTERVAL_SECS: u64 = 62; // ~1393 req/jour (marge sous 1400/1500)
 const TRAFFIC_REFRESH_INTERVAL_SECS: u64 = 16;
 const ACTIVE_REFRESH_INTERVAL_SECS: u64 = 15;
-const GLOBAL_RAIL_INTERVAL_SECS: u64 = 20;
+const GLOBAL_RAIL_INTERVAL_SECS: u64 = 45;
 const SCREEN_MESSAGES_INTERVAL_SECS: u64 = 30;
 const ELEVATORS_REFRESH_INTERVAL_SECS: u64 = 8 * 60 * 60;
 const CACHE_SAVE_INTERVAL_SECS: u64 = 10 * 60;
@@ -97,10 +100,387 @@ struct VehicleJourneyCacheEntry {
     data: Value,
 }
 
-#[derive(Clone, Default)]
-struct LiveTrainsCache {
-    timestamp: u64,
-    data: Value,
+#[derive(Clone)]
+struct LiveTrainRecord {
+    id: String,
+    vehicle_journey_id: String,
+    line_code: String,
+    transport_type: String,
+    color_hex: String,
+    mission_code: Option<String>,
+    origin_name: String,
+    terminus_name: String,
+    departure_time: Option<String>,
+    arrival_time: Option<String>,
+    theoretical_arrival_time: Option<String>,
+    expires_at_ms: u64,
+    stops: Vec<Value>,
+    created_version: u64,
+    updated_version: u64,
+    fingerprint: u64,
+    last_vj_refresh_ms: u64,
+    needs_refresh: bool,
+}
+
+impl LiveTrainRecord {
+    fn to_client_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "vehicle_journey_id": self.vehicle_journey_id,
+            "line_code": self.line_code,
+            "transport_type": self.transport_type,
+            "color_hex": self.color_hex,
+            "mission_code": self.mission_code,
+            "origin_name": self.origin_name,
+            "terminus_name": self.terminus_name,
+            "departure_time": self.departure_time,
+            "arrival_time": self.arrival_time,
+            "theoretical_arrival_time": self.theoretical_arrival_time,
+            "expires_at_ms": self.expires_at_ms,
+            "stops": self.stops,
+        })
+    }
+}
+
+struct LiveTrainsDelta {
+    epoch: String,
+    base_version: u64,
+    version: u64,
+    updated_at: u64,
+    added: Vec<Value>,
+    updated: Vec<Value>,
+    removed: Vec<String>,
+}
+
+impl LiveTrainsDelta {
+    fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.updated.is_empty() && self.removed.is_empty()
+    }
+
+    fn to_ws_payload(&self) -> String {
+        json!({
+            "type": "live_trains_delta",
+            "data": {
+                "mode": "delta",
+                "epoch": self.epoch,
+                "base_version": self.base_version,
+                "version": self.version,
+                "updated_at": self.updated_at,
+                "added": self.added,
+                "updated": self.updated,
+                "removed": self.removed,
+            }
+        })
+        .to_string()
+    }
+}
+
+enum DeltaOp {
+    Added(Value),
+    Updated(Value),
+}
+
+const MAX_REMOVED_HISTORY: usize = 2000;
+
+struct LiveTrainsRegistry {
+    epoch: String,
+    version: u64,
+    min_delta_version: u64,
+    trains: HashMap<String, LiveTrainRecord>,
+    removed_history: VecDeque<(u64, String)>,
+    recently_expired: HashMap<String, u64>,
+}
+
+impl LiveTrainsRegistry {
+    fn new(now_epoch_ms: u64) -> Self {
+        Self {
+            epoch: format!("e_{}", now_epoch_ms),
+            version: 0,
+            min_delta_version: 0,
+            trains: HashMap::new(),
+            removed_history: VecDeque::new(),
+            recently_expired: HashMap::new(),
+        }
+    }
+
+    fn push_removed_history(&mut self, ver: u64, id: String) {
+        self.removed_history.push_back((ver, id));
+        while self.removed_history.len() > MAX_REMOVED_HISTORY {
+            if let Some((evicted_ver, _)) = self.removed_history.pop_front() {
+                if evicted_ver > self.min_delta_version {
+                    self.min_delta_version = evicted_ver;
+                }
+            }
+        }
+    }
+
+    fn prune_expired(&mut self, now_epoch_ms: u64) -> Option<LiveTrainsDelta> {
+        let expired_ids: Vec<(String, String)> = self
+            .trains
+            .iter()
+            .filter(|(_, rec)| now_epoch_ms >= rec.expires_at_ms)
+            .map(|(id, rec)| (id.clone(), rec.vehicle_journey_id.clone()))
+            .collect();
+
+        if expired_ids.is_empty() {
+            return None;
+        }
+
+        let base_version = self.version;
+        self.version += 1;
+        let new_version = self.version;
+        let mut removed = Vec::with_capacity(expired_ids.len());
+
+        for (id, vj_id) in expired_ids {
+            self.trains.remove(&id);
+            self.recently_expired.insert(vj_id, now_epoch_ms);
+            self.push_removed_history(new_version, id.clone());
+            removed.push(id);
+        }
+
+        self.recently_expired
+            .retain(|_, ts| now_epoch_ms.saturating_sub(*ts) <= 600_000);
+
+        Some(LiveTrainsDelta {
+            epoch: self.epoch.clone(),
+            base_version,
+            version: new_version,
+            updated_at: now_epoch_ms,
+            added: Vec::new(),
+            updated: Vec::new(),
+            removed,
+        })
+    }
+
+    fn upsert_train(&mut self, mut rec: LiveTrainRecord, now_epoch_ms: u64) -> Option<DeltaOp> {
+        if now_epoch_ms >= rec.expires_at_ms {
+            return None;
+        }
+        if let Some(existing) = self.trains.get_mut(&rec.id) {
+            // Préserver les horaires théoriques d'origine si absents dans le nouveau payload
+            for (idx, new_stop) in rec.stops.iter_mut().enumerate() {
+                if let Some(old_stop) = existing.stops.get(idx) {
+                    if let Some(obj) = new_stop.as_object_mut() {
+                        if obj.get("base_arrival_time").and_then(|v| v.as_str()).is_none() {
+                            if let Some(old_ba) = old_stop.get("base_arrival_time").and_then(|v| v.as_str()) {
+                                obj.insert("base_arrival_time".to_string(), Value::String(old_ba.to_string()));
+                            }
+                        }
+                        if obj.get("base_departure_time").and_then(|v| v.as_str()).is_none() {
+                            if let Some(old_bd) = old_stop.get("base_departure_time").and_then(|v| v.as_str()) {
+                                obj.insert("base_departure_time".to_string(), Value::String(old_bd.to_string()));
+                            }
+                        }
+                    }
+                }
+            }
+            rec.fingerprint = compute_train_fingerprint(rec.mission_code.as_deref(), &rec.stops);
+
+            if rec.fingerprint != existing.fingerprint || rec.expires_at_ms != existing.expires_at_ms {
+                self.version += 1;
+                rec.created_version = existing.created_version;
+                rec.updated_version = self.version;
+                rec.needs_refresh = false;
+                let json_val = rec.to_client_json();
+                *existing = rec;
+                Some(DeltaOp::Updated(json_val))
+            } else {
+                existing.last_vj_refresh_ms = rec.last_vj_refresh_ms;
+                existing.needs_refresh = false;
+                None
+            }
+        } else {
+            self.version += 1;
+            rec.created_version = self.version;
+            rec.updated_version = self.version;
+            rec.needs_refresh = false;
+            let json_val = rec.to_client_json();
+            self.trains.insert(rec.id.clone(), rec);
+            Some(DeltaOp::Added(json_val))
+        }
+    }
+
+    fn build_response(&self, since: Option<u64>, epoch: Option<&str>, now_epoch_ms: u64) -> Value {
+        if let (Some(s), Some(req_epoch)) = (since, epoch) {
+            if req_epoch == self.epoch && s >= self.min_delta_version && s <= self.version {
+                let added: Vec<Value> = self
+                    .trains
+                    .values()
+                    .filter(|rec| {
+                        now_epoch_ms < rec.expires_at_ms
+                            && now_epoch_ms.saturating_sub(rec.last_vj_refresh_ms) <= 300_000
+                            && rec.created_version > s
+                    })
+                    .map(|rec| rec.to_client_json())
+                    .collect();
+                let updated: Vec<Value> = self
+                    .trains
+                    .values()
+                    .filter(|rec| {
+                        now_epoch_ms < rec.expires_at_ms
+                            && now_epoch_ms.saturating_sub(rec.last_vj_refresh_ms) <= 300_000
+                            && rec.created_version <= s
+                            && rec.updated_version > s
+                    })
+                    .map(|rec| rec.to_client_json())
+                    .collect();
+                let mut seen_removed = HashSet::new();
+                let mut removed: Vec<String> = Vec::new();
+                for (ver, id) in &self.removed_history {
+                    if *ver > s && !self.trains.contains_key(id) && seen_removed.insert(id.clone()) {
+                        removed.push(id.clone());
+                    }
+                }
+                return json!({
+                    "mode": "delta",
+                    "epoch": self.epoch,
+                    "base_version": s,
+                    "version": self.version,
+                    "updated_at": now_epoch_ms,
+                    "added": added,
+                    "updated": updated,
+                    "removed": removed,
+                });
+            }
+        }
+
+        let trains: Vec<Value> = self
+            .trains
+            .values()
+            .filter(|rec| now_epoch_ms < rec.expires_at_ms)
+            .map(|rec| rec.to_client_json())
+            .collect();
+
+        json!({
+            "mode": "full",
+            "epoch": self.epoch,
+            "version": self.version,
+            "updated_at": now_epoch_ms,
+            "count": trains.len(),
+            "trains": trains,
+        })
+    }
+}
+
+fn paris_midnight_epoch_ms(now_epoch_ms: u64, shift_back_one_day: bool) -> u64 {
+    let dt = chrono::DateTime::from_timestamp_millis(now_epoch_ms as i64)
+        .unwrap_or_else(Utc::now)
+        .with_timezone(&Paris);
+    let mut naive_date = dt.date_naive();
+    if shift_back_one_day {
+        naive_date -= ChronoDuration::days(1);
+    }
+    let midnight_naive = naive_date.and_hms_opt(0, 0, 0).unwrap();
+    let midnight_paris = midnight_naive
+        .and_local_timezone(Paris)
+        .earliest()
+        .or_else(|| midnight_naive.and_local_timezone(Paris).latest())
+        .unwrap_or(dt);
+    midnight_paris.timestamp_millis().max(0) as u64
+}
+
+fn paris_secs_from_epoch_ms(now_epoch_ms: u64) -> i32 {
+    let dt = chrono::DateTime::from_timestamp_millis(now_epoch_ms as i64)
+        .unwrap_or_else(Utc::now)
+        .with_timezone(&Paris);
+    (dt.hour() as i32) * 3600 + (dt.minute() as i32) * 60 + (dt.second() as i32)
+}
+
+struct StopScheduleBounds {
+    first_s: i32,
+    effective_last_s: i32,
+    eval_now_s: i32,
+    expires_at_ms: u64,
+    departure_time: Option<String>,
+    arrival_time: Option<String>,
+    theoretical_arrival_time: Option<String>,
+}
+
+fn compute_stop_schedule_bounds(stops: &[Value], now_epoch_ms: u64) -> Option<StopScheduleBounds> {
+    if stops.len() < 2 {
+        return None;
+    }
+    let raw_now_sec = paris_secs_from_epoch_ms(now_epoch_ms);
+    let mut rt_secs: Vec<i32> = Vec::with_capacity(stops.len());
+    let mut base_secs: Vec<i32> = Vec::with_capacity(stops.len());
+    let mut last_rt = 0;
+    let mut last_base = 0;
+
+    for (idx, st) in stops.iter().enumerate() {
+        let mut s = parse_hhmmss_secs(st.get("arrival_time").and_then(|v| v.as_str()))
+            .or_else(|| parse_hhmmss_secs(st.get("departure_time").and_then(|v| v.as_str())))
+            .or_else(|| parse_hhmmss_secs(st.get("base_arrival_time").and_then(|v| v.as_str())))
+            .or_else(|| parse_hhmmss_secs(st.get("base_departure_time").and_then(|v| v.as_str())))
+            .unwrap_or(last_rt);
+        if idx > 0 && s < last_rt {
+            s += 86_400;
+        }
+        last_rt = s;
+        rt_secs.push(s);
+
+        let mut b = parse_hhmmss_secs(st.get("base_arrival_time").and_then(|v| v.as_str()))
+            .or_else(|| parse_hhmmss_secs(st.get("base_departure_time").and_then(|v| v.as_str())))
+            .unwrap_or(s);
+        if idx > 0 && b < last_base {
+            b += 86_400;
+        }
+        last_base = b;
+        base_secs.push(b);
+    }
+
+    let first_s = *rt_secs.first().unwrap_or(&0);
+    let rt_last_s = *rt_secs.last().unwrap_or(&0);
+    let base_last_s = *base_secs.last().unwrap_or(&rt_last_s);
+    // Option B : max(arrivée théorique, arrivée temps réel) + 120 secondes
+    let effective_last_s = rt_last_s.max(base_last_s);
+    let shift_back = effective_last_s >= 86_400 && raw_now_sec < 4 * 3600;
+    let eval_now_s = if shift_back { raw_now_sec + 86_400 } else { raw_now_sec };
+    let service_midnight_ms = paris_midnight_epoch_ms(now_epoch_ms, shift_back);
+    let expires_at_ms = service_midnight_ms.saturating_add(((effective_last_s as u64) + 120) * 1000);
+
+    let first_stop = stops.first();
+    let last_stop = stops.last();
+    let departure_time = first_stop
+        .and_then(|s| s.get("departure_time").or_else(|| s.get("base_departure_time")))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let arrival_time = last_stop
+        .and_then(|s| s.get("arrival_time").or_else(|| s.get("departure_time")))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let theoretical_arrival_time = last_stop
+        .and_then(|s| s.get("base_arrival_time").or_else(|| s.get("base_departure_time")))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .or_else(|| arrival_time.clone());
+
+    Some(StopScheduleBounds {
+        first_s,
+        effective_last_s,
+        eval_now_s,
+        expires_at_ms,
+        departure_time,
+        arrival_time,
+        theoretical_arrival_time,
+    })
+}
+
+fn compute_train_fingerprint(mission_code: Option<&str>, stops: &[Value]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    mission_code.hash(&mut hasher);
+    stops.len().hash(&mut hasher);
+    for st in stops {
+        st.get("id").and_then(|v| v.as_str()).hash(&mut hasher);
+        st.get("name").and_then(|v| v.as_str()).hash(&mut hasher);
+        st.get("arrival_time").and_then(|v| v.as_str()).hash(&mut hasher);
+        st.get("departure_time").and_then(|v| v.as_str()).hash(&mut hasher);
+        st.get("base_arrival_time").and_then(|v| v.as_str()).hash(&mut hasher);
+        st.get("base_departure_time").and_then(|v| v.as_str()).hash(&mut hasher);
+        st.get("skipped_stop").and_then(|v| v.as_bool()).hash(&mut hasher);
+        st.get("deleted_stop").and_then(|v| v.as_bool()).hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -111,9 +491,11 @@ struct RuntimeConfig {
     active_refresh_secs: u64,
     elevators_refresh_hours: u64,
     screen_messages_interval_secs: u64,
+    siri_global_interval_secs: u64,
     traffic_enabled: bool,
     global_rail_enabled: bool,
     screen_messages_enabled: bool,
+    siri_global_enabled: bool,
 }
 
 impl Default for RuntimeConfig {
@@ -124,9 +506,11 @@ impl Default for RuntimeConfig {
             active_refresh_secs: ACTIVE_REFRESH_INTERVAL_SECS,
             elevators_refresh_hours: ELEVATORS_REFRESH_INTERVAL_SECS / 3600,
             screen_messages_interval_secs: SCREEN_MESSAGES_INTERVAL_SECS,
+            siri_global_interval_secs: SIRI_GLOBAL_INTERVAL_SECS,
             traffic_enabled: true,
             global_rail_enabled: true,
             screen_messages_enabled: true,
+            siri_global_enabled: true,
         }
     }
 }
@@ -151,7 +535,9 @@ struct AppState {
     is_refreshing_screens: AtomicBool,
     departures: RwLock<HashMap<String, DepartureCacheEntry>>,
     vehicle_journeys: RwLock<HashMap<String, VehicleJourneyCacheEntry>>,
-    live_trains: RwLock<LiveTrainsCache>,
+    live_trains: RwLock<LiveTrainsRegistry>,
+    live_trains_tx: broadcast::Sender<String>,
+    live_trains_notify: Arc<Notify>,
     in_flight_stops: Mutex<HashMap<String, Arc<Notify>>>,
     active_stop_counts: Mutex<HashMap<String, usize>>,
     elevators: RwLock<ElevatorsDb>,
@@ -177,12 +563,32 @@ impl AppState {
 }
 
 // ============================================================
-// Navitia Client avec Semaphore + Backoff exponentiel 429
+// Navitia Client avec Semaphore + Quota journalier + Backoff 429
 // ============================================================
+const NAVITIA_DAILY_LIMIT: u64 = 18_500;
+static NAVITIA_QUOTA_DAY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static NAVITIA_QUOTA_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn check_and_increment_navitia_quota() -> Result<(), String> {
+    // Reset à 00:00 UTC (= 01:00 heure de Paris en hiver, aligné sur x-ratelimit-remaining-day IDFM)
+    let today = now_ms() / 86_400_000;
+    let prev_day = NAVITIA_QUOTA_DAY.load(std::sync::atomic::Ordering::Relaxed);
+    if prev_day != today {
+        NAVITIA_QUOTA_DAY.store(today, std::sync::atomic::Ordering::Relaxed);
+        NAVITIA_QUOTA_COUNT.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+    let count = NAVITIA_QUOTA_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if count >= NAVITIA_DAILY_LIMIT {
+        return Err(format!("Quota journalier Navitia atteint ({}/{})", count, NAVITIA_DAILY_LIMIT));
+    }
+    Ok(())
+}
+
 async fn navitia_fetch_typed<T: serde::de::DeserializeOwned>(
     state: &Arc<AppState>,
     url: &str,
 ) -> Result<T, String> {
+    check_and_increment_navitia_quota()?;
     let mut retries = 0u32;
     loop {
         let permit = state
@@ -947,6 +1353,7 @@ async fn refresh_all_global_rail_departures(state: Arc<AppState>) {
     });
 
     join_all(futures).await;
+    state.live_trains_notify.notify_one();
 }
 
 async fn refresh_active_stops(state: Arc<AppState>) {
@@ -980,6 +1387,7 @@ async fn refresh_active_stops(state: Arc<AppState>) {
         async move { refresh_stop(&state, &id).await }
     });
     join_all(futures).await;
+    state.live_trains_notify.notify_one();
 }
 
 // ============================================================
@@ -1304,6 +1712,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
 
     let mut traffic_rx = state.traffic_tx.subscribe();
     let mut stop_rx = state.stop_update_tx.subscribe();
+    let mut live_trains_rx = state.live_trains_tx.subscribe();
     let mut dep_sub: Option<DepartureSub> = None;
     let mut station_sub: Option<Vec<String>> = None;
     let mut ping_interval = tokio::time::interval(Duration::from_secs(30));
@@ -1365,6 +1774,19 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                         if dep_sub.is_some() || station_sub.is_some() {
                             push_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(300));
                         }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            res = live_trains_rx.recv() => {
+                match res {
+                    Ok(payload) => {
+                        if out_tx.send(Message::Text(payload)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        // Le client rattrapera via GET /api/live-trains?since=...&epoch=...
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
@@ -1629,6 +2051,7 @@ async fn post_admin_config(
         || !(5..=3600).contains(&payload.global_rail_interval_secs)
         || !(5..=300).contains(&payload.active_refresh_secs)
         || !(5..=3600).contains(&payload.screen_messages_interval_secs)
+        || !(15..=3600).contains(&payload.siri_global_interval_secs)
         || !(1..=72).contains(&payload.elevators_refresh_hours)
     {
         return Err((
@@ -1964,118 +2387,193 @@ struct VehicleJourneyQuery {
     force: Option<bool>,
 }
 
-async fn fetch_or_get_vehicle_journey(state: &Arc<AppState>, vj_id: &str, force: bool) -> Option<Value> {
-    let now = now_ms();
-    let ttl_ms = if force { 15_000 } else { 120_000 };
-    {
-        let cache = state.vehicle_journeys.read().await;
-        if let Some(entry) = cache.get(vj_id) {
-            if now.saturating_sub(entry.timestamp) <= ttl_ms {
-                return Some(entry.data.clone());
-            }
-        }
+fn parse_navitia_vehicle_journey(raw: &Value, fallback_vj_id: &str) -> Value {
+    let vj = raw
+        .get("vehicle_journeys")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first());
+    let resolved_vj_id = vj
+        .and_then(|j| j.get("id"))
+        .and_then(|v| v.as_str())
+        .unwrap_or(fallback_vj_id);
+
+    #[derive(Default)]
+    struct ImpactedStopOverride {
+        base_arrival_time: Option<String>,
+        base_departure_time: Option<String>,
+        amended_arrival_time: Option<String>,
+        amended_departure_time: Option<String>,
+        is_deleted: bool,
     }
 
-    let encoded_id: String = vj_id
-        .bytes()
-        .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                (b as char).to_string()
-            }
-            _ => format!("%{:02X}", b),
+    let vj_disruption_ids: HashSet<String> = vj
+        .and_then(|j| j.get("disruptions"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|d| d.get("id").and_then(|v| v.as_str()).map(|s| s.to_string()))
+                .collect()
         })
-        .collect();
-    let url = format!(
-        "{}/vehicle_journeys/{}?disable_geojson=true",
-        NAVITIA_BASE, encoded_id
-    );
+        .unwrap_or_default();
 
-    match navitia_fetch_typed::<Value>(state, &url).await {
-        Ok(raw) => {
-            let vj = raw
-                .get("vehicle_journeys")
-                .and_then(|v| v.as_array())
-                .and_then(|arr| arr.first());
+    let mut overrides_by_sp_id: HashMap<String, ImpactedStopOverride> = HashMap::new();
+    let mut overrides_by_name: HashMap<String, ImpactedStopOverride> = HashMap::new();
 
-            let mut stops = Vec::new();
-            if let Some(stop_times) = vj.and_then(|j| j.get("stop_times")).and_then(|s| s.as_array()) {
-                for st in stop_times {
-                    let sp = st.get("stop_point");
-                    let id = sp
-                        .and_then(|p| p.get("id"))
+    if let Some(disruptions) = raw.get("disruptions").and_then(|v| v.as_array()) {
+        for d in disruptions {
+            let d_id = d.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let matches_vj_id_list = !vj_disruption_ids.is_empty() && vj_disruption_ids.contains(d_id);
+            let Some(impacted_objects) = d.get("impacted_objects").and_then(|v| v.as_array()) else {
+                continue;
+            };
+            for io in impacted_objects {
+                let pt_id = io
+                    .pointer("/pt_object/id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let matches_pt = pt_id == resolved_vj_id || pt_id == fallback_vj_id;
+                if !matches_vj_id_list && !matches_pt && !vj_disruption_ids.is_empty() {
+                    continue;
+                }
+                let Some(impacted_stops) = io.get("impacted_stops").and_then(|v| v.as_array()) else {
+                    continue;
+                };
+                for imp in impacted_stops {
+                    let effect = imp
+                        .get("stop_time_effect")
                         .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let name = sp
-                        .and_then(|p| p.get("name"))
+                        .unwrap_or("");
+                    let arr_status = imp
+                        .get("arrival_status")
                         .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let stop_area_id = sp
-                        .and_then(|p| p.get("stop_area"))
-                        .and_then(|sa| sa.get("id"))
+                        .unwrap_or("");
+                    let dep_status = imp
+                        .get("departure_status")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let is_deleted = effect.eq_ignore_ascii_case("deleted")
+                        || arr_status.eq_ignore_ascii_case("deleted")
+                        || dep_status.eq_ignore_ascii_case("deleted");
+
+                    let base_arr = imp
+                        .get("base_arrival_time")
                         .and_then(|v| v.as_str())
                         .map(|s| s.to_string());
-                    let lat = sp
-                        .and_then(|p| p.get("coord"))
-                        .and_then(|c| c.get("lat"))
-                        .and_then(|v| v.as_str().and_then(|s| s.parse::<f64>().ok()).or_else(|| v.as_f64()));
-                    let lon = sp
-                        .and_then(|p| p.get("coord"))
-                        .and_then(|c| c.get("lon"))
-                        .and_then(|v| v.as_str().and_then(|s| s.parse::<f64>().ok()).or_else(|| v.as_f64()));
+                    let base_dep = imp
+                        .get("base_departure_time")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    let amend_arr = imp
+                        .get("amended_arrival_time")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    let amend_dep = imp
+                        .get("amended_departure_time")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
 
-                    stops.push(json!({
-                        "id": id,
-                        "stop_area_id": stop_area_id,
-                        "name": name,
-                        "lat": lat,
-                        "lon": lon,
-                        "arrival_time": st.get("arrival_time").and_then(|v| v.as_str()),
-                        "departure_time": st.get("departure_time").and_then(|v| v.as_str()),
-                        "base_arrival_time": st.get("base_arrival_time").and_then(|v| v.as_str()),
-                        "base_departure_time": st.get("base_departure_time").and_then(|v| v.as_str()),
-                        "skipped_stop": st.get("skipped_stop").and_then(|v| v.as_bool()),
-                    }));
+                    if let Some(sp_id) = imp.pointer("/stop_point/id").and_then(|v| v.as_str()) {
+                        let entry = overrides_by_sp_id.entry(sp_id.to_string()).or_default();
+                        if base_arr.is_some() { entry.base_arrival_time = base_arr.clone(); }
+                        if base_dep.is_some() { entry.base_departure_time = base_dep.clone(); }
+                        if amend_arr.is_some() { entry.amended_arrival_time = amend_arr.clone(); }
+                        if amend_dep.is_some() { entry.amended_departure_time = amend_dep.clone(); }
+                        if is_deleted { entry.is_deleted = true; }
+                    }
+                    if let Some(sp_name) = imp.pointer("/stop_point/name").and_then(|v| v.as_str()) {
+                        let entry = overrides_by_name.entry(sp_name.to_lowercase()).or_default();
+                        if base_arr.is_some() { entry.base_arrival_time = base_arr; }
+                        if base_dep.is_some() { entry.base_departure_time = base_dep; }
+                        if amend_arr.is_some() { entry.amended_arrival_time = amend_arr; }
+                        if amend_dep.is_some() { entry.amended_departure_time = amend_dep; }
+                        if is_deleted { entry.is_deleted = true; }
+                    }
                 }
             }
-
-            let result = json!({
-                "id": vj.and_then(|j| j.get("id")).and_then(|v| v.as_str()).unwrap_or(vj_id),
-                "name": vj.and_then(|j| j.get("name")).and_then(|v| v.as_str()),
-                "headsign": vj.and_then(|j| j.get("headsign")).and_then(|v| v.as_str()),
-                "stops": stops,
-            });
-
-            {
-                let mut cache = state.vehicle_journeys.write().await;
-                if cache.len() > 600 {
-                    cache.retain(|_, v| now.saturating_sub(v.timestamp) <= 180_000);
-                }
-                cache.insert(
-                    vj_id.to_string(),
-                    VehicleJourneyCacheEntry {
-                        timestamp: now,
-                        data: result.clone(),
-                    },
-                );
-            }
-
-            Some(result)
-        }
-        Err(err) => {
-            state
-                .log("WARN", &format!("vehicle_journey {} error: {}", vj_id, err))
-                .await;
-            let cache = state.vehicle_journeys.read().await;
-            cache.get(vj_id).map(|e| e.data.clone())
         }
     }
+
+    let mut stops = Vec::new();
+    if let Some(stop_times) = vj.and_then(|j| j.get("stop_times")).and_then(|s| s.as_array()) {
+        for st in stop_times {
+            let sp = st.get("stop_point");
+            let id = sp
+                .and_then(|p| p.get("id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let name = sp
+                .and_then(|p| p.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let stop_area_id = sp
+                .and_then(|p| p.get("stop_area"))
+                .and_then(|sa| sa.get("id"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let lat = sp
+                .and_then(|p| p.get("coord"))
+                .and_then(|c| c.get("lat"))
+                .and_then(|v| v.as_str().and_then(|s| s.parse::<f64>().ok()).or_else(|| v.as_f64()));
+            let lon = sp
+                .and_then(|p| p.get("coord"))
+                .and_then(|c| c.get("lon"))
+                .and_then(|v| v.as_str().and_then(|s| s.parse::<f64>().ok()).or_else(|| v.as_f64()));
+
+            let ov = overrides_by_sp_id
+                .get(&id)
+                .or_else(|| overrides_by_name.get(&name.to_lowercase()));
+
+            let st_arr = st.get("arrival_time").and_then(|v| v.as_str()).map(|s| s.to_string());
+            let st_dep = st.get("departure_time").and_then(|v| v.as_str()).map(|s| s.to_string());
+            let st_base_arr = st.get("base_arrival_time").and_then(|v| v.as_str()).map(|s| s.to_string());
+            let st_base_dep = st.get("base_departure_time").and_then(|v| v.as_str()).map(|s| s.to_string());
+
+            let rt_arr = ov.and_then(|o| o.amended_arrival_time.clone()).or_else(|| st_arr.clone());
+            let rt_dep = ov.and_then(|o| o.amended_departure_time.clone()).or_else(|| st_dep.clone());
+            let base_arr = ov.and_then(|o| o.base_arrival_time.clone()).or(st_base_arr).or(st_arr);
+            let base_dep = ov.and_then(|o| o.base_departure_time.clone()).or(st_base_dep).or(st_dep);
+
+            // skipped_stop dans Navitia stop_times = arrêt volontairement non desservi (express/semi-direct)
+            // deleted_stop = arrêt supprimé en temps réel via disruption (stop_time_effect == "deleted")
+            let is_skipped = st.get("skipped_stop").and_then(|v| v.as_bool()).unwrap_or(false);
+            let is_deleted = ov.map(|o| o.is_deleted).unwrap_or(false);
+
+            stops.push(json!({
+                "id": id,
+                "stop_area_id": stop_area_id,
+                "name": name,
+                "lat": lat,
+                "lon": lon,
+                "arrival_time": rt_arr,
+                "departure_time": rt_dep,
+                "base_arrival_time": base_arr,
+                "base_departure_time": base_dep,
+                "skipped_stop": is_skipped,
+                "deleted_stop": is_deleted,
+            }));
+        }
+    }
+
+    json!({
+        "id": resolved_vj_id,
+        "name": vj.and_then(|j| j.get("name")).and_then(|v| v.as_str()),
+        "headsign": vj.and_then(|j| j.get("headsign")).and_then(|v| v.as_str()),
+        "stops": stops,
+    })
+}
+
+async fn fetch_or_get_vehicle_journey(state: &Arc<AppState>, vj_id: &str, _force: bool) -> Option<Value> {
+    let cache = state.vehicle_journeys.read().await;
+    cache.get(vj_id).map(|entry| entry.data.clone())
 }
 
 #[derive(Deserialize, Default)]
 struct LiveTrainsQuery {
     simulate: Option<bool>,
+    since: Option<u64>,
+    epoch: Option<String>,
 }
 
 async fn get_vehicle_journey(
@@ -2088,7 +2586,7 @@ async fn get_vehicle_journey(
         return Json(json!({ "id": vj_id, "stops": [] }));
     }
     if vj_id.starts_with("sim_") {
-        let sim_payload = build_simulated_live_trains();
+        let sim_payload = build_simulated_live_trains(None, None);
         if let Some(trains) = sim_payload.get("trains").and_then(|v| v.as_array()) {
             if let Some(found) = trains.iter().find(|t| t.get("id").and_then(|v| v.as_str()) == Some(vj_id.as_str())) {
                 let stops = found.get("stops").cloned().unwrap_or_else(|| json!([]));
@@ -2151,7 +2649,7 @@ fn format_hhmmss_from_secs(total_secs: i32) -> String {
     format!("{:02}{:02}{:02}", h, m, s)
 }
 
-fn build_simulated_live_trains() -> Value {
+fn build_simulated_live_trains(since: Option<u64>, epoch: Option<&str>) -> Value {
     struct SimStopSpec {
         name: &'static str,
         lat: f64,
@@ -2170,7 +2668,25 @@ fn build_simulated_live_trains() -> Value {
         stops: &'static [SimStopSpec],
     }
 
+    let now = now_ms();
     let now_sec = current_paris_secs();
+    // Ancre fixe sur un cycle de 30 minutes (1800s) : les horaires ne glissent pas à chaque poll,
+    // donc les trains avancent réellement de l'origine vers le terminus !
+    let cycle_anchor_sec = now_sec - now_sec.rem_euclid(1800);
+    let sim_version = cycle_anchor_sec.max(1) as u64;
+    if epoch == Some("sim") && since == Some(sim_version) {
+        return json!({
+            "mode": "delta",
+            "epoch": "sim",
+            "base_version": sim_version,
+            "version": sim_version,
+            "updated_at": now,
+            "added": [],
+            "updated": [],
+            "removed": [],
+            "simulated": true
+        });
+    }
     let specs: &[SimTrainSpec] = &[
         SimTrainSpec {
             id: "sim_m1_ladefense",
@@ -2322,15 +2838,18 @@ fn build_simulated_live_trains() -> Value {
         .map(|spec| {
             let origin_name = spec.stops.first().map(|s| s.name).unwrap_or(spec.direction);
             let terminus_name = spec.stops.last().map(|s| s.name).unwrap_or(spec.direction);
+            let first_offset = spec.stops.first().map(|s| s.offset_secs).unwrap_or(0);
             let stops_json: Vec<Value> = spec
                 .stops
                 .iter()
                 .enumerate()
                 .map(|(idx, st)| {
-                    let base_secs = now_sec + st.offset_secs;
+                    let base_secs = cycle_anchor_sec + (st.offset_secs - first_offset);
                     let rt_secs = base_secs + st.delay_secs;
                     let base_str = format_hhmmss_from_secs(base_secs);
                     let rt_str = format_hhmmss_from_secs(rt_secs);
+                    let is_deleted = st.skipped && spec.id == "sim_rerb_cdg2";
+                    let is_skipped = st.skipped && spec.id != "sim_rerb_cdg2";
                     json!({
                         "id": format!("{}_s{}", spec.id, idx),
                         "name": st.name,
@@ -2338,12 +2857,32 @@ fn build_simulated_live_trains() -> Value {
                         "departure_time": rt_str,
                         "base_arrival_time": base_str,
                         "base_departure_time": base_str,
-                        "skipped_stop": st.skipped,
+                        "skipped_stop": is_skipped,
+                        "deleted_stop": is_deleted,
                         "lat": st.lat,
                         "lon": st.lon
                     })
                 })
                 .collect();
+
+            let departure_time = stops_json
+                .first()
+                .and_then(|s| s.get("departure_time"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let arrival_time = stops_json
+                .last()
+                .and_then(|s| s.get("arrival_time"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let theoretical_arrival_time = stops_json
+                .last()
+                .and_then(|s| s.get("base_arrival_time"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let expires_at_ms = compute_stop_schedule_bounds(&stops_json, now)
+                .map(|b| b.expires_at_ms)
+                .unwrap_or_else(|| now + 1_800_000);
 
             json!({
                 "id": spec.id,
@@ -2354,33 +2893,43 @@ fn build_simulated_live_trains() -> Value {
                 "mission_code": spec.mission_code,
                 "origin_name": origin_name,
                 "terminus_name": terminus_name,
+                "departure_time": departure_time,
+                "arrival_time": arrival_time,
+                "theoretical_arrival_time": theoretical_arrival_time,
+                "expires_at_ms": expires_at_ms,
                 "stops": stops_json
             })
         })
         .collect();
 
     json!({
-        "updated_at": now_ms(),
+        "mode": "full",
+        "epoch": "sim",
+        "version": sim_version,
+        "updated_at": now,
         "trains": trains,
         "count": trains.len(),
         "simulated": true
     })
 }
 
-async fn get_live_trains(
-    Query(query): Query<LiveTrainsQuery>,
-    State(state): State<Arc<AppState>>,
-) -> impl IntoResponse {
-    if query.simulate.unwrap_or(false) {
-        return Json(build_simulated_live_trains());
-    }
-    let now = now_ms();
-    {
-        let cached = state.live_trains.read().await;
-        if now.saturating_sub(cached.timestamp) <= 20_000 && !cached.data.is_null() {
-            return Json(cached.data.clone());
+fn extract_hhmmss_from_iso(raw: Option<&str>) -> Option<String> {
+    let s = raw?;
+    if let Some(pos) = s.find('T') {
+        let rest: String = s[pos + 1..].chars().filter(|c| c.is_ascii_digit()).collect();
+        if rest.len() >= 6 {
+            return Some(rest[..6].to_string());
         }
     }
+    let digits: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.len() >= 6 {
+        return Some(digits[digits.len() - 6..].to_string());
+    }
+    None
+}
+
+async fn refresh_live_trains_registry(state: Arc<AppState>) {
+    let now = now_ms();
 
     #[derive(Clone)]
     struct CandidateTrain {
@@ -2393,31 +2942,62 @@ async fn get_live_trains(
     }
 
     let mut candidates: HashMap<String, CandidateTrain> = HashMap::new();
+    let mut dep_times_by_vj: HashMap<String, Vec<(Option<String>, Option<String>, String)>> = HashMap::new();
+
     {
         let deps_cache = state.departures.read().await;
         for entry in deps_cache.values() {
-            if now.saturating_sub(entry.timestamp) > 600_000 {
+            if now.saturating_sub(entry.timestamp) > 300_000 {
                 continue;
             }
             for dep in &entry.data {
                 let Some(vj_id) = dep.get("vehicle_journey_id").and_then(|v| v.as_str()) else {
                     continue;
                 };
+                if let Some(dep_hhmmss) = extract_hhmmss_from_iso(
+                    dep.pointer("/stop_date_time/departure_date_time").and_then(|v| v.as_str()),
+                ) {
+                    let sp_id = dep.pointer("/stop_point/id").and_then(|v| v.as_str()).map(|s| s.to_string());
+                    let sp_name = dep.pointer("/stop_point/name").and_then(|v| v.as_str()).map(|s| s.to_string());
+                    dep_times_by_vj
+                        .entry(vj_id.to_string())
+                        .or_default()
+                        .push((sp_id, sp_name, dep_hhmmss));
+                }
+
                 if candidates.contains_key(vj_id) {
                     continue;
                 }
                 let di = dep.get("display_informations");
-                let mode_str = di.and_then(|d| d.get("commercial_mode")).and_then(|v| v.as_str()).unwrap_or("");
+                let mode_str = di
+                    .and_then(|d| d.get("commercial_mode"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
                 let Some(t_type) = classify_transport_type(mode_str) else {
                     continue;
                 };
-                let label = di.and_then(|d| d.get("label")).and_then(|v| v.as_str()).unwrap_or("").trim();
+                let label = di
+                    .and_then(|d| d.get("label"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
                 if label.is_empty() || matches!(label, "15" | "16" | "17" | "18") {
                     continue;
                 }
-                let color = di.and_then(|d| d.get("color")).and_then(|v| v.as_str()).unwrap_or("0055C8").to_string();
-                let direction = di.and_then(|d| d.get("direction")).and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let headsign = di.and_then(|d| d.get("headsign")).and_then(|v| v.as_str()).map(|s| s.to_string());
+                let color = di
+                    .and_then(|d| d.get("color"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("0055C8")
+                    .to_string();
+                let direction = di
+                    .and_then(|d| d.get("direction"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let headsign = di
+                    .and_then(|d| d.get("headsign"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
 
                 candidates.insert(
                     vj_id.to_string(),
@@ -2434,23 +3014,95 @@ async fn get_live_trains(
         }
     }
 
-    let mut cached_candidates = Vec::new();
-    let mut uncached_candidates = Vec::new();
+    // Mise à jour directe des retards depuis state.departures (0 appel vehicle_journeys)
+    // + sélection des nouveaux trains uniquement
+    let mut new_candidates = Vec::new();
+    let mut direct_updated: Vec<Value> = Vec::new();
+    let (direct_epoch, direct_base_ver, direct_new_ver);
     {
-        let vj_cache = state.vehicle_journeys.read().await;
-        for cand in candidates.into_values() {
-            if vj_cache.contains_key(&cand.vj_id) {
-                cached_candidates.push(cand);
-            } else {
-                uncached_candidates.push(cand);
+        let mut reg = state.live_trains.write().await;
+        direct_base_ver = reg.version;
+
+        for (vj_id, dep_obs) in &dep_times_by_vj {
+            let live_id = format!("live_{}", vj_id);
+            let mut changed = false;
+            let mut updated_json: Option<Value> = None;
+            let next_ver = reg.version + 1;
+            if let Some(rec) = reg.trains.get_mut(&live_id) {
+                for (sp_id, sp_name, dep_hhmmss) in dep_obs {
+                    if let Some(st) = rec.stops.iter_mut().find(|st| {
+                        let st_id = st.get("id").and_then(|v| v.as_str());
+                        let st_name = st.get("name").and_then(|v| v.as_str());
+                        (sp_id.is_some() && st_id == sp_id.as_deref())
+                            || (sp_name.is_some() && st_name == sp_name.as_deref())
+                    }) {
+                        let stored = st
+                            .get("departure_time")
+                            .or_else(|| st.get("arrival_time"))
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string());
+                        if stored.as_deref() != Some(dep_hhmmss.as_str()) {
+                            if let Some(obj) = st.as_object_mut() {
+                                if obj.get("base_departure_time").and_then(|v| v.as_str()).is_none() {
+                                    if let Some(old_dep) = stored.as_ref() {
+                                        obj.insert("base_departure_time".to_string(), Value::String(old_dep.clone()));
+                                    }
+                                }
+                                obj.insert("departure_time".to_string(), Value::String(dep_hhmmss.clone()));
+                                obj.insert("arrival_time".to_string(), Value::String(dep_hhmmss.clone()));
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                if changed {
+                    let new_fp = compute_train_fingerprint(rec.mission_code.as_deref(), &rec.stops);
+                    if new_fp != rec.fingerprint {
+                        rec.fingerprint = new_fp;
+                        if let Some(bounds) = compute_stop_schedule_bounds(&rec.stops, now) {
+                            rec.departure_time = bounds.departure_time;
+                            rec.arrival_time = bounds.arrival_time;
+                            rec.theoretical_arrival_time = bounds.theoretical_arrival_time;
+                            rec.expires_at_ms = bounds.expires_at_ms;
+                        }
+                        rec.updated_version = next_ver;
+                        updated_json = Some(rec.to_client_json());
+                    }
+                }
+            }
+            if let Some(json_val) = updated_json {
+                reg.version = next_ver;
+                direct_updated.push(json_val);
             }
         }
-    }
-    uncached_candidates.truncate(40);
-    cached_candidates.extend(uncached_candidates);
-    cached_candidates.truncate(160);
 
-    let fetches = cached_candidates.into_iter().map(|cand| {
+        for cand in candidates.values() {
+            let live_id = format!("live_{}", cand.vj_id);
+            if !reg.trains.contains_key(&live_id) && !reg.recently_expired.contains_key(&cand.vj_id) {
+                new_candidates.push(cand.clone());
+            }
+        }
+
+        direct_epoch = reg.epoch.clone();
+        direct_new_ver = reg.version;
+    }
+
+    if !direct_updated.is_empty() {
+        let delta = LiveTrainsDelta {
+            epoch: direct_epoch,
+            base_version: direct_base_ver,
+            version: direct_new_ver,
+            updated_at: now,
+            added: Vec::new(),
+            updated: direct_updated,
+            removed: Vec::new(),
+        };
+        let _ = state.live_trains_tx.send(delta.to_ws_payload());
+    }
+
+    new_candidates.truncate(10);
+
+    let fetches = new_candidates.into_iter().map(|cand| {
         let st = Arc::clone(&state);
         async move {
             let vj = fetch_or_get_vehicle_journey(&st, &cand.vj_id, false).await?;
@@ -2458,91 +3110,365 @@ async fn get_live_trains(
         }
     });
     let resolved = join_all(fetches).await;
+    let resolve_now = now_ms();
 
-    let raw_now_sec = current_paris_secs();
-    let mut active_trains = Vec::new();
-
-    for item in resolved.into_iter().flatten() {
-        let (cand, vj) = item;
-        let Some(stops) = vj.get("stops").and_then(|v| v.as_array()) else {
-            continue;
-        };
-        if stops.len() < 2 {
-            continue;
-        }
-
-        let mut secs: Vec<i32> = Vec::with_capacity(stops.len());
-        let mut last_s = 0;
-        for (idx, st) in stops.iter().enumerate() {
-            let mut s = parse_hhmmss_secs(st.get("departure_time").and_then(|v| v.as_str()))
-                .or_else(|| parse_hhmmss_secs(st.get("arrival_time").and_then(|v| v.as_str())))
-                .or_else(|| parse_hhmmss_secs(st.get("base_departure_time").and_then(|v| v.as_str())))
-                .unwrap_or(last_s);
-            if idx > 0 && s < last_s {
-                s += 86_400;
-            }
-            last_s = s;
-            secs.push(s);
-        }
-
-        let first_s = *secs.first().unwrap_or(&0);
-        let last_s = *secs.last().unwrap_or(&0);
-        let eval_now = if last_s >= 86_400 && raw_now_sec < 4 * 3600 {
-            raw_now_sec + 86_400
-        } else {
-            raw_now_sec
-        };
-
-        if eval_now < first_s - 90 || eval_now > last_s + 60 {
-            continue;
-        }
-
-        let origin_name = stops
-            .first()
-            .and_then(|s| s.get("name"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let terminus_name = stops
-            .last()
-            .and_then(|s| s.get("name"))
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&cand.direction)
-            .to_string();
-        let mission_code = vj
-            .get("headsign")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string())
-            .or(cand.mission_code);
-
-        active_trains.push(json!({
-            "id": format!("live_{}", cand.vj_id),
-            "vehicle_journey_id": cand.vj_id,
-            "line_code": cand.line_code,
-            "transport_type": cand.transport_type,
-            "color_hex": cand.color_hex,
-            "mission_code": mission_code,
-            "origin_name": origin_name,
-            "terminus_name": terminus_name,
-            "stops": stops,
-        }));
-    }
-
-    let payload = json!({
-        "updated_at": now,
-        "count": active_trains.len(),
-        "trains": active_trains,
-    });
+    let mut added = Vec::new();
+    let mut updated = Vec::new();
+    let mut removed = Vec::new();
+    let (epoch, base_version, new_version);
 
     {
-        let mut cached = state.live_trains.write().await;
-        cached.timestamp = now;
-        cached.data = payload.clone();
+        let mut reg = state.live_trains.write().await;
+        base_version = reg.version;
+
+        if let Some(prune_delta) = reg.prune_expired(resolve_now) {
+            removed.extend(prune_delta.removed);
+        }
+
+        for item in resolved.into_iter().flatten() {
+            let (cand, vj) = item;
+            let Some(mut stops) = vj.get("stops").and_then(|v| v.as_array()).cloned() else {
+                continue;
+            };
+            let min_stops = match cand.transport_type {
+                "metro" => {
+                    if matches!(cand.line_code.as_str(), "3B" | "3bis" | "7B" | "7bis") { 3 } else { 8 }
+                }
+                "tram" => 6,
+                _ => 3,
+            };
+            if stops.len() < min_stops {
+                continue;
+            }
+            // Trier les arrêts chronologiquement (gestion du passage minuit) pour éviter les trajets désordonnés (ex: RATP-SIV)
+            if let Some(first_raw) = stops.first().and_then(|s| {
+                parse_hhmmss_secs(s.get("departure_time").and_then(|v| v.as_str()))
+                    .or_else(|| parse_hhmmss_secs(s.get("arrival_time").and_then(|v| v.as_str())))
+            }) {
+                stops.sort_by_key(|s| {
+                    let raw = parse_hhmmss_secs(s.get("departure_time").and_then(|v| v.as_str()))
+                        .or_else(|| parse_hhmmss_secs(s.get("arrival_time").and_then(|v| v.as_str())))
+                        .unwrap_or(first_raw);
+                    if raw < first_raw - 6 * 3600 { raw + 86_400 } else { raw }
+                });
+            }
+            let Some(bounds) = compute_stop_schedule_bounds(&stops, resolve_now) else {
+                continue;
+            };
+            if bounds.eval_now_s < bounds.first_s - 120 || resolve_now >= bounds.expires_at_ms {
+                continue;
+            }
+
+            let clean_stop_label = |raw: &str| -> String {
+                if let Some((prefix, rest)) = raw.split_once('_') {
+                    if prefix.len() <= 5 && prefix.chars().all(|c| c.is_ascii_alphanumeric()) && !rest.is_empty() {
+                        return rest.to_string();
+                    }
+                }
+                raw.to_string()
+            };
+            let origin_name = clean_stop_label(
+                stops
+                    .first()
+                    .and_then(|s| s.get("name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(""),
+            );
+            let terminus_name = clean_stop_label(
+                stops
+                    .last()
+                    .and_then(|s| s.get("name"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&cand.direction),
+            );
+            let mission_code = vj
+                .get("headsign")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .or(cand.mission_code);
+            let fingerprint = compute_train_fingerprint(mission_code.as_deref(), &stops);
+
+            let rec = LiveTrainRecord {
+                id: format!("live_{}", cand.vj_id),
+                vehicle_journey_id: cand.vj_id,
+                line_code: cand.line_code,
+                transport_type: cand.transport_type.to_string(),
+                color_hex: cand.color_hex,
+                mission_code,
+                origin_name,
+                terminus_name,
+                departure_time: bounds.departure_time,
+                arrival_time: bounds.arrival_time,
+                theoretical_arrival_time: bounds.theoretical_arrival_time,
+                expires_at_ms: bounds.expires_at_ms,
+                stops,
+                created_version: 0,
+                updated_version: 0,
+                fingerprint,
+                last_vj_refresh_ms: resolve_now,
+                needs_refresh: false,
+            };
+
+            match reg.upsert_train(rec, resolve_now) {
+                Some(DeltaOp::Added(val)) => added.push(val),
+                Some(DeltaOp::Updated(val)) => updated.push(val),
+                None => {}
+            }
+        }
+
+        epoch = reg.epoch.clone();
+        new_version = reg.version;
     }
 
-    Json(payload)
+    let delta = LiveTrainsDelta {
+        epoch,
+        base_version,
+        version: new_version,
+        updated_at: resolve_now,
+        added,
+        updated,
+        removed,
+    };
+
+    if !delta.is_empty() {
+        let _ = state.live_trains_tx.send(delta.to_ws_payload());
+    }
+}
+
+fn iso_to_paris_hhmmss(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim();
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+        return Some(dt.with_timezone(&Paris).format("%H%M%S").to_string());
+    }
+    extract_hhmmss_from_iso(Some(s))
+}
+
+fn siri_mode_to_transport_type(modes: &[Value]) -> Option<&'static str> {
+    for m in modes {
+        let lower = m.as_str().unwrap_or("").to_lowercase();
+        if lower.contains("bus") || lower.contains("coach") {
+            return None;
+        }
+        if lower.contains("metro") || lower.contains("subway") {
+            return Some("metro");
+        }
+        if lower.contains("tram") {
+            return Some("tram");
+        }
+        if lower.contains("suburban") || lower.contains("rer") || lower.contains("rapid") {
+            return Some("rer");
+        }
+        if lower.contains("rail") || lower.contains("train") {
+            return Some("transilien");
+        }
+        if lower.contains("funicular") || lower.contains("cable") {
+            return Some("cable");
+        }
+    }
+    None
+}
+
+async fn refresh_siri_global_estimated_timetable(state: Arc<AppState>) {
+    let res = state
+        .http
+        .get(SIRI_ESTIMATED_TIMETABLE_URL)
+        .header("apiKey", &state.api_key)
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await;
+
+    let raw: Value = match res {
+        Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
+            Ok(v) => v,
+            Err(e) => {
+                state.log("WARN", &format!("⚠️ [SIRI Global] JSON error: {}", e)).await;
+                return;
+            }
+        },
+        Ok(resp) => {
+            state.log("WARN", &format!("⚠️ [SIRI Global] HTTP {}", resp.status())).await;
+            return;
+        }
+        Err(e) => {
+            state.log("WARN", &format!("⚠️ [SIRI Global] Request error: {}", e)).await;
+            return;
+        }
+    };
+
+    let Some(deliveries) = raw.pointer("/Siri/ServiceDelivery/EstimatedTimetableDelivery").and_then(|v| v.as_array()) else {
+        return;
+    };
+
+    let now = now_ms();
+    let mut added = Vec::new();
+    let mut updated = Vec::new();
+    let mut parsed_count = 0usize;
+    let (epoch, base_version, new_version);
+
+    {
+        let mut reg = state.live_trains.write().await;
+        base_version = reg.version;
+
+        for deliv in deliveries {
+            let Some(frames) = deliv.get("EstimatedJourneyVersionFrame").and_then(|v| v.as_array()) else {
+                continue;
+            };
+            for frame in frames {
+                let Some(journeys) = frame.get("EstimatedVehicleJourney").and_then(|v| v.as_array()) else {
+                    continue;
+                };
+                for evj in journeys {
+                    let modes = evj.get("VehicleMode").and_then(|v| v.as_array()).map(|a| a.as_slice()).unwrap_or(&[]);
+                    let Some(t_type) = siri_mode_to_transport_type(modes) else {
+                        continue;
+                    };
+                    let line_code = evj
+                        .pointer("/PublishedLineName/value")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if line_code.is_empty() || matches!(line_code.as_str(), "15" | "16" | "17" | "18") {
+                        continue;
+                    }
+                    let Some(vj_id) = evj.pointer("/DatedVehicleJourneyRef/value").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    let Some(calls) = evj.pointer("/EstimatedCalls/EstimatedCall").and_then(|v| v.as_array()) else {
+                        continue;
+                    };
+                    if calls.len() < 2 {
+                        continue;
+                    }
+
+                    let mut stops = Vec::with_capacity(calls.len());
+                    for c in calls {
+                        let sp_id = c.pointer("/StopPointRef/value").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let sp_name = c
+                            .get("StopPointName")
+                            .and_then(|v| v.as_array())
+                            .and_then(|a| a.first())
+                            .and_then(|x| x.get("value"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        if sp_name.is_empty() {
+                            continue;
+                        }
+                        let base_arr = iso_to_paris_hhmmss(c.get("AimedArrivalTime").and_then(|v| v.as_str()));
+                        let base_dep = iso_to_paris_hhmmss(c.get("AimedDepartureTime").and_then(|v| v.as_str()));
+                        let rt_arr = iso_to_paris_hhmmss(c.get("ExpectedArrivalTime").and_then(|v| v.as_str())).or_else(|| base_arr.clone());
+                        let rt_dep = iso_to_paris_hhmmss(c.get("ExpectedDepartureTime").and_then(|v| v.as_str())).or_else(|| base_dep.clone());
+                        let cancelled = c.get("Cancellation").and_then(|v| v.as_bool()).unwrap_or(false)
+                            || c.get("ArrivalStatus").and_then(|v| v.as_str()).map(|s| s.eq_ignore_ascii_case("cancelled")).unwrap_or(false)
+                            || c.get("DepartureStatus").and_then(|v| v.as_str()).map(|s| s.eq_ignore_ascii_case("cancelled")).unwrap_or(false);
+
+                        stops.push(json!({
+                            "id": sp_id,
+                            "name": sp_name,
+                            "arrival_time": rt_arr,
+                            "departure_time": rt_dep,
+                            "base_arrival_time": base_arr,
+                            "base_departure_time": base_dep,
+                            "skipped_stop": false,
+                            "deleted_stop": cancelled,
+                        }));
+                    }
+
+                    let Some(bounds) = compute_stop_schedule_bounds(&stops, now) else {
+                        continue;
+                    };
+                    if bounds.eval_now_s < bounds.first_s - 120 || now >= bounds.expires_at_ms {
+                        continue;
+                    }
+
+                    let origin_name = stops.first().and_then(|s| s.get("name")).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let terminus_name = evj
+                        .get("DestinationName")
+                        .and_then(|v| v.as_array())
+                        .and_then(|a| a.first())
+                        .and_then(|x| x.get("value"))
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| stops.last().and_then(|s| s.get("name")).and_then(|v| v.as_str()).unwrap_or("").to_string());
+                    let mission_code = evj
+                        .get("JourneyNote")
+                        .and_then(|v| v.as_array())
+                        .and_then(|a| a.first())
+                        .and_then(|x| x.get("value"))
+                        .and_then(|v| v.as_str())
+                        .filter(|s| s.len() == 4)
+                        .map(|s| s.to_string());
+
+                    let fingerprint = compute_train_fingerprint(mission_code.as_deref(), &stops);
+                    let rec = LiveTrainRecord {
+                        id: format!("live_{}", vj_id),
+                        vehicle_journey_id: vj_id.to_string(),
+                        line_code,
+                        transport_type: t_type.to_string(),
+                        color_hex: "0055C8".to_string(),
+                        mission_code,
+                        origin_name,
+                        terminus_name,
+                        departure_time: bounds.departure_time,
+                        arrival_time: bounds.arrival_time,
+                        theoretical_arrival_time: bounds.theoretical_arrival_time,
+                        expires_at_ms: bounds.expires_at_ms,
+                        stops,
+                        created_version: 0,
+                        updated_version: 0,
+                        fingerprint,
+                        last_vj_refresh_ms: now,
+                        needs_refresh: false,
+                    };
+
+                    parsed_count += 1;
+                    match reg.upsert_train(rec, now) {
+                        Some(DeltaOp::Added(val)) => added.push(val),
+                        Some(DeltaOp::Updated(val)) => updated.push(val),
+                        None => {}
+                    }
+                }
+            }
+        }
+
+        epoch = reg.epoch.clone();
+        new_version = reg.version;
+    }
+
+    state
+        .log(
+            "INFO",
+            &format!("🚆 [SIRI Global] {} courses actives traitées (+{} / ~{})", parsed_count, added.len(), updated.len()),
+        )
+        .await;
+
+    let delta = LiveTrainsDelta {
+        epoch,
+        base_version,
+        version: new_version,
+        updated_at: now,
+        added,
+        updated,
+        removed: Vec::new(),
+    };
+    if !delta.is_empty() {
+        let _ = state.live_trains_tx.send(delta.to_ws_payload());
+    }
+}
+
+async fn get_live_trains(
+    Query(query): Query<LiveTrainsQuery>,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    if query.simulate.unwrap_or(false) {
+        return Json(build_simulated_live_trains(query.since, query.epoch.as_deref()));
+    }
+    let reg = state.live_trains.read().await;
+    Json(reg.build_response(query.since, query.epoch.as_deref(), now_ms()))
 }
 
 async fn get_itinerary(
@@ -2848,6 +3774,8 @@ async fn main() {
 
     let (traffic_tx, _) = broadcast::channel(16);
     let (stop_update_tx, _) = broadcast::channel(4096);
+    let (live_trains_tx, _) = broadcast::channel(64);
+    let live_trains_notify = Arc::new(Notify::new());
 
     let cache_file = cache_dir.join("cache_departures.json");
     let config_file = cache_dir.join("admin_config.json");
@@ -2884,7 +3812,9 @@ async fn main() {
         is_refreshing_screens: AtomicBool::new(false),
         departures: RwLock::new(HashMap::new()),
         vehicle_journeys: RwLock::new(HashMap::new()),
-        live_trains: RwLock::new(LiveTrainsCache::default()),
+        live_trains: RwLock::new(LiveTrainsRegistry::new(now_ms())),
+        live_trains_tx,
+        live_trains_notify,
         in_flight_stops: Mutex::new(HashMap::new()),
         active_stop_counts: Mutex::new(HashMap::new()),
         elevators: RwLock::new(initial_elevators),
@@ -3017,6 +3947,64 @@ async fn main() {
             }
         });
     }
+    // Tâche de purge rapide (toutes les 5s) : supprime les trains 2 min après leur arrivée effective
+    {
+        let st = Arc::clone(&state);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(5));
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                let maybe_delta = {
+                    let mut reg = st.live_trains.write().await;
+                    reg.prune_expired(now_ms())
+                };
+                if let Some(delta) = maybe_delta {
+                    if !delta.is_empty() {
+                        let _ = st.live_trains_tx.send(delta.to_ws_payload());
+                    }
+                }
+            }
+        });
+    }
+    // Tâche SIRI Global (estimated-timetable?LineRef=ALL, 1 requête/cycle, quota séparé)
+    {
+        let st = Arc::clone(&state);
+        tokio::spawn(async move {
+            if st.config.read().await.siri_global_enabled {
+                refresh_siri_global_estimated_timetable(Arc::clone(&st)).await;
+            }
+            loop {
+                let (secs, enabled) = {
+                    let c = st.config.read().await;
+                    (c.siri_global_interval_secs, c.siri_global_enabled)
+                };
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(secs)) => {
+                        if enabled {
+                            refresh_siri_global_estimated_timetable(Arc::clone(&st)).await;
+                        }
+                    }
+                    _ = st.config_notify.notified() => {}
+                }
+            }
+        });
+    }
+    // Tâche de maintien du registre des trains en circulation (nouveaux trains, retards, arrêts supprimés)
+    {
+        let st = Arc::clone(&state);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            refresh_live_trains_registry(Arc::clone(&st)).await;
+            loop {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                    _ = st.live_trains_notify.notified() => {}
+                }
+                refresh_live_trains_registry(Arc::clone(&st)).await;
+            }
+        });
+    }
 
     let app = Router::new()
         .route("/", get(ws_handler))
@@ -3075,4 +4063,236 @@ async fn main() {
         })
         .await
         .expect("Erreur serveur Axum");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_test_stop(name: &str, arr: &str, dep: &str, base_arr: &str, base_dep: &str, skipped: bool) -> Value {
+        json!({
+            "id": format!("stop_{}", name),
+            "name": name,
+            "arrival_time": arr,
+            "departure_time": dep,
+            "base_arrival_time": base_arr,
+            "base_departure_time": base_dep,
+            "skipped_stop": skipped,
+            "lat": 48.85,
+            "lon": 2.35
+        })
+    }
+
+    fn make_test_record(id: &str, stops: Vec<Value>, now_epoch_ms: u64) -> LiveTrainRecord {
+        let bounds = compute_stop_schedule_bounds(&stops, now_epoch_ms).expect("valid bounds");
+        let fp = compute_train_fingerprint(Some("ZEUS"), &stops);
+        LiveTrainRecord {
+            id: id.to_string(),
+            vehicle_journey_id: id.trim_start_matches("live_").to_string(),
+            line_code: "A".to_string(),
+            transport_type: "rer".to_string(),
+            color_hex: "#E3051C".to_string(),
+            mission_code: Some("ZEUS".to_string()),
+            origin_name: "Paris".to_string(),
+            terminus_name: "Chessy".to_string(),
+            departure_time: bounds.departure_time,
+            arrival_time: bounds.arrival_time,
+            theoretical_arrival_time: bounds.theoretical_arrival_time,
+            expires_at_ms: bounds.expires_at_ms,
+            stops,
+            created_version: 0,
+            updated_version: 0,
+            fingerprint: fp,
+            last_vj_refresh_ms: now_epoch_ms,
+            needs_refresh: false,
+        }
+    }
+
+    #[test]
+    fn test_option_b_expiration_delayed_and_midnight_rollover() {
+        // 2026-12-08 12:00:00 Europe/Paris (UTC+1) = 1796727600000 ms
+        let noon_ms: u64 = 1_796_727_600_000;
+        let stops_delayed = vec![
+            make_test_stop("A", "115000", "115000", "115000", "115000", false),
+            make_test_stop("B", "120500", "120500", "120000", "120000", false), // +5 min delay
+        ];
+        let bounds = compute_stop_schedule_bounds(&stops_delayed, noon_ms).unwrap();
+        let midnight = paris_midnight_epoch_ms(noon_ms, false);
+        // Option B: max(12:00:00, 12:05:00) + 120s = 12:07:00 = 43620s
+        assert_eq!(bounds.expires_at_ms, midnight + 43_620 * 1000);
+
+        // Midnight rollover: 00:30 Paris time, train 23:50 -> 00:40
+        let after_midnight_ms = paris_midnight_epoch_ms(noon_ms, false) + 86_400 * 1000 + 1800 * 1000;
+        let stops_night = vec![
+            make_test_stop("A", "235000", "235000", "235000", "235000", false),
+            make_test_stop("B", "004000", "004000", "004000", "004000", false),
+        ];
+        let night_bounds = compute_stop_schedule_bounds(&stops_night, after_midnight_ms).unwrap();
+        assert!(night_bounds.expires_at_ms > after_midnight_ms);
+    }
+
+    #[test]
+    fn test_fingerprint_detects_delay_and_skipped_stop() {
+        let s1 = vec![
+            make_test_stop("A", "120000", "120000", "120000", "120000", false),
+            make_test_stop("B", "121000", "121000", "121000", "121000", false),
+        ];
+        let s2_delay = vec![
+            make_test_stop("A", "120000", "120000", "120000", "120000", false),
+            make_test_stop("B", "121300", "121300", "121000", "121000", false),
+        ];
+        let s3_skip = vec![
+            make_test_stop("A", "120000", "120000", "120000", "120000", false),
+            make_test_stop("B", "121000", "121000", "121000", "121000", true),
+        ];
+        let fp1 = compute_train_fingerprint(Some("ZEUS"), &s1);
+        let fp2 = compute_train_fingerprint(Some("ZEUS"), &s2_delay);
+        let fp3 = compute_train_fingerprint(Some("ZEUS"), &s3_skip);
+        assert_ne!(fp1, fp2);
+        assert_ne!(fp1, fp3);
+        assert_ne!(fp2, fp3);
+    }
+
+    #[test]
+    fn test_registry_full_delta_and_auto_prune() {
+        let noon_ms: u64 = 1_796_727_600_000;
+        let mut reg = LiveTrainsRegistry::new(noon_ms);
+        let epoch = reg.epoch.clone();
+
+        let t1 = make_test_record(
+            "live_t1",
+            vec![
+                make_test_stop("A", "115000", "115000", "115000", "115000", false),
+                make_test_stop("B", "121000", "121000", "121000", "121000", false),
+            ],
+            noon_ms,
+        );
+        assert!(matches!(reg.upsert_train(t1, noon_ms), Some(DeltaOp::Added(_))));
+        let v1 = reg.version;
+
+        // Full response initially
+        let full = reg.build_response(None, None, noon_ms);
+        assert_eq!(full["mode"], "full");
+        assert_eq!(full["trains"].as_array().unwrap().len(), 1);
+
+        // Add t2 and update t1 with delay
+        let t2 = make_test_record(
+            "live_t2",
+            vec![
+                make_test_stop("A", "115500", "115500", "115500", "115500", false),
+                make_test_stop("B", "115900", "115900", "115900", "115900", false), // expires 12:01:00
+            ],
+            noon_ms,
+        );
+        assert!(matches!(reg.upsert_train(t2, noon_ms), Some(DeltaOp::Added(_))));
+
+        let t1_delayed = make_test_record(
+            "live_t1",
+            vec![
+                make_test_stop("A", "115000", "115000", "115000", "115000", false),
+                make_test_stop("B", "121400", "121400", "121000", "121000", false),
+            ],
+            noon_ms,
+        );
+        assert!(matches!(reg.upsert_train(t1_delayed, noon_ms), Some(DeltaOp::Updated(_))));
+
+        // Delta since v1 should contain t2 in added, t1 in updated, empty removed
+        let delta = reg.build_response(Some(v1), Some(&epoch), noon_ms);
+        assert_eq!(delta["mode"], "delta");
+        assert_eq!(delta["added"].as_array().unwrap().len(), 1);
+        assert_eq!(delta["updated"].as_array().unwrap().len(), 1);
+        assert_eq!(delta["removed"].as_array().unwrap().len(), 0);
+
+        // Advance time to 12:02:00 -> t2 (arrived 11:59 + 2 min = 12:01) should be pruned
+        let later_ms = noon_ms + 120_000;
+        let v2 = reg.version;
+        let prune_delta = reg.prune_expired(later_ms).expect("t2 should expire");
+        assert_eq!(prune_delta.removed, vec!["live_t2".to_string()]);
+
+        let delta2 = reg.build_response(Some(v2), Some(&epoch), later_ms);
+        assert_eq!(delta2["mode"], "delta");
+        assert_eq!(delta2["removed"].as_array().unwrap(), &vec![json!("live_t2")]);
+
+        // Epoch mismatch falls back to full
+        let mismatch = reg.build_response(Some(v2), Some("wrong_epoch"), later_ms);
+        assert_eq!(mismatch["mode"], "full");
+        assert_eq!(mismatch["trains"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_parse_navitia_vj_distinguishes_express_skipped_vs_realtime_deleted_and_delays() {
+        let raw = json!({
+            "vehicle_journeys": [{
+                "id": "vj_elao",
+                "headsign": "ELAO",
+                "disruptions": [{ "id": "d_mod" }, { "id": "d_del" }],
+                "stop_times": [
+                    {
+                        "stop_point": { "id": "sp_bfm", "name": "Bibliothèque François Mitterrand" },
+                        "arrival_time": "100400",
+                        "departure_time": "100400",
+                        "skipped_stop": false
+                    },
+                    {
+                        "stop_point": { "id": "sp_ivry", "name": "Ivry-sur-Seine" },
+                        "arrival_time": "100400",
+                        "departure_time": "100400",
+                        "skipped_stop": true
+                    },
+                    {
+                        "stop_point": { "id": "sp_choisy", "name": "Choisy-le-Roi" },
+                        "arrival_time": "101200",
+                        "departure_time": "101200",
+                        "skipped_stop": true
+                    },
+                    {
+                        "stop_point": { "id": "sp_juvisy", "name": "Juvisy" },
+                        "arrival_time": "102100",
+                        "departure_time": "102100",
+                        "skipped_stop": false
+                    }
+                ]
+            }],
+            "disruptions": [
+                {
+                    "id": "d_mod",
+                    "impacted_objects": [{
+                        "impacted_stops": [{
+                            "stop_point": { "id": "sp_juvisy", "name": "Juvisy" },
+                            "stop_time_effect": "delayed",
+                            "base_arrival_time": "102100",
+                            "base_departure_time": "102100",
+                            "amended_arrival_time": "102500",
+                            "amended_departure_time": "102500"
+                        }]
+                    }]
+                },
+                {
+                    "id": "d_del",
+                    "impacted_objects": [{
+                        "impacted_stops": [{
+                            "stop_point": { "id": "sp_choisy", "name": "Choisy-le-Roi" },
+                            "stop_time_effect": "deleted",
+                            "arrival_status": "deleted",
+                            "departure_status": "deleted",
+                            "base_arrival_time": "101200"
+                        }]
+                    }]
+                }
+            ]
+        });
+
+        let parsed = parse_navitia_vehicle_journey(&raw, "vj_elao");
+        let stops = parsed["stops"].as_array().unwrap();
+        assert_eq!(stops.len(), 4);
+        // Ivry: express skip -> skipped_stop=true, deleted_stop=false
+        assert_eq!(stops[1]["skipped_stop"], true);
+        assert_eq!(stops[1]["deleted_stop"], false);
+        // Choisy: real-time disruption deleted -> deleted_stop=true
+        assert_eq!(stops[2]["deleted_stop"], true);
+        // Juvisy: real-time delay merged -> arrival_time=102500, base_arrival_time=102100
+        assert_eq!(stops[3]["arrival_time"], "102500");
+        assert_eq!(stops[3]["base_arrival_time"], "102100");
+        assert_eq!(stops[3]["deleted_stop"], false);
+    }
 }

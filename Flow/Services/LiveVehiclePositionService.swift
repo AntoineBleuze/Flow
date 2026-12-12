@@ -441,8 +441,11 @@ nonisolated final class LiveVehiclePositionService: @unchecked Sendable {
     private var busVehiclesCache: [String: (vehicles: [LiveVehicle], fetchedAt: Date)] = [:]
     private var busFetchInFlight: Set<String> = []
     private var interruptedLineKeys: Set<String> = []
-    private var serverLiveTrains: [ServerLiveTrainDTO] = []
+    private var serverLiveTrainsById: [String: ServerLiveTrainDTO] = [:]
+    private var serverLiveTrainsVersion: UInt64 = 0
+    private var serverLiveTrainsEpoch: String? = nil
     private var lastServerLiveTrainsFetchAt: Date = .distantPast
+    private var lastServerLiveTrainsPruneAt: Date = .distantPast
     private var isServerLiveTrainsFetchInFlight: Bool = false
     private var baselineRealTimeStopDates: [String: [String: Date]] = [:]
 
@@ -660,7 +663,12 @@ nonisolated final class LiveVehiclePositionService: @unchecked Sendable {
 
         if !includeEstimatedSchedule {
             refreshServerLiveTrainsIfNeeded(at: date)
-            let serverSnapshot = withLock { self.serverLiveTrains }
+            let serverSnapshot: [ServerLiveTrainDTO] = withLock {
+                if date.timeIntervalSince(self.lastServerLiveTrainsPruneAt) >= 1.0 {
+                    self.pruneExpiredServerLiveTrainsLocked(at: date)
+                }
+                return Array(self.serverLiveTrainsById.values)
+            }
             var liveVehicles = buildVehiclesFromServerLiveTrains(
                 serverSnapshot,
                 at: date,
@@ -1683,28 +1691,40 @@ nonisolated final class LiveVehiclePositionService: @unchecked Sendable {
 
     private func buildLiveTripDetail(
         for vehicle: LiveVehicle,
-        liveStops: [VehicleJourneyStop],
+        liveStops rawLiveStops: [VehicleJourneyStop],
         at date: Date
     ) -> LiveVehicleTripDetail? {
+        // Exclure les arrêts volontairement sautés par une mission express/semi-directe (skipped_stop == true && deleted_stop != true),
+        // tout en conservant les arrêts réellement supprimés en temps réel (deleted_stop == true).
+        let liveStops = rawLiveStops.filter { !($0.skippedStop == true && $0.deletedStop != true) }
         guard liveStops.count >= 2 else { return nil }
 
         let midnight = parisCalendar.startOfDay(for: date)
         let rawSec = Int32(max(0, Int(date.timeIntervalSince(midnight))))
 
+        var arrSeconds: [Int32] = []
         var stopSeconds: [Int32] = []
         var baseStopSeconds: [Int32?] = []
+        arrSeconds.reserveCapacity(liveStops.count)
         stopSeconds.reserveCapacity(liveStops.count)
         baseStopSeconds.reserveCapacity(liveStops.count)
         var lastSec: Int32 = 0
         var lastBaseSec: Int32 = 0
         for (idx, st) in liveStops.enumerated() {
+            var aSec = Self.parseNavitiaHHmmss(st.arrivalTime ?? st.departureTime)
+                ?? Self.parseNavitiaHHmmss(st.baseArrivalTime ?? st.baseDepartureTime)
+                ?? lastSec
             var sec = Self.parseNavitiaHHmmss(st.departureTime ?? st.arrivalTime)
                 ?? Self.parseNavitiaHHmmss(st.baseDepartureTime ?? st.baseArrivalTime)
-                ?? lastSec
-            if idx > 0 && sec < lastSec {
-                sec += 86400
+                ?? aSec
+            if idx > 0 && aSec < lastSec {
+                aSec += 86400
+            }
+            if sec < aSec {
+                sec = aSec
             }
             lastSec = sec
+            arrSeconds.append(aSec)
             stopSeconds.append(sec)
 
             if var bSec = Self.parseNavitiaHHmmss(st.baseDepartureTime ?? st.baseArrivalTime) {
@@ -1723,7 +1743,7 @@ nonisolated final class LiveVehiclePositionService: @unchecked Sendable {
         let nowSec = rawSec + dayShiftSeconds
         let serviceMidnight = midnight.addingTimeInterval(TimeInterval(-dayShiftSeconds))
 
-        let activeIndices = liveStops.indices.filter { liveStops[$0].skippedStop != true }
+        let activeIndices = liveStops.indices.filter { liveStops[$0].deletedStop != true }
         var currentSegIdx = activeIndices.first ?? 0
         if let lastActive = activeIndices.last, nowSec >= stopSeconds[lastActive] {
             currentSegIdx = activeIndices.count >= 2 ? activeIndices[activeIndices.count - 2] : lastActive
@@ -1789,15 +1809,17 @@ nonisolated final class LiveVehiclePositionService: @unchecked Sendable {
                 coord = vehicle.coordinate
             }
 
-            let isCancelled = (st.skippedStop == true)
+            let isCancelled = (st.deletedStop == true)
             let isPassed = !isCancelled && sec <= nowSec && index <= currentSegIdx
             let isNext = !isCancelled && (index == nextActiveIdx) && nowSec < (stopSeconds.last ?? 0)
+            let arrDate = serviceMidnight.addingTimeInterval(TimeInterval(arrSeconds[index]))
             stops.append(
                 LiveVehicleStopProgress(
                     id: matchedNetStop?.id ?? Int32(index),
                     stopName: st.name,
                     coordinate: coord,
                     scheduledTimeSeconds: sec,
+                    arrivalDate: arrDate,
                     estimatedDate: currentDate,
                     isPassed: isPassed,
                     isNextStop: isNext,
@@ -1832,39 +1854,196 @@ nonisolated final class LiveVehiclePositionService: @unchecked Sendable {
 
     func applyServerLiveTrainsForTesting(_ trains: [ServerLiveTrainDTO], fetchedAt: Date = Date()) {
         withLock {
-            self.serverLiveTrains = trains
+            self.serverLiveTrainsById = Dictionary(uniqueKeysWithValues: trains.map { ($0.id, $0) })
+            self.serverLiveTrainsVersion = 1
+            self.serverLiveTrainsEpoch = "test"
             self.lastServerLiveTrainsFetchAt = fetchedAt
+            self.lastServerLiveTrainsPruneAt = fetchedAt
             for t in trains {
                 self.liveJourneyStopsCache[t.id] = (stops: t.stops, fetchedAt: fetchedAt)
             }
         }
     }
 
+    func applyServerLiveTrainsResponseForTesting(_ response: ServerLiveTrainsResponse, at date: Date = Date()) {
+        withLock {
+            self.applyServerLiveTrainsResponseLocked(response, at: date)
+            self.lastServerLiveTrainsFetchAt = date
+        }
+    }
+
     func clearServerLiveTrainsForTesting() {
         withLock {
-            self.serverLiveTrains = []
+            self.serverLiveTrainsById.removeAll()
+            self.serverLiveTrainsVersion = 0
+            self.serverLiveTrainsEpoch = nil
             self.lastServerLiveTrainsFetchAt = .distantPast
+            self.lastServerLiveTrainsPruneAt = .distantPast
             self.baselineRealTimeStopDates.removeAll()
         }
     }
 
     func resetServerLiveTrainsCache() {
         withLock {
-            self.serverLiveTrains = []
+            self.serverLiveTrainsById.removeAll()
+            self.serverLiveTrainsVersion = 0
+            self.serverLiveTrainsEpoch = nil
             self.lastServerLiveTrainsFetchAt = .distantPast
+            self.lastServerLiveTrainsPruneAt = .distantPast
             self.baselineRealTimeStopDates.removeAll()
         }
     }
 
-    private func refreshServerLiveTrainsIfNeeded(at date: Date) {
-        let shouldFetch = withLock { () -> Bool in
-            guard FlowServerService.shared.isEnabled else { return false }
-            if self.isServerLiveTrainsFetchInFlight { return false }
-            guard date.timeIntervalSince(self.lastServerLiveTrainsFetchAt) >= 20.0 else { return false }
-            self.isServerLiveTrainsFetchInFlight = true
-            return true
+    func prefetchServerLiveTrainsIfNeeded() {
+        refreshServerLiveTrainsIfNeeded(at: Date())
+    }
+
+    func applyServerLiveTrainsPushDelta(_ delta: ServerLiveTrainsResponse, at now: Date = Date()) {
+        let needsResync = withLock { () -> Bool in
+            guard let deltaEpoch = delta.epoch,
+                  deltaEpoch == self.serverLiveTrainsEpoch,
+                  (delta.baseVersion ?? 0) <= self.serverLiveTrainsVersion else {
+                return true
+            }
+            self.applyDeltaLocked(
+                added: delta.added ?? [],
+                updated: delta.updated ?? [],
+                removed: delta.removed ?? [],
+                newVersion: max(self.serverLiveTrainsVersion, delta.version ?? self.serverLiveTrainsVersion),
+                at: now
+            )
+            self.pruneExpiredServerLiveTrainsLocked(at: now)
+            self.lastServerLiveTrainsFetchAt = now
+            return false
         }
-        guard shouldFetch else { return }
+        if needsResync {
+            withLock {
+                self.lastServerLiveTrainsFetchAt = .distantPast
+            }
+            refreshServerLiveTrainsIfNeeded(at: now)
+        }
+    }
+
+    private func applyDeltaLocked(
+        added: [ServerLiveTrainDTO],
+        updated: [ServerLiveTrainDTO],
+        removed: [String],
+        newVersion: UInt64,
+        at now: Date
+    ) {
+        for t in added {
+            self.serverLiveTrainsById[t.id] = t
+            self.liveJourneyStopsCache[t.id] = (stops: t.stops, fetchedAt: now)
+        }
+        for t in updated {
+            self.serverLiveTrainsById[t.id] = t
+            self.liveJourneyStopsCache[t.id] = (stops: t.stops, fetchedAt: now)
+        }
+        for id in removed {
+            self.serverLiveTrainsById.removeValue(forKey: id)
+            self.liveJourneyStopsCache.removeValue(forKey: id)
+            self.baselineRealTimeStopDates.removeValue(forKey: id)
+        }
+        self.serverLiveTrainsVersion = newVersion
+    }
+
+    private func applyServerLiveTrainsResponseLocked(_ response: ServerLiveTrainsResponse, at now: Date) {
+        let canApplyDelta = (response.mode == "delta")
+            && (response.epoch != nil)
+            && (response.epoch == self.serverLiveTrainsEpoch)
+
+        if canApplyDelta {
+            self.applyDeltaLocked(
+                added: response.added ?? [],
+                updated: response.updated ?? [],
+                removed: response.removed ?? [],
+                newVersion: response.version ?? self.serverLiveTrainsVersion,
+                at: now
+            )
+        } else {
+            let incoming = response.trains ?? []
+            var nextMap: [String: ServerLiveTrainDTO] = [:]
+            nextMap.reserveCapacity(incoming.count)
+            for t in incoming {
+                nextMap[t.id] = t
+                self.liveJourneyStopsCache[t.id] = (stops: t.stops, fetchedAt: now)
+            }
+            for oldId in self.serverLiveTrainsById.keys where nextMap[oldId] == nil {
+                self.liveJourneyStopsCache.removeValue(forKey: oldId)
+                self.baselineRealTimeStopDates.removeValue(forKey: oldId)
+            }
+            self.serverLiveTrainsById = nextMap
+            self.serverLiveTrainsVersion = response.version ?? 0
+            self.serverLiveTrainsEpoch = response.epoch
+        }
+        self.pruneExpiredServerLiveTrainsLocked(at: now)
+    }
+
+    private func pruneExpiredServerLiveTrainsLocked(at date: Date) {
+        self.lastServerLiveTrainsPruneAt = date
+        guard !self.serverLiveTrainsById.isEmpty else { return }
+        let nowMs = UInt64(max(0, date.timeIntervalSince1970 * 1000.0))
+        let midnight = parisCalendar.startOfDay(for: date)
+        let rawSec = date.timeIntervalSince(midnight)
+
+        var expiredIds: [String] = []
+        for (id, train) in self.serverLiveTrainsById {
+            if let exp = train.expiresAtMs {
+                if nowMs >= exp {
+                    expiredIds.append(id)
+                }
+                continue
+            }
+            // Fallback local : max(arrivée théorique, arrivée temps réel) + 120s
+            let served = train.stops.filter { $0.skippedStop != true && $0.deletedStop != true }
+            guard !served.isEmpty else {
+                expiredIds.append(id)
+                continue
+            }
+            var lastRt = 0.0
+            var lastBase = 0.0
+            for (idx, st) in served.enumerated() {
+                var rt = Double(Self.parseNavitiaHHmmss(st.arrivalTime ?? st.departureTime)
+                    ?? Self.parseNavitiaHHmmss(st.baseArrivalTime ?? st.baseDepartureTime)
+                    ?? Int32(lastRt))
+                if idx > 0 && rt < lastRt { rt += 86400.0 }
+                lastRt = rt
+
+                var b = Double(Self.parseNavitiaHHmmss(st.baseArrivalTime ?? st.baseDepartureTime) ?? Int32(rt))
+                if idx > 0 && b < lastBase { b += 86400.0 }
+                lastBase = b
+            }
+            let effectiveLast = max(lastRt, lastBase)
+            let liveNow = rawSec + (effectiveLast >= 86400.0 && rawSec < 4 * 3600 ? 86400.0 : 0.0)
+            if liveNow >= effectiveLast + 120.0 {
+                expiredIds.append(id)
+            }
+        }
+
+        for id in expiredIds {
+            self.serverLiveTrainsById.removeValue(forKey: id)
+            self.liveJourneyStopsCache.removeValue(forKey: id)
+            self.baselineRealTimeStopDates.removeValue(forKey: id)
+        }
+    }
+
+    private func refreshServerLiveTrainsIfNeeded(at date: Date) {
+        let syncParams = withLock { () -> (since: UInt64?, epoch: String?)? in
+            if self.lastServerLiveTrainsFetchAt != .distantPast && date.timeIntervalSince(self.lastServerLiveTrainsFetchAt) > 300.0 {
+                self.serverLiveTrainsById.removeAll()
+                self.serverLiveTrainsVersion = 0
+                self.serverLiveTrainsEpoch = nil
+            }
+            guard FlowServerService.shared.isEnabled else { return nil }
+            if self.isServerLiveTrainsFetchInFlight { return nil }
+            guard date.timeIntervalSince(self.lastServerLiveTrainsFetchAt) >= 20.0 else { return nil }
+            self.isServerLiveTrainsFetchInFlight = true
+            let since: UInt64? = (self.serverLiveTrainsVersion > 0 && self.serverLiveTrainsEpoch != nil)
+                ? self.serverLiveTrainsVersion
+                : nil
+            return (since, self.serverLiveTrainsEpoch)
+        }
+        guard let syncParams else { return }
 
         Task.detached(priority: .utility) { [weak self] in
             guard let self else { return }
@@ -1874,16 +2053,17 @@ nonisolated final class LiveVehiclePositionService: @unchecked Sendable {
                 }
             }
             let simulate = await MainActor.run { UserPreferencesManager.shared.simulateLiveTrains }
-            guard let trains = await FlowServerService.shared.fetchLiveTrains(simulate: simulate) else {
+            guard let response = await FlowServerService.shared.fetchLiveTrains(
+                simulate: simulate,
+                since: syncParams.since,
+                epoch: syncParams.epoch
+            ) else {
                 return
             }
             let now = Date()
             self.withLock {
-                self.serverLiveTrains = trains
+                self.applyServerLiveTrainsResponseLocked(response, at: now)
                 self.lastServerLiveTrainsFetchAt = now
-                for t in trains {
-                    self.liveJourneyStopsCache[t.id] = (stops: t.stops, fetchedAt: now)
-                }
             }
         }
     }
@@ -1986,7 +2166,7 @@ nonisolated final class LiveVehiclePositionService: @unchecked Sendable {
                 guard isCategoryEnabled || isFavorite || isSelectedTrip else { continue }
             }
 
-            let served = train.stops.filter { $0.skippedStop != true }
+            let served = train.stops.filter { $0.skippedStop != true && $0.deletedStop != true }
             guard served.count >= 2 else { continue }
 
             var arrSecs: [Double] = []
@@ -2010,7 +2190,7 @@ nonisolated final class LiveVehiclePositionService: @unchecked Sendable {
 
             let maxT = depSecs.last ?? 0.0
             let liveNow = rawSec + (maxT >= 86400.0 && rawSec < 4 * 3600 ? 86400.0 : 0.0)
-            guard liveNow >= (arrSecs.first ?? 0.0) - 90.0 && liveNow <= maxT + 60.0 else {
+            guard liveNow >= (arrSecs.first ?? 0.0) - 90.0 && liveNow <= maxT + 120.0 else {
                 continue
             }
 

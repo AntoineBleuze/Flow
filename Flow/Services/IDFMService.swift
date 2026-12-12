@@ -159,19 +159,64 @@ class IDFMService {
             }
             let raw = try JSONDecoder().decode(NavitiaVehicleJourneysRawResponse.self, from: data)
             guard let vj = raw.vehicle_journeys?.first else { return nil }
+            let vjDisruptionIds = Set((vj.disruptions ?? []).compactMap(\.id))
+
+            struct ImpactedOverride {
+                var baseArrivalTime: String?
+                var baseDepartureTime: String?
+                var amendedArrivalTime: String?
+                var amendedDepartureTime: String?
+                var isDeleted: Bool = false
+            }
+            var overridesById: [String: ImpactedOverride] = [:]
+            var overridesByName: [String: ImpactedOverride] = [:]
+            for d in raw.disruptions ?? [] {
+                let matchesId = !vjDisruptionIds.isEmpty && (d.id.map { vjDisruptionIds.contains($0) } ?? false)
+                for io in d.impacted_objects ?? [] {
+                    let ptId = io.pt_object?.id
+                    let matchesPt = (ptId == vj.id || ptId == id)
+                    if !matchesId && !matchesPt && !vjDisruptionIds.isEmpty { continue }
+                    for imp in io.impacted_stops ?? [] {
+                        let deleted = (imp.stop_time_effect?.lowercased() == "deleted")
+                            || (imp.arrival_status?.lowercased() == "deleted")
+                            || (imp.departure_status?.lowercased() == "deleted")
+                        if let spId = imp.stop_point?.id {
+                            var ov = overridesById[spId] ?? ImpactedOverride()
+                            if let v = imp.base_arrival_time { ov.baseArrivalTime = v }
+                            if let v = imp.base_departure_time { ov.baseDepartureTime = v }
+                            if let v = imp.amended_arrival_time { ov.amendedArrivalTime = v }
+                            if let v = imp.amended_departure_time { ov.amendedDepartureTime = v }
+                            if deleted { ov.isDeleted = true }
+                            overridesById[spId] = ov
+                        }
+                        if let spName = imp.stop_point?.name?.lowercased() {
+                            var ov = overridesByName[spName] ?? ImpactedOverride()
+                            if let v = imp.base_arrival_time { ov.baseArrivalTime = v }
+                            if let v = imp.base_departure_time { ov.baseDepartureTime = v }
+                            if let v = imp.amended_arrival_time { ov.amendedArrivalTime = v }
+                            if let v = imp.amended_departure_time { ov.amendedDepartureTime = v }
+                            if deleted { ov.isDeleted = true }
+                            overridesByName[spName] = ov
+                        }
+                    }
+                }
+            }
+
             let stops: [VehicleJourneyStop] = (vj.stop_times ?? []).compactMap { st in
                 guard let sp = st.stop_point, let spId = sp.id, let spName = sp.name else { return nil }
+                let ov = overridesById[spId] ?? overridesByName[spName.lowercased()]
                 return VehicleJourneyStop(
                     id: spId,
                     stopAreaId: sp.stop_area?.id,
                     name: spName,
                     lat: sp.coord?.lat.flatMap(Double.init),
                     lon: sp.coord?.lon.flatMap(Double.init),
-                    arrivalTime: st.arrival_time,
-                    departureTime: st.departure_time,
-                    baseArrivalTime: st.base_arrival_time,
-                    baseDepartureTime: st.base_departure_time,
-                    skippedStop: st.skipped_stop
+                    arrivalTime: ov?.amendedArrivalTime ?? st.arrival_time,
+                    departureTime: ov?.amendedDepartureTime ?? st.departure_time,
+                    baseArrivalTime: ov?.baseArrivalTime ?? st.base_arrival_time ?? st.arrival_time,
+                    baseDepartureTime: ov?.baseDepartureTime ?? st.base_departure_time ?? st.departure_time,
+                    skippedStop: st.skipped_stop,
+                    deletedStop: ov?.isDeleted ?? false
                 )
             }
             return VehicleJourneyResponse(
@@ -188,6 +233,7 @@ class IDFMService {
 
 private nonisolated struct NavitiaVehicleJourneysRawResponse: Decodable {
     let vehicle_journeys: [NavitiaVehicleJourneyRaw]?
+    let disruptions: [NavitiaVJDisruptionRaw]?
 }
 
 private nonisolated struct NavitiaVehicleJourneyRaw: Decodable {
@@ -195,6 +241,32 @@ private nonisolated struct NavitiaVehicleJourneyRaw: Decodable {
     let name: String?
     let headsign: String?
     let stop_times: [NavitiaStopTimeRaw]?
+    let disruptions: [NavitiaVJDisruptionRefRaw]?
+}
+
+private nonisolated struct NavitiaVJDisruptionRefRaw: Decodable {
+    let id: String?
+}
+
+private nonisolated struct NavitiaVJDisruptionRaw: Decodable {
+    let id: String?
+    let impacted_objects: [NavitiaVJImpactedObjectRaw]?
+}
+
+private nonisolated struct NavitiaVJImpactedObjectRaw: Decodable {
+    let pt_object: NavitiaVJDisruptionRefRaw?
+    let impacted_stops: [NavitiaVJImpactedStopRaw]?
+}
+
+private nonisolated struct NavitiaVJImpactedStopRaw: Decodable {
+    let stop_point: NavitiaVJStopPointRaw?
+    let stop_time_effect: String?
+    let arrival_status: String?
+    let departure_status: String?
+    let base_arrival_time: String?
+    let base_departure_time: String?
+    let amended_arrival_time: String?
+    let amended_departure_time: String?
 }
 
 private nonisolated struct NavitiaStopTimeRaw: Decodable {

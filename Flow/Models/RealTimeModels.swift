@@ -160,6 +160,33 @@ nonisolated struct VehicleJourneyStop: Decodable, Sendable, Equatable {
     let baseArrivalTime: String?
     let baseDepartureTime: String?
     let skippedStop: Bool?
+    let deletedStop: Bool?
+
+    init(
+        id: String,
+        stopAreaId: String? = nil,
+        name: String,
+        lat: Double? = nil,
+        lon: Double? = nil,
+        arrivalTime: String? = nil,
+        departureTime: String? = nil,
+        baseArrivalTime: String? = nil,
+        baseDepartureTime: String? = nil,
+        skippedStop: Bool? = nil,
+        deletedStop: Bool? = nil
+    ) {
+        self.id = id
+        self.stopAreaId = stopAreaId
+        self.name = name
+        self.lat = lat
+        self.lon = lon
+        self.arrivalTime = arrivalTime
+        self.departureTime = departureTime
+        self.baseArrivalTime = baseArrivalTime
+        self.baseDepartureTime = baseDepartureTime
+        self.skippedStop = skippedStop
+        self.deletedStop = deletedStop
+    }
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -172,6 +199,7 @@ nonisolated struct VehicleJourneyStop: Decodable, Sendable, Equatable {
         case baseArrivalTime = "base_arrival_time"
         case baseDepartureTime = "base_departure_time"
         case skippedStop = "skipped_stop"
+        case deletedStop = "deleted_stop"
     }
 }
 

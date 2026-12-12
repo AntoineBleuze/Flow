@@ -5,7 +5,7 @@ services:
       dockerfile: Dockerfile
     container_name: flow-server
     restart: always
-    mem_limit: 512m
+    mem_limit: 1024m
     ports:
       - "3001:3001"
     expose:
