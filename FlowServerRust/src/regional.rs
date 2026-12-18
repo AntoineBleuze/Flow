@@ -17,6 +17,7 @@ use tokio::sync::{RwLock, Semaphore};
 
 const GTFS_FEED_TTL: Duration = Duration::from_secs(25);
 const JSON_QUERY_TTL: Duration = Duration::from_secs(25);
+const LIVE_TRAINS_TTL: Duration = Duration::from_secs(20);
 const SNCF_CACHE_TTL: Duration = Duration::from_secs(45);
 const MAX_CACHE_ENTRIES: usize = 250;
 const FLOW_SERVER_UA: &str = "FlowServer/1.0 (contact: apiflow)";
@@ -29,6 +30,7 @@ pub struct RegionalKeys {
     pub tcl_api_key: Option<String>,
     pub star_api_key: Option<String>,
     pub datagouv_api_key: Option<String>,
+    pub transport_datagouv_token: Option<String>,
 }
 
 impl RegionalKeys {
@@ -46,6 +48,7 @@ impl RegionalKeys {
             tcl_api_key: non_empty("TCL_API_KEY"),
             star_api_key: non_empty("STAR_API_KEY"),
             datagouv_api_key: non_empty("DATAGOUV_API_KEY"),
+            transport_datagouv_token: non_empty("TRANSPORT_DATAGOUV_TOKEN"),
         }
     }
 }
@@ -91,6 +94,66 @@ pub struct ServerRegionalAlert {
     pub source: String,
 }
 
+#[derive(Clone, Serialize)]
+pub struct ServerLiveStop {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop_area_id: Option<String>,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lat: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lon: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arrival_time: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub departure_time: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_arrival_time: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_departure_time: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped_stop: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deleted_stop: Option<bool>,
+}
+
+#[derive(Clone, Serialize)]
+pub struct ServerLiveTrain {
+    pub id: String,
+    pub vehicle_journey_id: String,
+    pub line_code: String,
+    pub transport_type: String,
+    pub color_hex: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mission_code: Option<String>,
+    pub origin_name: String,
+    pub terminus_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub departure_time: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arrival_time: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub theoretical_arrival_time: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
+    pub stops: Vec<ServerLiveStop>,
+}
+
+#[derive(Clone, Serialize)]
+pub struct ServerLiveTrainsPayload {
+    pub mode: String,
+    pub version: u64,
+    pub updated_at: u64,
+    pub trains: Vec<ServerLiveTrain>,
+}
+
+#[derive(Clone)]
+struct CachedLiveTrains {
+    fetched_at: Instant,
+    payload: ServerLiveTrainsPayload,
+}
+
 #[derive(Clone)]
 struct CachedFeed {
     fetched_at: Instant,
@@ -116,6 +179,7 @@ pub struct RegionalState {
     gtfs_cache: RwLock<HashMap<String, CachedFeed>>,
     sncf_cache: RwLock<HashMap<String, CachedDepartures>>,
     alerts_cache: RwLock<HashMap<String, CachedAlerts>>,
+    live_trains_cache: RwLock<HashMap<String, CachedLiveTrains>>,
 }
 
 impl RegionalState {
@@ -127,6 +191,7 @@ impl RegionalState {
             gtfs_cache: RwLock::new(HashMap::new()),
             sncf_cache: RwLock::new(HashMap::new()),
             alerts_cache: RwLock::new(HashMap::new()),
+            live_trains_cache: RwLock::new(HashMap::new()),
         }
     }
 
@@ -158,14 +223,17 @@ impl RegionalState {
         }
 
         let _permit = self.sem.acquire().await.ok()?;
-        let resp = self
+        let mut req = self
             .http
             .get(url)
             .header("User-Agent", FLOW_SERVER_UA)
-            .timeout(Duration::from_secs(12))
-            .send()
-            .await
-            .ok()?;
+            .timeout(Duration::from_secs(12));
+        if url.contains("proxy.transport.data.gouv.fr") {
+            if let Some(ref tok) = self.keys.transport_datagouv_token {
+                req = req.header("Authorization", tok.as_str());
+            }
+        }
+        let resp = req.send().await.ok()?;
         if !resp.status().is_success() {
             return None;
         }
@@ -654,6 +722,71 @@ impl RegionalState {
     async fn fetch_lyon_siri_departures(&self, stop_ids: &[String], credentials: &str) -> Vec<ServerRegionalDeparture> {
         let mut out = Vec::new();
         let auth = format!("Basic {}", BASE64.encode(credentials));
+
+        // 1. Datapusher WS officiel (`tcl_sytral.tclpassagearret`) filtré par identifiant TITAN
+        let numeric_ids: Vec<&str> = stop_ids
+            .iter()
+            .map(|s| s.as_str())
+            .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+            .take(20)
+            .collect();
+        if !numeric_ids.is_empty() {
+            let dp_url = format!(
+                "https://data.grandlyon.com/fr/datapusher/ws/rdata/tcl_sytral.tclpassagearret/all.json?id__in={}&maxfeatures=100",
+                urlencoding(&numeric_ids.join(","))
+            );
+            if let Ok(resp) = self.http.get(&dp_url).header("Authorization", &auth).header("User-Agent", FLOW_SERVER_UA).timeout(Duration::from_secs(8)).send().await {
+                if resp.status().is_success() {
+                    if let Ok(json) = resp.json::<Value>().await {
+                        if let Some(values) = json.get("values").and_then(|v| v.as_array()) {
+                            for v in values {
+                                let Some(raw_dt) = v.get("heurepassage").and_then(|x| x.as_str()) else { continue };
+                                let Some(dep_navitia) = parse_any_paris_datetime_to_navitia(raw_dt) else { continue };
+                                let code = v.get("ligne").and_then(|x| x.as_str()).unwrap_or("?").to_string();
+                                let dir = v.get("direction").and_then(|x| x.as_str()).unwrap_or(&code).to_string();
+                                let kind = v.get("type").and_then(|x| x.as_str()).unwrap_or("E");
+                                let rt_status = if kind == "E" { "Temps réel" } else { "Théorique" };
+                                let upper_code = code.to_uppercase();
+                                let lyon_mode = if matches!(upper_code.as_str(), "A" | "B" | "C" | "D") {
+                                    "metro"
+                                } else if upper_code.starts_with('F') {
+                                    "cable"
+                                } else if upper_code.starts_with('T') || upper_code == "RX" {
+                                    "tram"
+                                } else {
+                                    "bus"
+                                };
+                                out.push(ServerRegionalDeparture {
+                                    id: format!("tcl_dp_{}_{}", code, dep_navitia),
+                                    route_id: code.clone(),
+                                    line_code: code,
+                                    direction: dir,
+                                    departure_time: dep_navitia,
+                                    base_departure_time: None,
+                                    delay_minutes: None,
+                                    is_cancelled: false,
+                                    realtime_status: Some(rt_status.into()),
+                                    platform: None,
+                                    train_number: None,
+                                    network: "TCL".into(),
+                                    mode: lyon_mode.into(),
+                                    color_hex: None,
+                                    text_color_hex: None,
+                                    source: "tcl-datapusher".into(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            if !out.is_empty() {
+                out.sort_by(|a, b| a.departure_time.cmp(&b.departure_time));
+                out.truncate(24);
+                return out;
+            }
+        }
+
+        // 2. Fallback SIRI Lite 2.0
         for sid in stop_ids.iter().take(4) {
             let url = format!(
                 "https://data.grandlyon.com/siri-lite/2.0/stop-monitoring.json?MonitoringRef={}",
@@ -984,9 +1117,30 @@ impl RegionalState {
         }
 
         let mut items = self.fetch_trainnomade(&clean_uic).await;
+        let gtfs_rt_items = self.fetch_sncf_gtfs_rt_departures(&clean_uic).await;
         if items.is_empty() {
-            if let Some(ref key) = self.keys.sncf_api_key {
+            if !gtfs_rt_items.is_empty() {
+                items = gtfs_rt_items;
+            } else if let Some(ref key) = self.keys.sncf_api_key {
                 items = self.fetch_sncf_navitia(&clean_uic, key).await;
+            }
+        } else if !gtfs_rt_items.is_empty() {
+            // Enrichir les trains existants avec les retards GTFS-RT officiels par numéro de train
+            for item in &mut items {
+                if let Some(ref tnum) = item.train_number {
+                    if let Some(rt) = gtfs_rt_items.iter().find(|g| g.train_number.as_deref() == Some(tnum.as_str())) {
+                        if item.delay_minutes.is_none() && rt.delay_minutes.is_some() {
+                            item.delay_minutes = rt.delay_minutes;
+                            if let Some(d) = rt.delay_minutes {
+                                item.realtime_status = Some(format!("Retard +{} min", d));
+                            }
+                        }
+                        if rt.is_cancelled {
+                            item.is_cancelled = true;
+                            item.realtime_status = Some("Supprimé".into());
+                        }
+                    }
+                }
             }
         }
 
@@ -1146,6 +1300,694 @@ impl RegionalState {
             })
             .collect()
     }
+
+    async fn fetch_sncf_gtfs_rt_departures(&self, uic: &str) -> Vec<ServerRegionalDeparture> {
+        let Some(feed) = self
+            .fetch_gtfs_rt(
+                "sncf_gtfs_rt_tu",
+                "https://proxy.transport.data.gouv.fr/resource/sncf-gtfs-rt-trip-updates",
+            )
+            .await
+        else {
+            return Vec::new();
+        };
+
+        let uic8 = if uic.len() > 8 { &uic[uic.len() - 8..] } else { uic };
+        let now_epoch = Utc::now().timestamp();
+        let max_epoch = now_epoch + 4 * 3600;
+        let mut out = Vec::new();
+
+        for tu in &feed.trip_updates {
+            let train_num = extract_sncf_train_number(&tu.trip_id);
+            let mode_code = detect_sncf_mode(&tu.trip_id, &tu.route_id);
+            let (color, text_color) = sncf_colors(&mode_code);
+
+            for stu in &tu.stop_time_updates {
+                if !stu.stop_id.contains(uic8) {
+                    continue;
+                }
+                let is_cancelled = stu.schedule_relationship == 1;
+                let epoch = match stu.departure_time.or(stu.arrival_time) {
+                    Some(t) => t,
+                    None => match stu.departure_delay.or(stu.arrival_delay) {
+                        Some(d) => now_epoch + (d.max(60) as i64),
+                        None => continue,
+                    },
+                };
+                if !is_cancelled && (epoch < now_epoch - 60 || epoch > max_epoch) {
+                    continue;
+                }
+                let delay_sec = stu.departure_delay.or(stu.arrival_delay).unwrap_or(0);
+                let delay_min = if delay_sec >= 60 { Some(delay_sec / 60) } else { None };
+                let dep_navitia = epoch_to_navitia(epoch);
+                let rt_status = if is_cancelled {
+                    Some("Supprimé".into())
+                } else if let Some(d) = delay_min {
+                    Some(format!("Retard +{} min", d))
+                } else {
+                    Some("À l'heure".into())
+                };
+
+                out.push(ServerRegionalDeparture {
+                    id: format!("sncf_rt_{}_{}", train_num.as_deref().unwrap_or("tr"), dep_navitia),
+                    route_id: mode_code.clone(),
+                    line_code: mode_code.clone(),
+                    direction: train_num
+                        .as_ref()
+                        .map(|n| format!("{} {}", mode_code, n))
+                        .unwrap_or_else(|| mode_code.clone()),
+                    departure_time: dep_navitia,
+                    base_departure_time: None,
+                    delay_minutes: delay_min,
+                    is_cancelled,
+                    realtime_status: rt_status,
+                    platform: None,
+                    train_number: train_num.clone(),
+                    network: "SNCF".into(),
+                    mode: mode_code.clone(),
+                    color_hex: Some(color.into()),
+                    text_color_hex: Some(text_color.into()),
+                    source: "sncf-gtfs-rt".into(),
+                });
+            }
+        }
+        out.sort_by(|a, b| a.departure_time.cmp(&b.departure_time));
+        out.truncate(30);
+        out
+    }
+
+    pub async fn fetch_sncf_traffic(&self) -> Vec<ServerRegionalAlert> {
+        {
+            let guard = self.alerts_cache.read().await;
+            if let Some(entry) = guard.get("sncf_national") {
+                if entry.fetched_at.elapsed() < SNCF_CACHE_TTL {
+                    return entry.items.clone();
+                }
+            }
+        }
+        let items = self
+            .gtfs_rt_alerts(
+                "sncf_gtfs_rt_alerts",
+                "https://proxy.transport.data.gouv.fr/resource/sncf-gtfs-rt-service-alerts",
+            )
+            .await;
+        {
+            let mut guard = self.alerts_cache.write().await;
+            guard.insert(
+                "sncf_national".to_string(),
+                CachedAlerts {
+                    fetched_at: Instant::now(),
+                    items: items.clone(),
+                },
+            );
+        }
+        items
+    }
+
+    pub async fn fetch_sncf_elevators(&self, uic: &str) -> Value {
+        let uic8: String = uic.chars().filter(|c| c.is_ascii_digit()).collect();
+        let uic_short = if uic8.len() > 8 { &uic8[uic8.len() - 8..] } else { &uic8 };
+        let gare_url = format!(
+            "https://ressources.data.sncf.com/api/explore/v2.1/catalog/datasets/gares-de-voyageurs/records?where=codes_uic%20like%20%22%25{}%25%22&limit=1",
+            urlencoding(uic_short)
+        );
+        let Ok(resp) = self.http.get(&gare_url).header("User-Agent", FLOW_SERVER_UA).timeout(Duration::from_secs(8)).send().await else {
+            return serde_json::json!({ "uic": uic, "hasEquipments": false, "elevators": { "functional": 0, "total": 0, "details": [] } });
+        };
+        let Ok(gare_json) = resp.json::<Value>().await else {
+            return serde_json::json!({ "uic": uic, "hasEquipments": false, "elevators": { "functional": 0, "total": 0, "details": [] } });
+        };
+        let Some(gare_id) = gare_json.pointer("/results/0/id").and_then(|v| v.as_str()) else {
+            return serde_json::json!({ "uic": uic, "hasEquipments": false, "elevators": { "functional": 0, "total": 0, "details": [] } });
+        };
+
+        let elev_url = format!(
+            "https://ressources.data.sncf.com/api/explore/v2.1/catalog/datasets/etat-fonctionnement-elevatique-gare/records?where=gareid%3D%22{}%22&limit=100",
+            urlencoding(gare_id)
+        );
+        let Ok(eresp) = self.http.get(&elev_url).header("User-Agent", FLOW_SERVER_UA).timeout(Duration::from_secs(8)).send().await else {
+            return serde_json::json!({ "uic": uic, "gareid": gare_id, "hasEquipments": false, "elevators": { "functional": 0, "total": 0, "details": [] } });
+        };
+        let Ok(ejson) = eresp.json::<Value>().await else {
+            return serde_json::json!({ "uic": uic, "gareid": gare_id, "hasEquipments": false, "elevators": { "functional": 0, "total": 0, "details": [] } });
+        };
+        let results = ejson.get("results").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        let mut functional = 0usize;
+        let mut details = Vec::new();
+        for r in &results {
+            let state = r.get("etat_de_fonctionnement").and_then(|v| v.as_str()).unwrap_or("INCONNU");
+            let is_ok = state.eq_ignore_ascii_case("OK");
+            if is_ok {
+                functional += 1;
+            }
+            details.push(serde_json::json!({
+                "id": r.get("id").and_then(|v| v.as_str()).unwrap_or(""),
+                "name": r.get("libelle").and_then(|v| v.as_str()).unwrap_or(""),
+                "location": r.get("localisationdescriptive").and_then(|v| v.as_str()).unwrap_or(""),
+                "state": state,
+                "functional": is_ok,
+            }));
+        }
+        serde_json::json!({
+            "uic": uic,
+            "gareid": gare_id,
+            "hasEquipments": !details.is_empty(),
+            "elevators": {
+                "functional": functional,
+                "total": details.len(),
+                "details": details,
+            }
+        })
+    }
+
+    // ============================================================
+    // Véhicules temps réel multi-villes & SNCF (TER / TGV / IC)
+    // ============================================================
+
+    pub async fn fetch_city_live_trains(&self, city: &str) -> Result<ServerLiveTrainsPayload, String> {
+        let city_lower = city.to_lowercase();
+        let cache_key = format!("city_live_{}", city_lower);
+        {
+            let guard = self.live_trains_cache.read().await;
+            if let Some(entry) = guard.get(&cache_key) {
+                if entry.fetched_at.elapsed() < LIVE_TRAINS_TTL {
+                    return Ok(entry.payload.clone());
+                }
+            }
+        }
+
+        let trains = match city_lower.as_str() {
+            "bordeaux" => {
+                self.gtfs_rt_live_trains(
+                    "bordeaux_tu",
+                    "https://bdx.mecatran.com/utw/ws/gtfsfeed/realtime/bordeaux?apiKey=opendata-bordeaux-metropole-flux-gtfs-rt",
+                    "bordeaux",
+                    "tram",
+                    160,
+                )
+                .await
+            }
+            "toulouse" => {
+                self.gtfs_rt_live_trains(
+                    "toulouse_tu",
+                    "https://api.tisseo.fr/opendata/gtfsrt/GtfsRt.pb",
+                    "toulouse",
+                    "tram",
+                    160,
+                )
+                .await
+            }
+            "nantes" => {
+                self.gtfs_rt_live_trains(
+                    "nantes_tu",
+                    "https://proxy.transport.data.gouv.fr/resource/naolib-nantes-gtfs-rt-trip-update",
+                    "nantes",
+                    "tram",
+                    160,
+                )
+                .await
+            }
+            "montpellier" => {
+                self.gtfs_rt_live_trains(
+                    "montpellier_tu",
+                    "https://gtfsproxy.e-tam.fr/COMMON/TripUpdate.pb",
+                    "montpellier",
+                    "tram",
+                    160,
+                )
+                .await
+            }
+            "nice" => {
+                self.gtfs_rt_live_trains(
+                    "nice_tu",
+                    "https://ara-api.enroute.mobi/rla/gtfs/trip-updates",
+                    "nice",
+                    "tram",
+                    160,
+                )
+                .await
+            }
+            "lille" => {
+                self.gtfs_rt_live_trains(
+                    "lille_tu",
+                    "https://proxy.transport.data.gouv.fr/resource/ilevia-lille-gtfs-rt",
+                    "lille",
+                    "metro",
+                    160,
+                )
+                .await
+            }
+            "rennes" => self.fetch_rennes_live_trains().await,
+            "lyon" => {
+                if let Some(ref creds) = self.keys.tcl_api_key {
+                    self.fetch_lyon_live_trains(creds).await
+                } else {
+                    Vec::new()
+                }
+            }
+            "marseille" | "strasbourg" | "toulon" => Vec::new(),
+            other => return Err(format!("Ville non supportée: {}", other)),
+        };
+
+        let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+        let payload = ServerLiveTrainsPayload {
+            mode: "full".into(),
+            version: now_ms / 1000,
+            updated_at: now_ms,
+            trains,
+        };
+        {
+            let mut guard = self.live_trains_cache.write().await;
+            if guard.len() >= MAX_CACHE_ENTRIES {
+                guard.retain(|_, v| v.fetched_at.elapsed() < LIVE_TRAINS_TTL);
+            }
+            guard.insert(
+                cache_key,
+                CachedLiveTrains {
+                    fetched_at: Instant::now(),
+                    payload: payload.clone(),
+                },
+            );
+        }
+        Ok(payload)
+    }
+
+    pub async fn fetch_sncf_live_trains(&self) -> ServerLiveTrainsPayload {
+        let cache_key = "sncf_live_trains".to_string();
+        {
+            let guard = self.live_trains_cache.read().await;
+            if let Some(entry) = guard.get(&cache_key) {
+                if entry.fetched_at.elapsed() < LIVE_TRAINS_TTL {
+                    return entry.payload.clone();
+                }
+            }
+        }
+
+        let mut trains = Vec::new();
+        if let Some(feed) = self
+            .fetch_gtfs_rt(
+                "sncf_gtfs_rt_tu",
+                "https://proxy.transport.data.gouv.fr/resource/sncf-sncf-gtfs-rt-trip-updates",
+            )
+            .await
+        {
+            let now_epoch = Utc::now().timestamp();
+            let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+
+            for tu in &feed.trip_updates {
+                if tu.stop_time_updates.len() < 2 {
+                    continue;
+                }
+                let mut stops = Vec::with_capacity(tu.stop_time_updates.len());
+                let mut first_epoch: Option<i64> = None;
+                let mut last_epoch: Option<i64> = None;
+
+                for stu in &tu.stop_time_updates {
+                    let uic = stu
+                        .stop_id
+                        .rsplit(':')
+                        .next()
+                        .unwrap_or(&stu.stop_id)
+                        .trim()
+                        .to_string();
+                    let arr_ep = stu.arrival_time.or(stu.departure_time);
+                    let dep_ep = stu.departure_time.or(stu.arrival_time);
+                    let Some(eff_ep) = dep_ep.or(arr_ep) else {
+                        continue;
+                    };
+                    if first_epoch.is_none() {
+                        first_epoch = arr_ep.or(Some(eff_ep));
+                    }
+                    last_epoch = Some(eff_ep);
+
+                    let arr_delay = stu.arrival_delay.unwrap_or(0) as i64;
+                    let dep_delay = stu.departure_delay.unwrap_or(0) as i64;
+
+                    let arrival_time = arr_ep.map(epoch_to_navitia);
+                    let departure_time = dep_ep.map(epoch_to_navitia);
+                    let base_arrival_time = arr_ep.map(|e| epoch_to_navitia(e - arr_delay));
+                    let base_departure_time = dep_ep.map(|e| epoch_to_navitia(e - dep_delay));
+
+                    stops.push(ServerLiveStop {
+                        id: uic.clone(),
+                        stop_area_id: Some(uic.clone()),
+                        name: uic,
+                        lat: None,
+                        lon: None,
+                        arrival_time,
+                        departure_time,
+                        base_arrival_time,
+                        base_departure_time,
+                        skipped_stop: if stu.schedule_relationship == 1 { Some(true) } else { None },
+                        deleted_stop: None,
+                    });
+                }
+
+                let (Some(f_ep), Some(l_ep)) = (first_epoch, last_epoch) else {
+                    continue;
+                };
+                if stops.len() < 2 || now_epoch < f_ep - 180 || now_epoch > l_ep + 180 {
+                    continue;
+                }
+
+                let brand = detect_sncf_mode(&tu.trip_id, &tu.route_id);
+                let (color_hex, _) = sncf_colors(&brand);
+                let mission_code = extract_sncf_train_number(&tu.trip_id);
+                let origin_name = stops.first().map(|s| s.name.clone()).unwrap_or_default();
+                let terminus_name = stops.last().map(|s| s.name.clone()).unwrap_or_default();
+
+                trains.push(ServerLiveTrain {
+                    id: format!("sncf_live_{}", tu.trip_id),
+                    vehicle_journey_id: tu.trip_id.clone(),
+                    line_code: brand,
+                    transport_type: "train".into(),
+                    color_hex: color_hex.into(),
+                    mission_code,
+                    origin_name,
+                    terminus_name,
+                    departure_time: stops.first().and_then(|s| s.departure_time.clone()),
+                    arrival_time: stops.last().and_then(|s| s.arrival_time.clone()),
+                    theoretical_arrival_time: stops.last().and_then(|s| s.base_arrival_time.clone()),
+                    expires_at_ms: Some(now_ms + 90_000),
+                    stops,
+                });
+
+                if trains.len() >= 250 {
+                    break;
+                }
+            }
+        }
+
+        let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+        let payload = ServerLiveTrainsPayload {
+            mode: "full".into(),
+            version: now_ms / 1000,
+            updated_at: now_ms,
+            trains,
+        };
+        {
+            let mut guard = self.live_trains_cache.write().await;
+            if guard.len() >= MAX_CACHE_ENTRIES {
+                guard.retain(|_, v| v.fetched_at.elapsed() < LIVE_TRAINS_TTL);
+            }
+            guard.insert(
+                cache_key,
+                CachedLiveTrains {
+                    fetched_at: Instant::now(),
+                    payload: payload.clone(),
+                },
+            );
+        }
+        payload
+    }
+
+    async fn gtfs_rt_live_trains(
+        &self,
+        cache_key: &str,
+        url: &str,
+        city_id: &str,
+        default_mode: &str,
+        limit: usize,
+    ) -> Vec<ServerLiveTrain> {
+        let Some(feed) = self.fetch_gtfs_rt(cache_key, url).await else {
+            return Vec::new();
+        };
+        let now_epoch = Utc::now().timestamp();
+        let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+        let mut out = Vec::new();
+
+        for tu in &feed.trip_updates {
+            if tu.stop_time_updates.len() < 2 {
+                continue;
+            }
+            let mut stops = Vec::with_capacity(tu.stop_time_updates.len());
+            let mut first_ep: Option<i64> = None;
+            let mut last_ep: Option<i64> = None;
+
+            for stu in &tu.stop_time_updates {
+                let arr_ep = stu.arrival_time.or(stu.departure_time);
+                let dep_ep = stu.departure_time.or(stu.arrival_time);
+                let Some(eff_ep) = dep_ep.or(arr_ep) else {
+                    continue;
+                };
+                if first_ep.is_none() {
+                    first_ep = arr_ep.or(Some(eff_ep));
+                }
+                last_ep = Some(eff_ep);
+
+                let arr_delay = stu.arrival_delay.unwrap_or(0) as i64;
+                let dep_delay = stu.departure_delay.unwrap_or(0) as i64;
+                let sid = normalize_stop_id(&stu.stop_id);
+
+                stops.push(ServerLiveStop {
+                    id: sid.clone(),
+                    stop_area_id: Some(stu.stop_id.clone()),
+                    name: sid,
+                    lat: None,
+                    lon: None,
+                    arrival_time: arr_ep.map(epoch_to_navitia),
+                    departure_time: dep_ep.map(epoch_to_navitia),
+                    base_arrival_time: arr_ep.map(|e| epoch_to_navitia(e - arr_delay)),
+                    base_departure_time: dep_ep.map(|e| epoch_to_navitia(e - dep_delay)),
+                    skipped_stop: if stu.schedule_relationship == 1 { Some(true) } else { None },
+                    deleted_stop: None,
+                });
+            }
+
+            let (Some(f_ep), Some(l_ep)) = (first_ep, last_ep) else {
+                continue;
+            };
+            if stops.len() < 2 || now_epoch < f_ep - 120 || now_epoch > l_ep + 120 {
+                continue;
+            }
+
+            let code = clean_route_code(&tu.route_id);
+            let origin_name = stops.first().map(|s| s.name.clone()).unwrap_or_default();
+            let terminus_name = stops.last().map(|s| s.name.clone()).unwrap_or_default();
+
+            out.push(ServerLiveTrain {
+                id: format!("reg_{}_{}", city_id, tu.trip_id),
+                vehicle_journey_id: tu.trip_id.clone(),
+                line_code: code,
+                transport_type: default_mode.to_string(),
+                color_hex: "007AFF".to_string(),
+                mission_code: None,
+                origin_name,
+                terminus_name,
+                departure_time: stops.first().and_then(|s| s.departure_time.clone()),
+                arrival_time: stops.last().and_then(|s| s.arrival_time.clone()),
+                theoretical_arrival_time: stops.last().and_then(|s| s.base_arrival_time.clone()),
+                expires_at_ms: Some(now_ms + 90_000),
+                stops,
+            });
+
+            if out.len() >= limit {
+                break;
+            }
+        }
+        out
+    }
+
+    async fn fetch_rennes_live_trains(&self) -> Vec<ServerLiveTrain> {
+        let mut url = "https://data.explore.star.fr/api/explore/v2.1/catalog/datasets/tco-metro-circulation-passages-tr/records?order_by=depart%20ASC&limit=100".to_string();
+        if let Some(ref key) = self.keys.star_api_key {
+            url.push_str(&format!("&apikey={}", urlencoding(key)));
+        }
+        let Ok(resp) = self
+            .http
+            .get(&url)
+            .header("User-Agent", FLOW_SERVER_UA)
+            .timeout(Duration::from_secs(8))
+            .send()
+            .await
+        else {
+            return Vec::new();
+        };
+        if !resp.status().is_success() {
+            return Vec::new();
+        }
+        let Ok(json) = resp.json::<Value>().await else {
+            return Vec::new();
+        };
+        let Some(results) = json.get("results").and_then(|v| v.as_array()) else {
+            return Vec::new();
+        };
+
+        let mut by_trip: HashMap<String, (String, String, Vec<(String, String, String, Option<f64>, Option<f64>)>)> = HashMap::new();
+        for r in results {
+            let Some(course_id) = r.get("idcourse").and_then(|v| v.as_str()).map(|s| s.to_string()) else {
+                continue;
+            };
+            let code = r.get("nomcourtligne").and_then(|v| v.as_str()).unwrap_or("a").to_string();
+            let dir = r.get("destination").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let raw_dt = r.get("depart").or_else(|| r.get("arrivee")).and_then(|v| v.as_str());
+            let Some(dt_str) = raw_dt.and_then(parse_any_paris_datetime_to_navitia) else {
+                continue;
+            };
+            let stop_id = r.get("idarret").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let stop_name = r.get("nomarret").and_then(|v| v.as_str()).unwrap_or(&stop_id).to_string();
+            let lat = r.pointer("/coordonnees/lat").and_then(|v| v.as_f64());
+            let lon = r.pointer("/coordonnees/lon").and_then(|v| v.as_f64());
+            let entry = by_trip.entry(course_id).or_insert_with(|| (code, dir, Vec::new()));
+            entry.2.push((stop_id, stop_name, dt_str, lat, lon));
+        }
+
+        let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+        let mut out = Vec::new();
+        for (course_id, (code, dir, mut items)) in by_trip {
+            if items.len() < 2 {
+                continue;
+            }
+            items.sort_by(|a, b| a.2.cmp(&b.2));
+            let color = if code.eq_ignore_ascii_case("b") { "00893E" } else { "EE1D23" };
+            let stops: Vec<ServerLiveStop> = items
+                .iter()
+                .map(|(sid, sname, dt, lat, lon)| ServerLiveStop {
+                    id: sid.clone(),
+                    stop_area_id: Some(sid.clone()),
+                    name: sname.clone(),
+                    lat: *lat,
+                    lon: *lon,
+                    arrival_time: Some(dt.clone()),
+                    departure_time: Some(dt.clone()),
+                    base_arrival_time: Some(dt.clone()),
+                    base_departure_time: Some(dt.clone()),
+                    skipped_stop: None,
+                    deleted_stop: None,
+                })
+                .collect();
+            let origin_name = stops.first().map(|s| s.name.clone()).unwrap_or_default();
+            let terminus_name = if dir.is_empty() {
+                stops.last().map(|s| s.name.clone()).unwrap_or_default()
+            } else {
+                dir
+            };
+            out.push(ServerLiveTrain {
+                id: format!("reg_rennes_{}", course_id),
+                vehicle_journey_id: course_id,
+                line_code: code,
+                transport_type: "metro".into(),
+                color_hex: color.into(),
+                mission_code: None,
+                origin_name,
+                terminus_name,
+                departure_time: stops.first().and_then(|s| s.departure_time.clone()),
+                arrival_time: stops.last().and_then(|s| s.arrival_time.clone()),
+                theoretical_arrival_time: stops.last().and_then(|s| s.base_arrival_time.clone()),
+                expires_at_ms: Some(now_ms + 90_000),
+                stops,
+            });
+        }
+        out
+    }
+
+    async fn fetch_lyon_live_trains(&self, creds: &str) -> Vec<ServerLiveTrain> {
+        let auth = if creds.contains(':') {
+            format!("Basic {}", BASE64.encode(creds))
+        } else {
+            format!("Basic {}", BASE64.encode(format!("{}:", creds)))
+        };
+        let url = "https://data.grandlyon.com/fr/datapusher/ws/rdata/tcl_sytral.tclpassagearret/all.json?maxfeatures=300";
+        let Ok(resp) = self
+            .http
+            .get(url)
+            .header("Authorization", &auth)
+            .header("User-Agent", FLOW_SERVER_UA)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+        else {
+            return Vec::new();
+        };
+        if !resp.status().is_success() {
+            return Vec::new();
+        }
+        let Ok(json) = resp.json::<Value>().await else {
+            return Vec::new();
+        };
+        let Some(values) = json.get("values").and_then(|v| v.as_array()) else {
+            return Vec::new();
+        };
+
+        let mut by_trip: HashMap<String, (String, String, Vec<(String, String)>)> = HashMap::new();
+        for row in values {
+            let Some(course) = row.get("idtarret").or_else(|| row.get("course")).and_then(|v| v.as_str()).map(|s| s.to_string()) else {
+                continue;
+            };
+            let line = row.get("ligne").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            if line.is_empty() {
+                continue;
+            }
+            let raw_dt = row.get("heurepassage").and_then(|v| v.as_str());
+            let Some(dt_str) = raw_dt.and_then(parse_any_paris_datetime_to_navitia) else {
+                continue;
+            };
+            let stop_id = row.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let dir = row.get("direction").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let entry = by_trip.entry(course).or_insert_with(|| (line, dir, Vec::new()));
+            entry.2.push((stop_id, dt_str));
+        }
+
+        let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+        let mut out = Vec::new();
+        for (course_id, (code, dir, mut items)) in by_trip {
+            if items.len() < 2 {
+                continue;
+            }
+            items.sort_by(|a, b| a.1.cmp(&b.1));
+            let upper = code.to_uppercase();
+            let ttype = if ["A", "B", "C", "D"].contains(&upper.as_str()) {
+                "metro"
+            } else if upper.starts_with('F') {
+                "cable"
+            } else if upper.starts_with('T') || upper == "RX" {
+                "tram"
+            } else {
+                continue;
+            };
+            let stops: Vec<ServerLiveStop> = items
+                .iter()
+                .map(|(sid, dt)| ServerLiveStop {
+                    id: sid.clone(),
+                    stop_area_id: Some(sid.clone()),
+                    name: sid.clone(),
+                    lat: None,
+                    lon: None,
+                    arrival_time: Some(dt.clone()),
+                    departure_time: Some(dt.clone()),
+                    base_arrival_time: Some(dt.clone()),
+                    base_departure_time: Some(dt.clone()),
+                    skipped_stop: None,
+                    deleted_stop: None,
+                })
+                .collect();
+            let origin_name = stops.first().map(|s| s.name.clone()).unwrap_or_default();
+            let terminus_name = if dir.is_empty() {
+                stops.last().map(|s| s.name.clone()).unwrap_or_default()
+            } else {
+                dir
+            };
+            out.push(ServerLiveTrain {
+                id: format!("reg_lyon_{}", course_id),
+                vehicle_journey_id: course_id,
+                line_code: code,
+                transport_type: ttype.into(),
+                color_hex: "007AFF".into(),
+                mission_code: None,
+                origin_name,
+                terminus_name,
+                departure_time: stops.first().and_then(|s| s.departure_time.clone()),
+                arrival_time: stops.last().and_then(|s| s.arrival_time.clone()),
+                theoretical_arrival_time: stops.last().and_then(|s| s.base_arrival_time.clone()),
+                expires_at_ms: Some(now_ms + 90_000),
+                stops,
+            });
+            if out.len() >= 160 {
+                break;
+            }
+        }
+        out
+    }
 }
 
 // ============================================================
@@ -1193,7 +2035,11 @@ fn parse_any_paris_datetime_to_navitia(raw: &str) -> Option<String> {
     }
     for fmt in ["%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M:%S"] {
         if let Ok(naive) = NaiveDateTime::parse_from_str(s, fmt) {
-            if let Some(local) = Paris.from_local_datetime(&naive).single() {
+            if let Some(local) = Paris
+                .from_local_datetime(&naive)
+                .earliest()
+                .or_else(|| Paris.from_local_datetime(&naive).latest())
+            {
                 return Some(local.format("%Y%m%dT%H%M%S").to_string());
             }
         }
@@ -1233,6 +2079,37 @@ fn sncf_colors(code: &str) -> (&'static str, &'static str) {
         "OUIGO" => ("009AD8", "FFFFFF"),
         "IC" => ("D9272E", "FFFFFF"),
         _ => ("006B9E", "FFFFFF"),
+    }
+}
+
+fn extract_sncf_train_number(trip_id: &str) -> Option<String> {
+    // Ex: "OCESN6201F123456:2026-12-14..." -> "6201"
+    let head = trip_id.split(':').next().unwrap_or(trip_id);
+    let mut digits = String::new();
+    for ch in head.chars() {
+        if ch.is_ascii_digit() {
+            digits.push(ch);
+        } else if !digits.is_empty() {
+            break;
+        }
+    }
+    if (3..=6).contains(&digits.len()) {
+        Some(digits)
+    } else {
+        None
+    }
+}
+
+fn detect_sncf_mode(trip_id: &str, route_id: &str) -> String {
+    let up = format!("{} {}", trip_id, route_id).to_uppercase();
+    if up.contains("OUIGO") {
+        "OUIGO".into()
+    } else if up.contains("TGV") || up.contains("INOUI") {
+        "TGV".into()
+    } else if up.contains("INTERCIT") || up.contains("IC") {
+        "IC".into()
+    } else {
+        "TER".into()
     }
 }
 

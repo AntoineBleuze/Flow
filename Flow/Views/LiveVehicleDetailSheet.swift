@@ -44,17 +44,42 @@ struct LiveVehicleDetailSheet: View {
     }
 
     private var lineDisplayTitle: String {
+        let upper = activeVehicle.lineCode.uppercased()
         switch activeVehicle.transportType {
-        case .metro: return "Métro \(activeVehicle.lineCode)"
-        case .rer: return "RER \(activeVehicle.lineCode)"
-        case .transilien, .train: return "Transilien \(activeVehicle.lineCode)"
+        case .metro:
+            let label = CityCharter.displayLabel(lineId: activeVehicle.lineCode, type: .metro, city: activeVehicle.cityId)
+            return "Métro \(label)"
+        case .rer:
+            return "RER \(activeVehicle.lineCode)"
+        case .transilien:
+            return "Transilien \(activeVehicle.lineCode)"
+        case .train:
+            if upper == "TGV" || upper == "INOUI" || upper == "TGV INOUI" {
+                return activeVehicle.missionCode.map { "TGV INOUI \($0)" } ?? "TGV INOUI"
+            }
+            if upper == "OUIGO" {
+                return activeVehicle.missionCode.map { "OUIGO \($0)" } ?? "OUIGO"
+            }
+            if upper == "IC" || upper.hasPrefix("INTERCIT") {
+                return activeVehicle.missionCode.map { "Intercités \($0)" } ?? "Intercités"
+            }
+            if upper == "TER" || upper.hasPrefix("TER") {
+                return activeVehicle.missionCode.map { "TER \($0)" } ?? "TER"
+            }
+            return activeVehicle.cityId == .paris ? "Transilien \(activeVehicle.lineCode)" : "Train \(activeVehicle.lineCode)"
         case .tram:
-            let clean = activeVehicle.lineCode.uppercased().hasPrefix("T")
-                ? activeVehicle.lineCode
-                : "T\(activeVehicle.lineCode)"
-            return "Tram \(clean)"
-        case .cable: return "Câble \(activeVehicle.lineCode)"
-        case .bus: return "Bus \(activeVehicle.lineCode)"
+            let label = CityCharter.displayLabel(lineId: activeVehicle.lineCode, type: .tram, city: activeVehicle.cityId)
+            return label.uppercased().hasPrefix("T") || activeVehicle.cityId != .paris ? "Tram \(label)" : "Tram T\(label)"
+        case .cable:
+            if activeVehicle.cityId == .lyon {
+                return "Funiculaire \(activeVehicle.lineCode)"
+            }
+            if activeVehicle.cityId == .toulouse {
+                return "Téléo"
+            }
+            return "Câble \(activeVehicle.lineCode)"
+        case .bus:
+            return "Bus \(activeVehicle.lineCode)"
         }
     }
 
@@ -550,7 +575,8 @@ struct LiveVehicleDetailSheet: View {
                             type: activeVehicle.transportType,
                             lineId: activeVehicle.lineCode,
                             size: 34,
-                            customColor: lineColor
+                            customColor: lineColor,
+                            cityId: activeVehicle.cityId
                         )
 
                         VStack(alignment: .leading, spacing: 2) {

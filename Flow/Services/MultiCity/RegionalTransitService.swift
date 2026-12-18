@@ -64,7 +64,8 @@ final class RegionalTransitService {
                 status: .normal,
                 trafficInfos: [],
                 colorHex: dto.colorHex.replacingOccurrences(of: "#", with: ""),
-                textColorHex: (dto.textColorHex ?? "FFFFFF").replacingOccurrences(of: "#", with: "")
+                textColorHex: (dto.textColorHex ?? "FFFFFF").replacingOccurrences(of: "#", with: ""),
+                cityId: city
             )
         }
     }
@@ -299,6 +300,214 @@ final class RegionalTransitService {
         }
 
         return lines
+    }
+
+    // MARK: - Véhicules temps réel régionaux (métro / tram / câble)
+
+    /// Enrichit les courses temps réel régionales avec les noms/coordonnées exactes des stations et les couleurs officielles de la ville.
+    /// Exclut les lignes bus pour n'afficher que métro, tram, câble et trains.
+    nonisolated func enrichRegionalLiveTrains(_ trains: [ServerLiveTrainDTO], for city: FlowCityId) -> [ServerLiveTrainDTO] {
+        guard city != .paris, let payload = loadPayload(for: city) else { return trains }
+
+        let lineLookup = Self.buildLineLookup(payload)
+        var stationByStopId: [String: CityStationDTO] = [:]
+        stationByStopId.reserveCapacity(payload.stations.count * 2)
+        for st in payload.stations {
+            stationByStopId[st.id] = st
+            stationByStopId[Self.normalizeStopId(st.id)] = st
+            for sid in st.stopIds {
+                let clean = Self.stripRegionalPrefix(sid)
+                stationByStopId[clean] = st
+                stationByStopId[Self.normalizeStopId(clean)] = st
+            }
+        }
+
+        var enriched: [ServerLiveTrainDTO] = []
+        enriched.reserveCapacity(trains.count)
+
+        for train in trains {
+            let matchedLine = Self.resolveLine(routeId: train.lineCode, lookup: lineLookup)
+            let resolvedCode = matchedLine?.code ?? train.lineCode
+            let resolvedType: TransportType = matchedLine.map { Self.mapMode($0.mode) } ?? {
+                switch train.transportType.lowercased() {
+                case "metro": return .metro
+                case "tram": return .tram
+                case "cable": return .cable
+                case "rer": return .rer
+                case "train", "tgv", "ter", "ouigo", "ic": return .train
+                default: return .bus
+                }
+            }()
+
+            // Ne garder que métro / tram / câble / ferré (hors bus)
+            guard resolvedType != .bus else { continue }
+
+            let serverTypeStr: String = {
+                switch resolvedType {
+                case .metro: return "metro"
+                case .tram: return "tram"
+                case .cable: return "cable"
+                case .rer: return "rer"
+                case .train, .transilien: return "train"
+                case .bus: return "bus"
+                }
+            }()
+
+            let resolvedHex = CityCharter.resolveColors(name: resolvedCode, type: resolvedType, city: city).bgHex
+
+            var mappedStops: [VehicleJourneyStop] = []
+            mappedStops.reserveCapacity(train.stops.count)
+            for st in train.stops {
+                let stMatch = stationByStopId[st.id]
+                    ?? stationByStopId[Self.normalizeStopId(st.id)]
+                    ?? st.stopAreaId.flatMap { stationByStopId[$0] ?? stationByStopId[Self.normalizeStopId($0)] }
+                if let stMatch {
+                    mappedStops.append(
+                        VehicleJourneyStop(
+                            id: st.id,
+                            stopAreaId: st.stopAreaId ?? stMatch.id,
+                            name: stMatch.name,
+                            lat: st.lat ?? stMatch.lat,
+                            lon: st.lon ?? stMatch.lon,
+                            arrivalTime: st.arrivalTime,
+                            departureTime: st.departureTime,
+                            baseArrivalTime: st.baseArrivalTime,
+                            baseDepartureTime: st.baseDepartureTime,
+                            skippedStop: st.skippedStop,
+                            deletedStop: st.deletedStop
+                        )
+                    )
+                } else if st.lat != nil && st.lon != nil {
+                    mappedStops.append(st)
+                }
+            }
+
+            guard mappedStops.count >= 2 else { continue }
+            let origin = mappedStops.first?.name ?? train.originName
+            let terminus = (train.terminusName.isEmpty || train.terminusName == train.stops.last?.id)
+                ? (mappedStops.last?.name ?? train.terminusName)
+                : train.terminusName
+
+            enriched.append(
+                ServerLiveTrainDTO(
+                    id: train.id,
+                    vehicleJourneyId: train.vehicleJourneyId,
+                    lineCode: resolvedCode,
+                    transportType: serverTypeStr,
+                    colorHex: resolvedHex,
+                    missionCode: train.missionCode,
+                    originName: origin,
+                    terminusName: terminus,
+                    departureTime: train.departureTime ?? mappedStops.first?.departureTime,
+                    arrivalTime: train.arrivalTime ?? mappedStops.last?.arrivalTime,
+                    theoreticalArrivalTime: train.theoreticalArrivalTime ?? mappedStops.last?.baseArrivalTime,
+                    expiresAtMs: train.expiresAtMs,
+                    stops: mappedStops
+                )
+            )
+        }
+        return enriched
+    }
+
+    /// Fallback direct iOS (GTFS-RT / STAR Rennes) lorsque le serveur FlowServerRust n'est pas joignable.
+    func fetchDirectLiveTrains(for city: FlowCityId) async -> [ServerLiveTrainDTO] {
+        let gtfsConfig: (cacheKey: String, url: String)? = {
+            switch city {
+            case .bordeaux:
+                return ("bordeaux_tu", "https://bdx.mecatran.com/utw/ws/gtfsfeed/realtime/bordeaux?apiKey=opendata-bordeaux-metropole-flux-gtfs-rt")
+            case .toulouse:
+                return ("toulouse_tu", "https://api.tisseo.fr/opendata/gtfsrt/GtfsRt.pb")
+            case .nantes:
+                return ("nantes_tu", "https://proxy.transport.data.gouv.fr/resource/naolib-nantes-gtfs-rt-trip-update")
+            case .montpellier:
+                return ("montpellier_tu", "https://gtfsproxy.e-tam.fr/COMMON/TripUpdate.pb")
+            case .nice:
+                return ("nice_tu", "https://ara-api.enroute.mobi/rla/gtfs/trip-updates")
+            case .lille:
+                return ("lille_tu", "https://proxy.transport.data.gouv.fr/resource/ilevia-lille-gtfs-rt")
+            default:
+                return nil
+            }
+        }()
+
+        if let cfg = gtfsConfig {
+            guard let feed = await fetchGTFSRTFeed(cacheKey: cfg.cacheKey, url: cfg.url) else { return [] }
+            let payload = loadPayload(for: city)
+            let lineLookup = Self.buildLineLookup(payload)
+            let nowEpoch = Int64(Date().timeIntervalSince1970)
+            let nowMs = UInt64(max(0, Date().timeIntervalSince1970 * 1000.0))
+
+            let fmt = DateFormatter()
+            fmt.dateFormat = "yyyyMMdd'T'HHmmss"
+            fmt.locale = Locale(identifier: "en_US_POSIX")
+            fmt.timeZone = TimeZone(identifier: "Europe/Paris")
+
+            var out: [ServerLiveTrainDTO] = []
+            for tu in feed.tripUpdates {
+                guard tu.stopTimeUpdates.count >= 2 else { continue }
+                let matched = Self.resolveLine(routeId: tu.routeId, lookup: lineLookup)
+                if let matched, Self.mapMode(matched.mode) == .bus {
+                    continue
+                }
+                let code = matched?.code ?? Self.cleanRouteCode(tu.routeId)
+                let modeStr = matched?.mode ?? "tram"
+
+                var stops: [VehicleJourneyStop] = []
+                var firstEp: Int64?
+                var lastEp: Int64?
+
+                for stu in tu.stopTimeUpdates {
+                    let arrEp = stu.arrivalTime ?? stu.departureTime
+                    let depEp = stu.departureTime ?? stu.arrivalTime
+                    guard let eff = depEp ?? arrEp else { continue }
+                    if firstEp == nil { firstEp = arrEp ?? eff }
+                    lastEp = eff
+
+                    let arrDelay = Int64(stu.arrivalDelay ?? 0)
+                    let depDelay = Int64(stu.departureDelay ?? 0)
+                    let sid = Self.normalizeStopId(stu.stopId)
+                    stops.append(
+                        VehicleJourneyStop(
+                            id: sid,
+                            stopAreaId: stu.stopId,
+                            name: sid,
+                            arrivalTime: arrEp.map { fmt.string(from: Date(timeIntervalSince1970: TimeInterval($0))) },
+                            departureTime: depEp.map { fmt.string(from: Date(timeIntervalSince1970: TimeInterval($0))) },
+                            baseArrivalTime: arrEp.map { fmt.string(from: Date(timeIntervalSince1970: TimeInterval($0 - arrDelay))) },
+                            baseDepartureTime: depEp.map { fmt.string(from: Date(timeIntervalSince1970: TimeInterval($0 - depDelay))) },
+                            skippedStop: stu.scheduleRelationship == 1 ? true : nil,
+                            deletedStop: nil
+                        )
+                    )
+                }
+
+                guard let fEp = firstEp, let lEp = lastEp, stops.count >= 2,
+                      nowEpoch >= fEp - 120 && nowEpoch <= lEp + 120 else {
+                    continue
+                }
+                out.append(
+                    ServerLiveTrainDTO(
+                        id: "reg_\(city.rawValue)_\(tu.tripId)",
+                        vehicleJourneyId: tu.tripId,
+                        lineCode: code,
+                        transportType: modeStr,
+                        colorHex: matched?.colorHex.replacingOccurrences(of: "#", with: "") ?? "007AFF",
+                        missionCode: nil,
+                        originName: stops.first?.name ?? "",
+                        terminusName: stops.last?.name ?? "",
+                        departureTime: stops.first?.departureTime,
+                        arrivalTime: stops.last?.arrivalTime,
+                        theoreticalArrivalTime: stops.last?.baseArrivalTime,
+                        expiresAtMs: nowMs + 90_000,
+                        stops: stops
+                    )
+                )
+                if out.count >= 160 { break }
+            }
+            return enrichRegionalLiveTrains(out, for: city)
+        }
+
+        return []
     }
 
     private func fetchGTFSRTFeed(cacheKey: String, url urlString: String) async -> GTFSRealtimeParser.FeedMessage? {

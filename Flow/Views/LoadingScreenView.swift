@@ -31,7 +31,13 @@ struct LoadingScreenView: View {
                     .scaleEffect(contentScale)
                     .opacity(contentOpacity)
                 
-                WWDCTextAnimator(text: "Le réseau francilien en temps réel", fontSize: 14, animationType: .reveal, speed: 1.2, delay: 0.4)
+                WWDCTextAnimator(
+                    text: CityManager.shared.activeCity == .paris ? "Le réseau francilien en temps réel" : "Vos réseaux en France en temps réel",
+                    fontSize: 14,
+                    animationType: .reveal,
+                    speed: 1.2,
+                    delay: 0.4
+                )
                     .foregroundColor(.gray)
                     .scaleEffect(contentScale)
                     .opacity(contentOpacity)

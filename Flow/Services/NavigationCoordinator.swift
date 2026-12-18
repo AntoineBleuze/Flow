@@ -10,9 +10,10 @@ struct FocusedLinePreview: Identifiable, Equatable {
     let polylines: [MKPolyline]
     let stops: [MapStation]
     let showDirectionArrows: Bool
+    var cityId: FlowCityId = .paris
 
     static func == (lhs: FocusedLinePreview, rhs: FocusedLinePreview) -> Bool {
-        lhs.id == rhs.id
+        lhs.id == rhs.id && lhs.cityId == rhs.cityId
     }
 }
 

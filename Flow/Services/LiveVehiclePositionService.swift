@@ -446,8 +446,15 @@ nonisolated final class LiveVehiclePositionService: @unchecked Sendable {
     private var serverLiveTrainsEpoch: String? = nil
     private var lastServerLiveTrainsFetchAt: Date = .distantPast
     private var lastServerLiveTrainsPruneAt: Date = .distantPast
+    private var disableNetworkFetchForTesting: Bool = false
     private var isServerLiveTrainsFetchInFlight: Bool = false
     private var baselineRealTimeStopDates: [String: [String: Date]] = [:]
+    private var regionalLiveTrainsByCity: [FlowCityId: [String: ServerLiveTrainDTO]] = [:]
+    private var lastRegionalFetchAtByCity: [FlowCityId: Date] = [:]
+    private var regionalFetchInFlight: Set<FlowCityId> = []
+    private var sncfLiveTrainsById: [String: ServerLiveTrainDTO] = [:]
+    private var lastSNCFFetchAt: Date = .distantPast
+    private var isSNCFFetchInFlight: Bool = false
 
     private let parisCalendar: Calendar = {
         var cal = Calendar(identifier: .gregorian)
@@ -654,23 +661,41 @@ nonisolated final class LiveVehiclePositionService: @unchecked Sendable {
         allowSynchronousColdScan: Bool = true,
         includeEstimatedSchedule: Bool = true
     ) -> [LiveVehicle] {
-        prepareIfNeeded()
+        let activeCity = MapDataService.shared.currentActiveCityCode
+        if activeCity == .paris {
+            prepareIfNeeded()
+        }
 
-        // Level of Detail (LOD) : lorsque la carte est trop dézoomée (> 0.34°), masquer les trains en direct
-        if focusedLine == nil && journey == nil && selectedVehicleId == nil && zoomLatitudeDelta > 0.34 {
+        // Level of Detail (LOD) : lorsque la carte est trop dézoomée (> 0.55°), masquer les trains en direct
+        if focusedLine == nil && journey == nil && selectedVehicleId == nil && zoomLatitudeDelta > 0.55 {
             return []
         }
 
-        if !includeEstimatedSchedule {
-            refreshServerLiveTrainsIfNeeded(at: date)
-            let serverSnapshot: [ServerLiveTrainDTO] = withLock {
-                if date.timeIntervalSince(self.lastServerLiveTrainsPruneAt) >= 1.0 {
-                    self.pruneExpiredServerLiveTrainsLocked(at: date)
-                }
-                return Array(self.serverLiveTrainsById.values)
+        if activeCity != .paris || !includeEstimatedSchedule {
+            if activeCity == .paris {
+                refreshServerLiveTrainsIfNeeded(at: date)
+            } else {
+                refreshRegionalLiveTrainsIfNeeded(for: activeCity, at: date)
             }
+            refreshSNCFLiveTrainsIfNeeded(at: date)
+
+            let combinedSnapshot: [ServerLiveTrainDTO] = withLock {
+                var list: [ServerLiveTrainDTO] = []
+                if activeCity == .paris {
+                    if date.timeIntervalSince(self.lastServerLiveTrainsPruneAt) >= 1.0 {
+                        self.pruneExpiredServerLiveTrainsLocked(at: date)
+                    }
+                    list.append(contentsOf: self.serverLiveTrainsById.values)
+                } else if let regMap = self.regionalLiveTrainsByCity[activeCity] {
+                    list.append(contentsOf: regMap.values)
+                }
+                list.append(contentsOf: self.sncfLiveTrainsById.values)
+                return list
+            }
+
             var liveVehicles = buildVehiclesFromServerLiveTrains(
-                serverSnapshot,
+                combinedSnapshot,
+                cityId: activeCity,
                 at: date,
                 visibleRect: visibleRect,
                 zoomLatitudeDelta: zoomLatitudeDelta,
@@ -681,7 +706,7 @@ nonisolated final class LiveVehiclePositionService: @unchecked Sendable {
                 selectedVehicleId: selectedVehicleId,
                 blobLengthMeters: blobLengthMeters
             )
-            if let focusedLine, focusedLine.type == .bus {
+            if activeCity == .paris, let focusedLine, focusedLine.type == .bus {
                 liveVehicles.append(contentsOf: estimatedBusVehicles(for: focusedLine, at: date))
             }
             return liveVehicles
@@ -1854,6 +1879,7 @@ nonisolated final class LiveVehiclePositionService: @unchecked Sendable {
 
     func applyServerLiveTrainsForTesting(_ trains: [ServerLiveTrainDTO], fetchedAt: Date = Date()) {
         withLock {
+            self.disableNetworkFetchForTesting = true
             self.serverLiveTrainsById = Dictionary(uniqueKeysWithValues: trains.map { ($0.id, $0) })
             self.serverLiveTrainsVersion = 1
             self.serverLiveTrainsEpoch = "test"
@@ -1867,6 +1893,7 @@ nonisolated final class LiveVehiclePositionService: @unchecked Sendable {
 
     func applyServerLiveTrainsResponseForTesting(_ response: ServerLiveTrainsResponse, at date: Date = Date()) {
         withLock {
+            self.disableNetworkFetchForTesting = true
             self.applyServerLiveTrainsResponseLocked(response, at: date)
             self.lastServerLiveTrainsFetchAt = date
         }
@@ -1874,6 +1901,7 @@ nonisolated final class LiveVehiclePositionService: @unchecked Sendable {
 
     func clearServerLiveTrainsForTesting() {
         withLock {
+            self.disableNetworkFetchForTesting = false
             self.serverLiveTrainsById.removeAll()
             self.serverLiveTrainsVersion = 0
             self.serverLiveTrainsEpoch = nil
@@ -1948,6 +1976,18 @@ nonisolated final class LiveVehiclePositionService: @unchecked Sendable {
     }
 
     private func applyServerLiveTrainsResponseLocked(_ response: ServerLiveTrainsResponse, at now: Date) {
+        if let updatedAt = response.updatedAt {
+            let nowMs = UInt64(max(0, now.timeIntervalSince1970 * 1000.0))
+            if nowMs > updatedAt && (nowMs - updatedAt) > 300_000 {
+                self.serverLiveTrainsById.removeAll()
+                self.liveJourneyStopsCache.removeAll()
+                self.baselineRealTimeStopDates.removeAll()
+                self.serverLiveTrainsVersion = 0
+                self.serverLiveTrainsEpoch = nil
+                return
+            }
+        }
+
         let canApplyDelta = (response.mode == "delta")
             && (response.epoch != nil)
             && (response.epoch == self.serverLiveTrainsEpoch)
@@ -2006,16 +2046,20 @@ nonisolated final class LiveVehiclePositionService: @unchecked Sendable {
                 var rt = Double(Self.parseNavitiaHHmmss(st.arrivalTime ?? st.departureTime)
                     ?? Self.parseNavitiaHHmmss(st.baseArrivalTime ?? st.baseDepartureTime)
                     ?? Int32(lastRt))
-                if idx > 0 && rt < lastRt { rt += 86400.0 }
+                if idx > 0 && rt < lastRt {
+                    if lastRt - rt > 6 * 3600 { rt += 86400.0 } else { rt = lastRt }
+                }
                 lastRt = rt
 
                 var b = Double(Self.parseNavitiaHHmmss(st.baseArrivalTime ?? st.baseDepartureTime) ?? Int32(rt))
-                if idx > 0 && b < lastBase { b += 86400.0 }
+                if idx > 0 && b < lastBase {
+                    if lastBase - b > 6 * 3600 { b += 86400.0 } else { b = lastBase }
+                }
                 lastBase = b
             }
             let effectiveLast = max(lastRt, lastBase)
             let liveNow = rawSec + (effectiveLast >= 86400.0 && rawSec < 4 * 3600 ? 86400.0 : 0.0)
-            if liveNow >= effectiveLast + 120.0 {
+            if liveNow >= effectiveLast + 30.0 {
                 expiredIds.append(id)
             }
         }
@@ -2029,6 +2073,7 @@ nonisolated final class LiveVehiclePositionService: @unchecked Sendable {
 
     private func refreshServerLiveTrainsIfNeeded(at date: Date) {
         let syncParams = withLock { () -> (since: UInt64?, epoch: String?)? in
+            if self.disableNetworkFetchForTesting { return nil }
             if self.lastServerLiveTrainsFetchAt != .distantPast && date.timeIntervalSince(self.lastServerLiveTrainsFetchAt) > 300.0 {
                 self.serverLiveTrainsById.removeAll()
                 self.serverLiveTrainsVersion = 0
@@ -2062,8 +2107,146 @@ nonisolated final class LiveVehiclePositionService: @unchecked Sendable {
             }
             let now = Date()
             self.withLock {
+                guard !self.disableNetworkFetchForTesting else { return }
                 self.applyServerLiveTrainsResponseLocked(response, at: now)
                 self.lastServerLiveTrainsFetchAt = now
+            }
+        }
+    }
+
+    func prefetchLiveTrainsIfNeeded(for city: FlowCityId) {
+        let now = Date()
+        if city == .paris {
+            refreshServerLiveTrainsIfNeeded(at: now)
+        } else {
+            refreshRegionalLiveTrainsIfNeeded(for: city, at: now)
+        }
+        refreshSNCFLiveTrainsIfNeeded(at: now)
+    }
+
+    private func refreshRegionalLiveTrainsIfNeeded(for city: FlowCityId, at date: Date, force: Bool = false) {
+        guard city != .paris else { return }
+        let shouldStart = withLock { () -> Bool in
+            if self.disableNetworkFetchForTesting { return false }
+            if self.regionalFetchInFlight.contains(city) { return false }
+            if !force, let last = self.lastRegionalFetchAtByCity[city], date.timeIntervalSince(last) < 25.0 {
+                return false
+            }
+            self.regionalFetchInFlight.insert(city)
+            return true
+        }
+        guard shouldStart else { return }
+
+        Task.detached(priority: .utility) { [weak self] in
+            guard let self else { return }
+            defer {
+                self.withLock {
+                    _ = self.regionalFetchInFlight.remove(city)
+                }
+            }
+            var rawTrains: [ServerLiveTrainDTO] = []
+            if let resp = await FlowServerService.shared.fetchRegionalLiveTrains(city: city),
+               let trains = resp.trains, !trains.isEmpty {
+                rawTrains = trains
+            } else {
+                rawTrains = await RegionalTransitService.shared.fetchDirectLiveTrains(for: city)
+            }
+            let enriched = RegionalTransitService.shared.enrichRegionalLiveTrains(rawTrains, for: city)
+            let now = Date()
+            self.withLock {
+                var map: [String: ServerLiveTrainDTO] = [:]
+                map.reserveCapacity(enriched.count)
+                for t in enriched {
+                    map[t.id] = t
+                    self.liveJourneyStopsCache[t.id] = (stops: t.stops, fetchedAt: now)
+                }
+                self.regionalLiveTrainsByCity[city] = map
+                self.lastRegionalFetchAtByCity[city] = now
+            }
+        }
+    }
+
+    private func refreshSNCFLiveTrainsIfNeeded(at date: Date, force: Bool = false) {
+        let shouldStart = withLock { () -> Bool in
+            if self.disableNetworkFetchForTesting { return false }
+            guard FlowServerService.shared.isEnabled else { return false }
+            if self.isSNCFFetchInFlight { return false }
+            if !force, date.timeIntervalSince(self.lastSNCFFetchAt) < 25.0 {
+                return false
+            }
+            self.isSNCFFetchInFlight = true
+            return true
+        }
+        guard shouldStart else { return }
+
+        Task.detached(priority: .utility) { [weak self] in
+            guard let self else { return }
+            defer {
+                self.withLock {
+                    self.isSNCFFetchInFlight = false
+                }
+            }
+            guard let resp = await FlowServerService.shared.fetchSNCFLiveTrains(),
+                  let rawTrains = resp.trains else {
+                return
+            }
+
+            var resolvedTrains: [ServerLiveTrainDTO] = []
+            resolvedTrains.reserveCapacity(rawTrains.count)
+            for train in rawTrains {
+                var mappedStops: [VehicleJourneyStop] = []
+                mappedStops.reserveCapacity(train.stops.count)
+                for st in train.stops {
+                    if let info = SNCFTrainService.shared.station(forUIC: st.id) {
+                        mappedStops.append(
+                            VehicleJourneyStop(
+                                id: st.id,
+                                stopAreaId: info.uicCode,
+                                name: info.name,
+                                lat: info.lat,
+                                lon: info.lon,
+                                arrivalTime: st.arrivalTime,
+                                departureTime: st.departureTime,
+                                baseArrivalTime: st.baseArrivalTime,
+                                baseDepartureTime: st.baseDepartureTime,
+                                skippedStop: st.skippedStop,
+                                deletedStop: st.deletedStop
+                            )
+                        )
+                    } else if st.lat != nil && st.lon != nil {
+                        mappedStops.append(st)
+                    }
+                }
+                guard mappedStops.count >= 2 else { continue }
+                resolvedTrains.append(
+                    ServerLiveTrainDTO(
+                        id: train.id,
+                        vehicleJourneyId: train.vehicleJourneyId,
+                        lineCode: train.lineCode,
+                        transportType: "train",
+                        colorHex: train.colorHex,
+                        missionCode: train.missionCode,
+                        originName: mappedStops.first?.name ?? train.originName,
+                        terminusName: mappedStops.last?.name ?? train.terminusName,
+                        departureTime: train.departureTime ?? mappedStops.first?.departureTime,
+                        arrivalTime: train.arrivalTime ?? mappedStops.last?.arrivalTime,
+                        theoreticalArrivalTime: train.theoreticalArrivalTime ?? mappedStops.last?.baseArrivalTime,
+                        expiresAtMs: train.expiresAtMs,
+                        stops: mappedStops
+                    )
+                )
+            }
+
+            let now = Date()
+            self.withLock {
+                var map: [String: ServerLiveTrainDTO] = [:]
+                map.reserveCapacity(resolvedTrains.count)
+                for t in resolvedTrains {
+                    map[t.id] = t
+                    self.liveJourneyStopsCache[t.id] = (stops: t.stops, fetchedAt: now)
+                }
+                self.sncfLiveTrainsById = map
+                self.lastSNCFFetchAt = now
             }
         }
     }
@@ -2073,7 +2256,8 @@ nonisolated final class LiveVehiclePositionService: @unchecked Sendable {
         case "metro": return .metro
         case "rer": return .rer
         case "tram": return .tram
-        case "transilien", "train": return .transilien
+        case "transilien": return .transilien
+        case "train", "tgv", "ter", "ouigo", "ic", "intercites", "intercités", "lyria": return .train
         case "cable": return .cable
         default: return .transilien
         }
@@ -2081,6 +2265,7 @@ nonisolated final class LiveVehiclePositionService: @unchecked Sendable {
 
     private func buildVehiclesFromServerLiveTrains(
         _ trains: [ServerLiveTrainDTO],
+        cityId: FlowCityId = .paris,
         at date: Date,
         visibleRect: MKMapRect,
         zoomLatitudeDelta: CLLocationDegrees,
@@ -2126,7 +2311,7 @@ nonisolated final class LiveVehiclePositionService: @unchecked Sendable {
             let tType = Self.transportTypeFromServer(train.transportType)
             let normCode = Self.normalizeLineCode(train.lineCode, type: tType)
             let normUpper = normCode.uppercased()
-            if tType == .metro && Self.excludedFutureMetroCodes.contains(normUpper) {
+            if cityId == .paris && tType == .metro && Self.excludedFutureMetroCodes.contains(normUpper) {
                 continue
             }
 
@@ -2145,11 +2330,13 @@ nonisolated final class LiveVehiclePositionService: @unchecked Sendable {
                     continue
                 }
                 if !isSelectedTrip {
-                    if zoomBucket >= 3 {
+                    if zoomLatitudeDelta > 0.55 {
                         continue
+                    } else if zoomBucket >= 3 {
+                        guard tType == .train else { continue }
                     } else if zoomBucket == 2 {
-                        guard tType == .rer || tType == .transilien else { continue }
-                    } else if zoomBucket == 1 {
+                        guard tType == .rer || tType == .transilien || tType == .train else { continue }
+                    } else if zoomBucket == 1 && cityId == .paris {
                         guard tType != .tram else { continue }
                     }
                 }
@@ -2181,7 +2368,9 @@ nonisolated final class LiveVehiclePositionService: @unchecked Sendable {
                 var d = Double(Self.parseNavitiaHHmmss(st.departureTime ?? st.arrivalTime)
                     ?? Self.parseNavitiaHHmmss(st.baseDepartureTime ?? st.baseArrivalTime)
                     ?? Int32(a))
-                if sIdx > 0 && a < lastT { a += 86400.0 }
+                if sIdx > 0 && a < lastT {
+                    if lastT - a > 6 * 3600 { a += 86400.0 } else { a = lastT }
+                }
                 if d < a { d = a }
                 lastT = d
                 arrSecs.append(a)
@@ -2190,7 +2379,7 @@ nonisolated final class LiveVehiclePositionService: @unchecked Sendable {
 
             let maxT = depSecs.last ?? 0.0
             let liveNow = rawSec + (maxT >= 86400.0 && rawSec < 4 * 3600 ? 86400.0 : 0.0)
-            guard liveNow >= (arrSecs.first ?? 0.0) - 90.0 && liveNow <= maxT + 120.0 else {
+            guard liveNow >= (arrSecs.first ?? 0.0) - 30.0 && liveNow <= maxT + 30.0 else {
                 continue
             }
 
@@ -2225,6 +2414,56 @@ nonisolated final class LiveVehiclePositionService: @unchecked Sendable {
                     }
                 }
                 return nil
+            }
+
+            let servedCoords = served.map(coordFor)
+            let maxAvgKmh: Double = (tType == .metro) ? 80.0 : (tType == .tram ? 65.0 : (tType == .train ? 350.0 : 160.0))
+            var isGeographicallyCoherent = true
+            for i in 0..<(served.count - 1) {
+                guard let cA = servedCoords[i], let cB = servedCoords[i + 1] else { continue }
+                let segDist = CachedSegmentGeometry.distanceMeters(from: cA, to: cB)
+                let segDt = arrSecs[i + 1] - depSecs[i]
+                if segDist > 80.0 && segDt <= 0.0 {
+                    isGeographicallyCoherent = false
+                    break
+                }
+                let avgSpeedKmh = (segDist / max(1.0, segDt)) * 3.6
+                if avgSpeedKmh > maxAvgKmh {
+                    isGeographicallyCoherent = false
+                    break
+                }
+                if (tType == .metro && segDist > 3500.0) || (tType == .tram && segDist > 2500.0) {
+                    isGeographicallyCoherent = false
+                    break
+                }
+            }
+            if isGeographicallyCoherent && served.count >= 3 {
+                for i in 1..<(served.count - 1) {
+                    guard let cPrev = servedCoords[i - 1],
+                          let cMid = servedCoords[i],
+                          let cNext = servedCoords[i + 1] else { continue }
+                    let d1 = CachedSegmentGeometry.distanceMeters(from: cPrev, to: cMid)
+                    let d2 = CachedSegmentGeometry.distanceMeters(from: cMid, to: cNext)
+                    if d1 > 400.0 && d2 > 400.0 {
+                        let cosLat = cos(cMid.latitude * .pi / 180.0)
+                        let v1x = (cMid.longitude - cPrev.longitude) * cosLat
+                        let v1y = cMid.latitude - cPrev.latitude
+                        let v2x = (cNext.longitude - cMid.longitude) * cosLat
+                        let v2y = cNext.latitude - cMid.latitude
+                        let len1 = hypot(v1x, v1y)
+                        let len2 = hypot(v2x, v2y)
+                        if len1 > 0.0 && len2 > 0.0 {
+                            let dot = (v1x * v2x + v1y * v2y) / (len1 * len2)
+                            if dot < -0.5 {
+                                isGeographicallyCoherent = false
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            guard isGeographicallyCoherent else {
+                continue
             }
 
             let depIdx: Int
@@ -2273,8 +2512,21 @@ nonisolated final class LiveVehiclePositionService: @unchecked Sendable {
 
             let depName = served[depIdx].name
             let arrName = served[arrIdx].name
-            let mapLookupKey = Self.mapLineLookupKey(type: tType, codeUpper: normUpper)
+            let maxSegDur: Double = (tType == .metro) ? 420.0 : (tType == .tram ? 480.0 : (tType == .train ? 14400.0 : 3600.0))
+            if dur > maxSegDur {
+                continue
+            }
+            if atPlatformIdx == nil && arrSecs[arrIdx] <= depSecs[depIdx] && depName != arrName {
+                continue
+            }
+
+            let mapLookupKey = (tType == .train)
+                ? Self.mapLineLookupKey(type: .train, codeUpper: "TER/TGV")
+                : Self.mapLineLookupKey(type: tType, codeUpper: normUpper)
             let directM = CachedSegmentGeometry.distanceMeters(from: c0, to: c1)
+            if (tType == .metro && directM > 4500.0) || (tType == .tram && directM > 3500.0) {
+                continue
+            }
             let liveSegKey = "live_\(normUpper)_\(Self.normalizeStopName(depName))_\(Self.normalizeStopName(arrName))"
             let geo: CachedSegmentGeometry = withLock {
                 if let g = self.segmentGeometryCache[liveSegKey] {
@@ -2309,13 +2561,21 @@ nonisolated final class LiveVehiclePositionService: @unchecked Sendable {
             let headSample = geo.sample(atDistanceMeters: headDist)
             let effectiveLen = min(geo.totalMeters * 0.85, blobLengthMeters)
             let curveCoords = geo.sliceCentered(atDistanceMeters: headDist, halfLengthMeters: effectiveLen * 0.5)
-            let colorHex = resolveLineColor(normCode, type: tType).toHex() ?? train.colorHex
-            let resolvedMission = train.missionCode ?? MissionCodeCatalog.missionCode(
+            let colorHex: String = {
+                if tType == .train || CityCharter.isNationalRailBrand(normCode) {
+                    return CityCharter.resolveColors(name: normCode, type: .train, city: cityId).bgHex
+                }
+                if cityId != .paris {
+                    return CityCharter.resolveColors(name: normCode, type: tType, city: cityId).bgHex
+                }
+                return resolveLineColor(normCode, type: tType, cityId: cityId).toHex() ?? train.colorHex
+            }()
+            let resolvedMission = train.missionCode ?? (cityId == .paris ? MissionCodeCatalog.missionCode(
                 forLine: normUpper,
                 type: tType,
                 originName: train.originName,
                 terminusName: train.terminusName
-            )
+            ) : nil)
             let comp = Self.defaultComposition(for: tType, lineCode: normUpper, at: date, calendar: parisCalendar)
 
             vehicles.append(
@@ -2343,7 +2603,8 @@ nonisolated final class LiveVehiclePositionService: @unchecked Sendable {
                     dataSource: .siriRealTimeCalibrated,
                     missionCode: resolvedMission,
                     rollingStockSummary: RollingStockCatalog.summary(forLineCode: normCode, type: tType),
-                    vehicleJourneyId: train.vehicleJourneyId
+                    vehicleJourneyId: train.vehicleJourneyId,
+                    cityId: cityId
                 )
             )
         }
@@ -3083,6 +3344,32 @@ nonisolated final class LiveVehiclePositionService: @unchecked Sendable {
     ) async -> LiveVehicle {
         guard vehicle.transportType != .bus else {
             return vehicle
+        }
+
+        if vehicle.cityId != .paris || vehicle.transportType == .train {
+            if forceRefresh {
+                if vehicle.transportType == .train {
+                    refreshSNCFLiveTrainsIfNeeded(at: Date(), force: true)
+                } else {
+                    refreshRegionalLiveTrainsIfNeeded(for: vehicle.cityId, at: Date(), force: true)
+                }
+                try? await Task.sleep(for: .milliseconds(350))
+            }
+            let refreshedDTO: ServerLiveTrainDTO? = withLock {
+                if vehicle.transportType == .train {
+                    return self.sncfLiveTrainsById[vehicle.id]
+                }
+                return self.regionalLiveTrainsByCity[vehicle.cityId]?[vehicle.id]
+            }
+            var updated = vehicle
+            if let dto = refreshedDTO {
+                let active = dto.stops.filter { $0.skippedStop != true && $0.deletedStop != true }
+                if let first = active.first?.name, !first.isEmpty { updated.originName = first }
+                if let last = active.last?.name, !last.isEmpty { updated.terminusName = last }
+                if let mission = dto.missionCode, !mission.isEmpty { updated.missionCode = mission }
+            }
+            updated.dataSource = .siriRealTimeCalibrated
+            return updated
         }
 
         if let vjId = vehicle.vehicleJourneyId, !vjId.isEmpty {

@@ -67,7 +67,10 @@ final class StationPlatformService {
             return cached
         }
 
-        let fetched = await fetchFromOverpass(lat: station.lat, lon: station.lon, uic: station.uicCode)
+        var fetched = await fetchFromOverpass(lat: station.lat, lon: station.lon, uic: station.uicCode)
+        if fetched.isEmpty {
+            fetched = await fetchFromSNCFListeDesQuais(lat: station.lat, lon: station.lon, uic: station.uicCode)
+        }
         if !fetched.isEmpty {
             lock.lock()
             runtimeCacheByUIC[station.uicCode] = fetched
@@ -166,6 +169,40 @@ final class StationPlatformService {
         return []
     }
 
+    private func fetchFromSNCFListeDesQuais(lat: Double, lon: Double, uic: String) async -> [StationPlatformGeometry] {
+        let query = "https://ressources.data.sncf.com/api/explore/v2.1/catalog/datasets/liste-des-quais/records?where=within_distance(geo_point_2d,geom'POINT(\(lon)%20\(lat))',700m)&limit=40"
+        guard let url = URL(string: query) else { return [] }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 10.0
+        req.setValue("FlowApp/1.0 (iOS)", forHTTPHeaderField: "User-Agent")
+
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else { return [] }
+            let decoded = try JSONDecoder().decode(SNCFQuaisResponse.self, from: data)
+            return decoded.results.enumerated().compactMap { idx, q in
+                guard let center = q.geoPoint2d,
+                      let coords = q.geoShape?.geometry?.firstLineString,
+                      coords.count >= 2 else { return nil }
+                let rawLabel = (q.libelle ?? q.codeVoie ?? "Quai SNCF").trimmingCharacters(in: .whitespacesAndNewlines)
+                let cleaned = rawLabel.replacingOccurrences(of: "Quai ", with: "", options: .caseInsensitive)
+                    .replacingOccurrences(of: "Voie ", with: "", options: .caseInsensitive)
+                let refs = Self.parseRefs(cleaned)
+                return StationPlatformGeometry(
+                    id: "sncf_quai_\(uic)_\(idx)",
+                    label: rawLabel,
+                    refs: refs,
+                    level: nil,
+                    isPolygon: false,
+                    center: CityCenterDTO(lat: center.lat, lon: center.lon),
+                    coordinates: coords
+                )
+            }
+        } catch {
+            return []
+        }
+    }
+
     nonisolated private static func convertOverpassElements(_ elements: [OverpassElement]) -> [StationPlatformGeometry] {
         var result: [StationPlatformGeometry] = []
         for elem in elements {
@@ -220,4 +257,58 @@ nonisolated private struct OverpassElement: Decodable, Sendable {
 nonisolated private struct OverpassPoint: Decodable, Sendable {
     let lat: Double
     let lon: Double
+}
+
+nonisolated private struct SNCFQuaisResponse: Decodable, Sendable {
+    let results: [SNCFQuaiRecord]
+}
+
+nonisolated private struct SNCFQuaiRecord: Decodable, Sendable {
+    let libelle: String?
+    let codeVoie: String?
+    let geoPoint2d: OverpassPoint?
+    let geoShape: SNCFQuaiShape?
+
+    enum CodingKeys: String, CodingKey {
+        case libelle
+        case codeVoie = "code_voie"
+        case geoPoint2d = "geo_point_2d"
+        case geoShape = "geo_shape"
+    }
+}
+
+nonisolated private struct SNCFQuaiShape: Decodable, Sendable {
+    let geometry: SNCFQuaiGeometry?
+}
+
+nonisolated private struct SNCFQuaiGeometry: Decodable, Sendable {
+    let type: String?
+    let coordinates: SNCFQuaiCoords?
+
+    var firstLineString: [[Double]]? {
+        coordinates?.firstLineString
+    }
+}
+
+nonisolated private enum SNCFQuaiCoords: Decodable, Sendable {
+    case line([[Double]])
+    case multi([[[Double]]])
+
+    var firstLineString: [[Double]]? {
+        switch self {
+        case .line(let pts): return pts
+        case .multi(let lines): return lines.first
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if let line = try? container.decode([[Double]].self) {
+            self = .line(line)
+        } else if let multi = try? container.decode([[[Double]]].self) {
+            self = .multi(multi)
+        } else {
+            self = .line([])
+        }
+    }
 }

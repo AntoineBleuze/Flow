@@ -340,6 +340,16 @@
         </div>
       </section>
 
+      <section class="card" id="prim-quotas-card" hidden>
+        <h2>Quotas PRIM en temps réel</h2>
+        <div class="grid" id="prim-quotas-grid"></div>
+      </section>
+
+      <section class="card" id="referentials-card" hidden>
+        <h2>État des référentiels IDFM</h2>
+        <div class="grid" id="referentials-grid"></div>
+      </section>
+
       <section class="card">
         <h2>Configuration des intervalles &amp; Quotas IDFM</h2>
         <form id="config-form">
@@ -557,6 +567,122 @@
 
       document.getElementById('logs-box').textContent = (data.logs || []).slice(-80).join('\n');
       renderPasskeys(data.passkeys || []);
+      renderPrimQuotas(data.quotas || (data.stats && data.stats.quotas) || null);
+      renderReferentials(data.referentials || (data.stats && data.stats.referentials) || null);
+    }
+
+    function renderPrimQuotas(quotas) {
+      const card = document.getElementById('prim-quotas-card');
+      const grid = document.getElementById('prim-quotas-grid');
+      grid.textContent = '';
+      if (!quotas || typeof quotas !== 'object') {
+        card.hidden = true;
+        return;
+      }
+
+      const defs = [
+        { keys: ['siriGlobal', 'siri_global'], label: 'SIRI Global' },
+        { keys: ['siriUnitary', 'siri_unitary'], label: 'SIRI Unitaire' },
+        { keys: ['infoTraficV2', 'info_trafic_v2'], label: 'Info Trafic v2' },
+        { keys: ['navitiaGeneric', 'navitia_generic'], label: 'Navitia Générique' },
+        { keys: ['siriLine', 'siri_line'], label: 'SIRI Line' },
+        { keys: ['iboo', 'Iboo'], label: 'IBOO' },
+        { keys: ['icar', 'Icar'], label: 'ICAR' },
+        { keys: ['ilico', 'Ilico'], label: 'ILICO' },
+      ];
+
+      let rendered = 0;
+      defs.forEach(({ keys, label }) => {
+        const entry = keys.map((k) => quotas[k]).find((v) => v !== undefined && v !== null);
+        if (entry === undefined) return;
+        rendered++;
+
+        const stat = document.createElement('div');
+        stat.className = 'stat';
+
+        const lbl = document.createElement('div');
+        lbl.className = 'stat-label';
+        lbl.textContent = label;
+        stat.appendChild(lbl);
+
+        const val = document.createElement('div');
+        val.className = 'stat-value';
+        val.style.fontSize = '1.05rem';
+
+        if (typeof entry === 'number') {
+          val.textContent = entry.toLocaleString('fr-FR');
+          stat.appendChild(val);
+        } else if (typeof entry === 'object') {
+          const used = entry.used ?? entry.count ?? entry.consumed ?? 0;
+          const limit = entry.local_limit ?? entry.daily_limit ?? entry.limit ?? null;
+          val.textContent = limit != null
+            ? `${Number(used).toLocaleString('fr-FR')} / ${Number(limit).toLocaleString('fr-FR')}`
+            : Number(used).toLocaleString('fr-FR');
+          stat.appendChild(val);
+
+          if (limit && Number(limit) > 0) {
+            const pct = Math.min(100, Math.round((Number(used) / Number(limit)) * 1000) / 10);
+            const wrap = document.createElement('div');
+            wrap.className = 'quota-bar-wrap';
+            const bar = document.createElement('div');
+            bar.className = 'quota-bar' + (entry.circuit_open || pct > 95 ? ' err' : pct > 85 ? ' warn' : '');
+            bar.style.width = pct + '%';
+            wrap.appendChild(bar);
+            stat.appendChild(wrap);
+          }
+
+          if (entry.circuit_open) {
+            const hint = document.createElement('div');
+            hint.className = 'hint';
+            hint.style.color = 'var(--err)';
+            hint.textContent = 'Circuit ouvert (429/backoff)';
+            stat.appendChild(hint);
+          }
+        } else {
+          val.textContent = String(entry);
+          stat.appendChild(val);
+        }
+
+        grid.appendChild(stat);
+      });
+
+      card.hidden = rendered === 0;
+    }
+
+    function renderReferentials(refs) {
+      const card = document.getElementById('referentials-card');
+      const grid = document.getElementById('referentials-grid');
+      grid.textContent = '';
+      if (!refs || typeof refs !== 'object' || Object.keys(refs).length === 0) {
+        card.hidden = true;
+        return;
+      }
+
+      Object.entries(refs).forEach(([key, value]) => {
+        const stat = document.createElement('div');
+        stat.className = 'stat';
+
+        const lbl = document.createElement('div');
+        lbl.className = 'stat-label';
+        lbl.textContent = key;
+        stat.appendChild(lbl);
+
+        const val = document.createElement('div');
+        val.className = 'stat-value';
+        val.style.fontSize = '1rem';
+        if (value && typeof value === 'object') {
+          const summary = Object.entries(value)
+            .map(([k, v]) => `${k}: ${v}`)
+            .join(' · ');
+          val.textContent = summary || '—';
+        } else {
+          val.textContent = value === null || value === undefined ? '—' : String(value);
+        }
+        stat.appendChild(val);
+        grid.appendChild(stat);
+      });
+
+      card.hidden = false;
     }
 
     function renderPasskeys(keys) {
@@ -762,7 +888,12 @@
       }
     });
 
-    logoutBtn.addEventListener('click', () => {
+    logoutBtn.addEventListener('click', async () => {
+      if (adminKey) {
+        try {
+          await apiFetch('/api/admin/logout', { method: 'POST' });
+        } catch (_) {}
+      }
       adminKey = '';
       sessionStorage.removeItem(STORAGE_KEY);
       dashboardSection.hidden = true;

@@ -4,6 +4,23 @@ use chrono_tz::Europe::Paris;
 use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::sync::OnceLock;
+
+fn station_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:station|gare|arrêt)\s+([A-ZÀ-Ýa-zà-ÿ0-9\s\-']+?)\s+(?:n'est pas desservi|est fermé|sera fermé)",
+        )
+        .ok()
+    })
+    .as_ref()
+}
+
+fn html_tag_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"<[^>]+>").ok()).as_ref()
+}
 
 struct LineImpact {
     impacted_stops_by_name: HashMap<String, String>,
@@ -33,10 +50,7 @@ pub fn enrich_itinerary(
             .to_string(),
     };
 
-    let station_regex = Regex::new(
-        r"(?i)(?:station|gare|arrêt)\s+([A-ZÀ-Ýa-zà-ÿ0-9\s\-']+?)\s+(?:n'est pas desservi|est fermé|sera fermé)",
-    )
-    .ok();
+    let station_regex = station_regex();
 
     let mut line_impacts: HashMap<String, LineImpact> = HashMap::new();
 
@@ -103,9 +117,8 @@ pub fn enrich_itinerary(
             continue;
         }
 
-        let html_re = Regex::new(r"<[^>]+>").ok();
+        let html_re = html_tag_regex();
         let clean_msg = html_re
-            .as_ref()
             .map(|re| re.replace_all(main_msg, "").trim().to_string())
             .unwrap_or_else(|| main_msg.trim().to_string());
 

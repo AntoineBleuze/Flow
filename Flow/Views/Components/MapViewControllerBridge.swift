@@ -26,11 +26,8 @@ class SharedMapView {
             forAnnotationViewWithReuseIdentifier:
                 MKMapViewDefaultClusterAnnotationViewReuseIdentifier)
 
-        // Set initial region
-        let defaultRegion = MKCoordinateRegion(
-            center: CLLocationCoordinate2D(latitude: 48.8566, longitude: 2.3522),
-            span: MKCoordinateSpan(latitudeDelta: 0.08, longitudeDelta: 0.08)
-        )
+        // Set initial region matching selected city
+        let defaultRegion = UserPreferencesManager.shared.selectedCityId.defaultRegion
         mapView.setRegion(defaultRegion, animated: false)
 
         // Hide clutter POIs (restaurants, cafés, shops…) but keep landmarks & cultural spots
@@ -679,7 +676,7 @@ struct MapViewControllerBridge: UIViewRepresentable {
             }
         }
 
-        // Synchroniser la couche de blobs temps réel avec les filtres, favoris et véhicule sélectionné
+        // Synchroniser la couche de blobs temps réel (IDFM à Paris, métro/tram régionaux + TER/TGV partout)
         if useMainMap {
             LiveVehiclePositionService.shared.syncTrafficStatuses(from: trafficService.lines)
             if let liveOverlay = context.coordinator.liveVehicleOverlayView {
@@ -689,6 +686,12 @@ struct MapViewControllerBridge: UIViewRepresentable {
                 liveOverlay.activeJourney = journey
                 liveOverlay.selectedVehicleId = navCoordinator.selectedLiveVehicle?.id
                 liveOverlay.isLiveEnabled = preferences.showLiveVehiclesOnMap
+            }
+            if let selectedLive = navCoordinator.selectedLiveVehicle,
+               selectedLive.cityId != data.activeCityLoaded && selectedLive.transportType != .train {
+                DispatchQueue.main.async {
+                    navCoordinator.clearLiveVehicle()
+                }
             }
             context.coordinator.syncSelectedVehicleHighlight(
                 navCoordinator.selectedLiveVehicle,
@@ -801,7 +804,9 @@ struct MapViewControllerBridge: UIViewRepresentable {
                 let status = TrafficService.shared.lines.first(where: {
                     $0.lineId.lowercased() == cleanLineName.lowercased()
                 })?.status ?? .normal
-                let isDashedLine = ["15", "16", "17", "18"].contains(cleanLineName)
+                let sectionType = display.transportType
+                let isDashedLine = (MapDataService.shared.currentActiveCityCode == .paris && sectionType == .metro)
+                    && ["15", "16", "17", "18"].contains(cleanLineName)
 
                 if !isDashedLine {
                     let casingPolyline = ColoredPolyline(
@@ -950,7 +955,8 @@ struct MapViewControllerBridge: UIViewRepresentable {
 
     private func drawFocusedLinePreview(_ preview: FocusedLinePreview, on mapView: MKMapView) {
         let lineColor = UIColor(preview.color)
-        let isDashedLine = ["15", "16", "17", "18"].contains(preview.lineName)
+        let isDashedLine = (preview.cityId == .paris && preview.type == .metro)
+            && ["15", "16", "17", "18"].contains(preview.lineName)
 
         var casings: [ColoredPolyline] = []
         var fills: [ColoredPolyline] = []
@@ -1195,6 +1201,9 @@ struct MapViewControllerBridge: UIViewRepresentable {
     }
 
     private func isLineEnabledOrFavorite(_ lineName: String, type: TransportType) -> Bool {
+        if MapDataService.shared.activeCityLoaded == .toulon && type == .bus {
+            return true
+        }
         if MapDataService.shared.isLineTypeEnabled(type) {
             return true
         }
@@ -1247,9 +1256,10 @@ struct MapViewControllerBridge: UIViewRepresentable {
             isLineEnabledOrFavorite(line.name, type: line.type)
         }.sorted { $0.type.priority < $1.type.priority }
 
+        let isParis = (data.activeCityLoaded == .paris)
         var expectedOverlayCount = 0
         for line in filteredLines {
-            let isDashedLine = line.isDashed || ["15", "16", "17", "18"].contains(line.name)
+            let isDashedLine = line.isDashed || (isParis && line.type == .metro && ["15", "16", "17", "18"].contains(line.name))
             expectedOverlayCount += line.polylines.count * (isDashedLine ? 1 : 2)
         }
         let currentOverlaysCount = mapView.overlays.compactMap { $0 as? ColoredPolyline }.count
@@ -1263,7 +1273,7 @@ struct MapViewControllerBridge: UIViewRepresentable {
             var casingOverlays: [ColoredPolyline] = []
             var fillOverlays: [ColoredPolyline] = []
             for line in filteredLines {
-                let isDashedLine = line.isDashed || ["15", "16", "17", "18"].contains(line.name)
+                let isDashedLine = line.isDashed || (isParis && line.type == .metro && ["15", "16", "17", "18"].contains(line.name))
                 let lineColor = UIColor(line.color)
                 let status = TrafficService.shared.lines.first(where: {
                     $0.lineId == line.name && $0.type == line.type
@@ -1464,6 +1474,7 @@ struct MapViewControllerBridge: UIViewRepresentable {
         var lastPlatformKey: String = ""
         var installedPlatformOverlays: [MKOverlay] = []
         var installedPlatformAnnotations: [StationPlatformBadgeAnnotation] = []
+        var viewportCityTask: Task<Void, Never>?
 
         init(_ parent: MapViewControllerBridge) {
             self.parent = parent
@@ -1648,7 +1659,8 @@ struct MapViewControllerBridge: UIViewRepresentable {
                 renderer.lineCap = .round
                 renderer.alpha = 1.0
 
-                if coloredPolyline.type == .bus {
+                let isParisActive = (MapDataService.shared.currentActiveCityCode == .paris)
+                if coloredPolyline.type == .bus && isParisActive {
                     if coloredPolyline.isCasing {
                         renderer.strokeColor = UIColor.black.withAlphaComponent(0.12)
                         renderer.lineWidth = 2.4
@@ -1663,7 +1675,7 @@ struct MapViewControllerBridge: UIViewRepresentable {
                 } else {
                     let widths = Self.railLineWidths(for: mapView.region.span.latitudeDelta)
                     renderer.strokeColor = coloredPolyline.color
-                    if coloredPolyline.isDashed || ["15", "16", "17", "18"].contains(coloredPolyline.lineName) {
+                    if coloredPolyline.isDashed || (isParisActive && coloredPolyline.type == .metro && ["15", "16", "17", "18"].contains(coloredPolyline.lineName)) {
                         renderer.lineDashPattern = [8, 6] as [NSNumber]
                         renderer.lineWidth = widths.dashed
                     } else {
@@ -1776,13 +1788,15 @@ struct MapViewControllerBridge: UIViewRepresentable {
 
         private func updateRailOverlayWidths(on mapView: MKMapView) {
             let widths = Self.railLineWidths(for: mapView.region.span.latitudeDelta)
+            let isParisActive = (MapDataService.shared.currentActiveCityCode == .paris)
             for overlay in mapView.overlays {
-                guard let colored = overlay as? ColoredPolyline, colored.type != .bus,
+                guard let colored = overlay as? ColoredPolyline,
+                      (!isParisActive || colored.type != .bus),
                       let renderer = mapView.renderer(for: overlay) as? MKPolylineRenderer else { continue }
                 let targetWidth: CGFloat
                 if colored.isCasing {
                     targetWidth = widths.casing
-                } else if colored.isDashed || ["15", "16", "17", "18"].contains(colored.lineName) {
+                } else if colored.isDashed || (isParisActive && colored.type == .metro && ["15", "16", "17", "18"].contains(colored.lineName)) {
                     targetWidth = widths.dashed
                 } else {
                     targetWidth = widths.fill
@@ -1803,6 +1817,16 @@ struct MapViewControllerBridge: UIViewRepresentable {
                 if (wasRotated != isNowRotated) || (isNowRotated && abs(heading - currentHeading) > 0.5) {
                     DispatchQueue.main.async {
                         NavigationCoordinator.shared.mapHeading = heading
+                    }
+                }
+
+                if parent.showAnnotations {
+                    let region = mapView.region
+                    viewportCityTask?.cancel()
+                    viewportCityTask = Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(220))
+                        guard !Task.isCancelled else { return }
+                        CityManager.shared.handleMapViewportChange(center: region.center, span: region.span)
                     }
                 }
             }
@@ -1847,11 +1871,15 @@ struct MapViewControllerBridge: UIViewRepresentable {
             favoriteStationIds: Set<String>
         ) -> [StationLine] {
             let isFav = favoriteStationIds.contains(station.id)
+            let includeRegionalStructuringBus = (station.cityId != .paris)
+            let isBusPrimaryCity = (station.cityId == .toulon)
             var seenIds = Set<String>()
             return station.lines.filter { line in
-                guard line.type != .bus else { return false }
+                if line.type == .bus && !includeRegionalStructuringBus {
+                    return false
+                }
                 guard seenIds.insert(line.id).inserted else { return false }
-                if isFav { return true }
+                if isFav || (isBusPrimaryCity && line.type == .bus) { return true }
                 switch line.type {
                 case .metro: return activeCategories.contains("Métro")
                 case .rer, .transilien, .train: return activeCategories.contains("RER / Train")
@@ -2366,6 +2394,7 @@ struct MapViewControllerBridge: UIViewRepresentable {
         func updateBusOverlays(in region: MKCoordinateRegion, for mapView: MKMapView) {
             let shouldShowBusPolylines = parent.useMainMap
                 && parent.showAnnotations
+                && parent.data.activeCityLoaded == .paris
                 && parent.journey == nil
                 && parent.focusedLinePreview == nil
                 && parent.preferences.showBusPolylinesOnMap
@@ -2445,6 +2474,7 @@ struct MapViewControllerBridge: UIViewRepresentable {
 
                 let stillValid = self.parent.useMainMap
                     && self.parent.showAnnotations
+                    && self.parent.data.activeCityLoaded == .paris
                     && self.parent.journey == nil
                     && self.parent.focusedLinePreview == nil
                     && UserPreferencesManager.shared.showBusPolylinesOnMap
@@ -2809,7 +2839,9 @@ nonisolated class StationAnnotation: NSObject, MKAnnotation {
             mainType: station.mainType,
             lines: prioritizedLines,
             city: station.city,
-            prioritizedLine: focusedLine
+            prioritizedLine: focusedLine,
+            uicCode: station.uicCode,
+            cityId: station.cityId
         )
     }
 }
@@ -2895,7 +2927,7 @@ class StationSwiftUIAnnotationView: MKAnnotationView {
 
         let activeCategoriesHash = MapDataService.shared.activeCategories.hashValue
         let colorsRev = MapDataService.shared.colorsRevision
-        let renderKey = "\(stationAnnotation.annotationId)|z\(stationAnnotation.zoomLevel.rawValue)|s\(stationAnnotation.isSelected ? 1 : 0)|n\(stationAnnotation.showStationName ? 1 : 0)|u\(stationAnnotation.isUnifiedHub ? 1 : 0)|m\(stationAnnotation.isMajorHub ? 1 : 0)|f\(stationAnnotation.isFocusedLineStop ? 1 : 0)|c\(activeCategoriesHash)|col\(colorsRev)"
+        let renderKey = "\(stationAnnotation.annotationId)|city_\(station.cityId.rawValue)|z\(stationAnnotation.zoomLevel.rawValue)|s\(stationAnnotation.isSelected ? 1 : 0)|n\(stationAnnotation.showStationName ? 1 : 0)|u\(stationAnnotation.isUnifiedHub ? 1 : 0)|m\(stationAnnotation.isMajorHub ? 1 : 0)|f\(stationAnnotation.isFocusedLineStop ? 1 : 0)|c\(activeCategoriesHash)|col\(colorsRev)"
         if lastRenderedKey == renderKey, hostingController != nil {
             return
         }
@@ -2981,7 +3013,7 @@ class StationSwiftUIAnnotationView: MKAnnotationView {
             hc.view.layoutIfNeeded()
         }
         #endif
-        let hasPriorityMode = station.lines.contains { line in
+        let hasPriorityMode = station.cityId != .paris || station.lines.contains { line in
             line.type == .metro || line.type == .rer || line.type == .tram || line.type == .transilien
         } || station.mainType == .metro || station.mainType == .rer || station.mainType == .tram || station.mainType == .transilien
 

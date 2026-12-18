@@ -1523,4 +1523,187 @@ struct LiveVehicleAndMapTests {
 
         service.clearServerLiveTrainsForTesting()
     }
+
+    @Test("Filtrage des trains fantômes serveur (saut > 7 min, distance > 4.5 km, jitter horaire sans +24h, payload > 5 min)")
+    @MainActor
+    func ghostTrainsAreFilteredClientSide() async throws {
+        let service = LiveVehiclePositionService.shared
+        service.clearServerLiveTrainsForTesting()
+
+        var parisCal = Calendar(identifier: .gregorian)
+        parisCal.timeZone = TimeZone(identifier: "Europe/Paris") ?? .current
+        let noon = parisCal.date(bySettingHour: 12, minute: 0, second: 0, of: Date()) ?? Date()
+        let noonMs = UInt64(noon.timeIntervalSince1970 * 1000.0)
+
+        let topLeft = MKMapPoint(CLLocationCoordinate2D(latitude: 48.95, longitude: 2.20))
+        let bottomRight = MKMapPoint(CLLocationCoordinate2D(latitude: 48.75, longitude: 2.50))
+        let rect = MKMapRect(
+            x: min(topLeft.x, bottomRight.x),
+            y: min(topLeft.y, bottomRight.y),
+            width: abs(bottomRight.x - topLeft.x),
+            height: abs(bottomRight.y - topLeft.y)
+        )
+
+        // 1) Métro fantôme avec saut de 20 min et > 4.5 km entre 2 arrêts -> filtré
+        let ghostMetro = ServerLiveTrainDTO(
+            id: "live_ghost_metro",
+            vehicleJourneyId: "vj_ghost_metro",
+            lineCode: "12",
+            transportType: "metro",
+            colorHex: "007852",
+            missionCode: nil,
+            originName: "Front Populaire",
+            terminusName: "Corentin-Celton",
+            expiresAtMs: noonMs + 1_800_000,
+            stops: [
+                VehicleJourneyStop(id: "g1", stopAreaId: nil, name: "Front Populaire", lat: 48.9069, lon: 2.3658, arrivalTime: "115500", departureTime: "115500", baseArrivalTime: "115500", baseDepartureTime: "115500", skippedStop: false),
+                VehicleJourneyStop(id: "g2", stopAreaId: nil, name: "Corentin-Celton", lat: 48.8266, lon: 2.2793, arrivalTime: "122000", departureTime: "122000", baseArrivalTime: "122000", baseDepartureTime: "122000", skippedStop: false),
+            ]
+        )
+
+        // 2) Métro valide -> doit s'afficher normalement
+        let validMetro = ServerLiveTrainDTO(
+            id: "live_valid_metro",
+            vehicleJourneyId: "vj_valid_metro",
+            lineCode: "1",
+            transportType: "metro",
+            colorHex: "FFCD00",
+            missionCode: nil,
+            originName: "Bastille",
+            terminusName: "Nation",
+            expiresAtMs: noonMs + 600_000,
+            stops: [
+                VehicleJourneyStop(id: "v1", stopAreaId: nil, name: "Bastille", lat: 48.8531, lon: 2.3692, arrivalTime: "115900", departureTime: "115900", baseArrivalTime: "115900", baseDepartureTime: "115900", skippedStop: false),
+                VehicleJourneyStop(id: "v2", stopAreaId: nil, name: "Gare de Lyon", lat: 48.8448, lon: 2.3735, arrivalTime: "120030", departureTime: "120030", baseArrivalTime: "120030", baseDepartureTime: "120030", skippedStop: false),
+                VehicleJourneyStop(id: "v3", stopAreaId: nil, name: "Reuilly - Diderot", lat: 48.8473, lon: 2.3863, arrivalTime: "120200", departureTime: "120200", baseArrivalTime: "120200", baseDepartureTime: "120200", skippedStop: false),
+                VehicleJourneyStop(id: "v4", stopAreaId: nil, name: "Nation", lat: 48.8483, lon: 2.3959, arrivalTime: "120330", departureTime: "120330", baseArrivalTime: "120330", baseDepartureTime: "120330", skippedStop: false),
+            ]
+        )
+
+        service.applyServerLiveTrainsResponseForTesting(
+            ServerLiveTrainsResponse(
+                mode: "full",
+                epoch: "e_ghost",
+                version: 1,
+                updatedAt: noonMs,
+                trains: [ghostMetro, validMetro]
+            ),
+            at: noon.addingTimeInterval(30)
+        )
+
+        let vehicles = service.activeVehicles(
+            at: noon.addingTimeInterval(30),
+            visibleRect: rect,
+            zoomLatitudeDelta: 0.05,
+            activeCategories: ["Métro"],
+            favoriteLines: [],
+            focusedLine: nil,
+            journey: nil,
+            selectedVehicleId: nil,
+            includeEstimatedSchedule: false
+        )
+        #expect(Set(vehicles.map(\.id)) == ["live_valid_metro"])
+
+        // 3) Payload expiré (> 5 min dans le passé) vide le registre local
+        service.applyServerLiveTrainsResponseForTesting(
+            ServerLiveTrainsResponse(
+                mode: "full",
+                epoch: "e_ghost",
+                version: 2,
+                updatedAt: noonMs - 360_000,
+                trains: [validMetro]
+            ),
+            at: noon.addingTimeInterval(30)
+        )
+        let afterStale = service.activeVehicles(
+            at: noon.addingTimeInterval(30),
+            visibleRect: rect,
+            zoomLatitudeDelta: 0.05,
+            activeCategories: ["Métro"],
+            favoriteLines: [],
+            focusedLine: nil,
+            journey: nil,
+            selectedVehicleId: nil,
+            includeEstimatedSchedule: false
+        )
+        #expect(afterStale.isEmpty)
+
+        // 4) Rejet des trajets RATP-SIV corrompus (zig-zag Métro 13, demi-tour Métro 12, saut > 80 km/h Métro 1)
+        let zigzagMetro13 = ServerLiveTrainDTO(
+            id: "live_zigzag_m13",
+            vehicleJourneyId: "vj_zigzag_m13",
+            lineCode: "13",
+            transportType: "metro",
+            colorHex: "6EC4E8",
+            missionCode: nil,
+            originName: "Brochant",
+            terminusName: "Asnières-Gennevilliers Les Courtilles",
+            expiresAtMs: noonMs + 900_000,
+            stops: [
+                VehicleJourneyStop(id: "z1", stopAreaId: nil, name: "Brochant", lat: 48.8904, lon: 2.3197, arrivalTime: "115800", departureTime: "115800", baseArrivalTime: "115800", baseDepartureTime: "115800", skippedStop: false),
+                VehicleJourneyStop(id: "z2", stopAreaId: nil, name: "Miromesnil", lat: 48.8736, lon: 2.3150, arrivalTime: "120100", departureTime: "120100", baseArrivalTime: "120100", baseDepartureTime: "120100", skippedStop: false),
+                VehicleJourneyStop(id: "z3", stopAreaId: nil, name: "Duroc", lat: 48.8471, lon: 2.3164, arrivalTime: "120200", departureTime: "120200", baseArrivalTime: "120200", baseDepartureTime: "120200", skippedStop: false),
+                VehicleJourneyStop(id: "z4", stopAreaId: nil, name: "Place de Clichy", lat: 48.8837, lon: 2.3274, arrivalTime: "120400", departureTime: "120400", baseArrivalTime: "120400", baseDepartureTime: "120400", skippedStop: false),
+            ]
+        )
+        let uturnMetro12 = ServerLiveTrainDTO(
+            id: "live_uturn_m12",
+            vehicleJourneyId: "vj_uturn_m12",
+            lineCode: "12",
+            transportType: "metro",
+            colorHex: "007852",
+            missionCode: nil,
+            originName: "Volontaires",
+            terminusName: "Mairie d'Issy",
+            expiresAtMs: noonMs + 900_000,
+            stops: [
+                VehicleJourneyStop(id: "u1", stopAreaId: nil, name: "Volontaires", lat: 48.8414, lon: 2.3081, arrivalTime: "115800", departureTime: "115800", baseArrivalTime: "115800", baseDepartureTime: "115800", skippedStop: false),
+                VehicleJourneyStop(id: "u2", stopAreaId: nil, name: "Vaugirard", lat: 48.8396, lon: 2.3010, arrivalTime: "115930", departureTime: "115930", baseArrivalTime: "115930", baseDepartureTime: "115930", skippedStop: false),
+                VehicleJourneyStop(id: "u3", stopAreaId: nil, name: "Convention", lat: 48.8371, lon: 2.2963, arrivalTime: "120100", departureTime: "120100", baseArrivalTime: "120100", baseDepartureTime: "120100", skippedStop: false),
+                VehicleJourneyStop(id: "u4", stopAreaId: nil, name: "Montparnasse-Bienvenue", lat: 48.8422, lon: 2.3219, arrivalTime: "120400", departureTime: "120400", baseArrivalTime: "120400", baseDepartureTime: "120400", skippedStop: false),
+            ]
+        )
+        let fastMetro1 = ServerLiveTrainDTO(
+            id: "live_fast_m1",
+            vehicleJourneyId: "vj_fast_m1",
+            lineCode: "1",
+            transportType: "metro",
+            colorHex: "FFCD00",
+            missionCode: nil,
+            originName: "Concorde",
+            terminusName: "Château de Vincennes",
+            expiresAtMs: noonMs + 900_000,
+            stops: [
+                VehicleJourneyStop(id: "f1", stopAreaId: nil, name: "Concorde", lat: 48.8656, lon: 2.3212, arrivalTime: "115950", departureTime: "115950", baseArrivalTime: "115950", baseDepartureTime: "115950", skippedStop: false),
+                VehicleJourneyStop(id: "f2", stopAreaId: nil, name: "Châtelet", lat: 48.8584, lon: 2.3470, arrivalTime: "120000", departureTime: "120000", baseArrivalTime: "120000", baseDepartureTime: "120000", skippedStop: false),
+                VehicleJourneyStop(id: "f3", stopAreaId: nil, name: "Hôtel de Ville", lat: 48.8571, lon: 2.3515, arrivalTime: "120130", departureTime: "120130", baseArrivalTime: "120130", baseDepartureTime: "120130", skippedStop: false),
+                VehicleJourneyStop(id: "f4", stopAreaId: nil, name: "Bastille", lat: 48.8531, lon: 2.3692, arrivalTime: "120330", departureTime: "120330", baseArrivalTime: "120330", baseDepartureTime: "120330", skippedStop: false),
+            ]
+        )
+
+        service.applyServerLiveTrainsResponseForTesting(
+            ServerLiveTrainsResponse(
+                mode: "full",
+                epoch: "e_zigzag",
+                version: 1,
+                updatedAt: noonMs,
+                trains: [zigzagMetro13, uturnMetro12, fastMetro1, validMetro]
+            ),
+            at: noon.addingTimeInterval(30)
+        )
+        let afterAntiZigzag = service.activeVehicles(
+            at: noon.addingTimeInterval(30),
+            visibleRect: rect,
+            zoomLatitudeDelta: 0.05,
+            activeCategories: ["Métro"],
+            favoriteLines: [],
+            focusedLine: nil,
+            journey: nil,
+            selectedVehicleId: nil,
+            includeEstimatedSchedule: false
+        )
+        #expect(Set(afterAntiZigzag.map(\.id)) == ["live_valid_metro"])
+
+        service.clearServerLiveTrainsForTesting()
+    }
 }

@@ -455,9 +455,10 @@ struct StationDetailSheet: View {
                             sncfTrainsAndPlatformsSection(for: activeSncfStation)
                         }
 
-                        // Bandeau clé API optionnelle pour Lyon / Strasbourg si non configurée
-                        if (CityManager.shared.activeCity == .lyon && !APIKeyStore.shared.hasKey(for: .tcl))
-                            || (CityManager.shared.activeCity == .strasbourg && !APIKeyStore.shared.hasKey(for: .cts)) {
+                        // Bandeau clé API optionnelle pour Lyon / Strasbourg si non configurée (uniquement si mode serveur désactivé)
+                        if !FlowServerService.shared.isEnabled,
+                           ((CityManager.shared.activeCity == .lyon && !APIKeyStore.shared.hasKey(for: .tcl))
+                            || (CityManager.shared.activeCity == .strasbourg && !APIKeyStore.shared.hasKey(for: .cts))) {
                             regionalAPIKeyHintBanner(for: CityManager.shared.activeCity)
                         }
 
@@ -1272,18 +1273,20 @@ struct StationDetailSheet: View {
                     defaultResumeTime = nil
                 }
                 
-                if ["15", "16", "17", "18"].contains(localLine.name) {
+                if station.cityId == .paris && localLine.type == .metro && ["15", "16", "17", "18"].contains(localLine.name) {
                     continue
                 }
                 
-                let busIdHint = localLine.type == .bus
+                let busIdHint = (station.cityId == .paris && localLine.type == .bus)
                     ? station.platforms.first(where: { $0.type == .bus && $0.lineName == localLine.name })?.stopAreaId
                     : nil
-                let colorHex = (localLine.type == .bus
-                    ? MapDataService.shared.busColorHex(forName: localLine.name, lineIdHint: busIdHint)
-                    : nil)
-                    ?? resolveLineColor(localLine.name, type: localLine.type, lineIdHint: busIdHint).toHex()
-                    ?? "000000"
+                let resolvedColors = CityCharter.resolveColors(
+                    name: localLine.name,
+                    type: localLine.type,
+                    city: station.cityId,
+                    lineIdHint: busIdHint
+                )
+                let colorHex = resolvedColors.bgHex
                 
                 let hour = Calendar.current.component(.hour, from: Date())
                 let isNight = hour >= 1 && hour < 5
@@ -1292,7 +1295,7 @@ struct StationDetailSheet: View {
                     id: lineKey,
                     label: localLine.name,
                     color: colorHex,
-                    text_color: LiquidGlassTheme.contrastHexColor(forHex: colorHex),
+                    text_color: resolvedColors.textHex,
                     network: modeName,
                     mode: modeName,
                     directions: [],
@@ -1876,30 +1879,55 @@ private struct LineGroupRowSheet: View {
 
     private var lineHeader: some View {
         HStack(spacing: 10) {
-            let assetName = TransportType.getAssetName(mode: group.mode, label: group.label)
-            if MapDataService.shared.currentActiveCityCode == .paris, AssetPresenceCache.exists(assetName) {
+            let lineType = mapModeToType(group.mode)
+            let activeCity = station.cityId
+            if let assetName = CityCharter.resolvedSVGAssetName(lineId: group.label, type: lineType, city: activeCity, preferSquare: false) {
                 Image(assetName)
                     .resizable()
                     .scaledToFit()
-                    .frame(width: 36, height: 36)
+                    .frame(height: activeCity == .lyon ? 30 : 36)
+                    .frame(maxWidth: activeCity == .lyon ? 96 : 36)
             } else {
-                let isBus = group.mode?.lowercased().contains("bus") == true
-                let badgeColor = isBus ? (group.color.isEmpty || group.color == "000000" ? Color(hex: "008B5E") : Color(hex: group.color)) : Color(hex: group.color)
-                
-                if group.mode == "RER" || group.mode == "Train" || isBus || group.label.count > 3 {
-                    Text(group.label)
-                        .font(isBus ? .custom("IDFVoyageur-Medium", size: 15) : .subheadline.bold())
-                        .foregroundColor(Color(hex: group.text_color ?? "FFFFFF"))
-                        .padding(.horizontal, (isBus || group.label.count > 3) ? 8 : 4)
-                        .frame(minWidth: isBus ? 45 : 36)
-                        .frame(height: 36)
-                        .background(RoundedRectangle(cornerRadius: 6).fill(badgeColor))
-                } else {
-                    Text(group.label)
+                let resolved = CityCharter.resolveColors(name: group.label, type: lineType, city: activeCity)
+                let fallbackColor = group.color.isEmpty || group.color == "000000" ? resolved.bg : Color(hex: group.color)
+                let badgeColor = (activeCity == .toulon && group.label == "15") ? Color(hex: group.color) : fallbackColor
+                let textColor = (group.text_color?.isEmpty == false) ? Color(hex: group.text_color!) : resolved.text
+                let displayLabel = CityCharter.displayLabel(lineId: group.label, type: lineType, city: activeCity)
+                let shape = CityCharter.badgeShape(lineId: group.label, type: lineType, city: activeCity)
+                let useIDFFont = CityCharter.usesIDFVoyageurFont(type: lineType, city: activeCity)
+
+                switch shape {
+                case .circle:
+                    Text(displayLabel)
                         .font(.subheadline).bold()
-                        .foregroundColor(Color(hex: group.text_color ?? "FFFFFF"))
-                        .frame(width: 30, height: 30)
+                        .foregroundColor(textColor)
+                        .frame(width: 32, height: 32)
                         .background(Circle().fill(badgeColor))
+                case .batobus:
+                    HStack(spacing: 4) {
+                        Image(systemName: "ferry.fill")
+                            .font(.system(size: 13, weight: .bold))
+                        Text(displayLabel)
+                            .font(.subheadline.bold())
+                    }
+                    .foregroundColor(textColor)
+                    .padding(.horizontal, 10)
+                    .frame(height: 32)
+                    .background(Capsule().fill(badgeColor))
+                case .capsule:
+                    Text(displayLabel)
+                        .font(.subheadline.bold())
+                        .foregroundColor(textColor)
+                        .padding(.horizontal, 10)
+                        .frame(minWidth: 34, minHeight: 32)
+                        .background(Capsule().fill(badgeColor))
+                case .tramStripes, .roundedSquare:
+                    Text(displayLabel)
+                        .font(useIDFFont ? .custom("IDFVoyageur-Medium", size: 15) : .subheadline.bold())
+                        .foregroundColor(textColor)
+                        .padding(.horizontal, (lineType == .bus || displayLabel.count > 2) ? 8 : 4)
+                        .frame(minWidth: lineType == .bus ? 44 : 34, minHeight: 34)
+                        .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(badgeColor))
                 }
             }
             if let network = group.network {
@@ -1908,7 +1936,6 @@ private struct LineGroupRowSheet: View {
             
             Spacer()
             
-            let lineType = mapModeToType(group.mode)
             HStack(spacing: 8) {
                 Button(action: {
                     showFullLineOnMap(lineType: lineType)

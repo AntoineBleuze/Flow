@@ -45,7 +45,7 @@ echo "=========================================================="
 tar --exclude="target" --exclude="cache" --exclude="src" --exclude="node_modules" --exclude=".git" --exclude="*.tar.gz" -czf /tmp/flow-server.tar.gz \
     flow-server Dockerfile docker-compose.yml Caddyfile .env etat-des-ascenseurs.csv
 
-ssh "$SSH_TARGET" "mkdir -p $REMOTE_DIR/cache"
+ssh "$SSH_TARGET" "mkdir -p $REMOTE_DIR/cache && chmod 777 $REMOTE_DIR/cache && (chmod -R a+rwX $REMOTE_DIR/cache 2>/dev/null || docker run --rm -v \$HOME/flow-server/cache:/c alpine:3.20 chmod -R a+rwX /c)"
 scp /tmp/flow-server.tar.gz "$SSH_TARGET:$REMOTE_DIR/"
 
 echo "📂 Extraction sur la VM et nettoyage de l'ancienne version JS..."
@@ -66,7 +66,7 @@ fi
 echo "=========================================================="
 echo "🎉 4. Déploiement Rust terminé avec succès !"
 echo "=========================================================="
-VM_IP=$(echo "$SSH_TARGET" | cut -d'@' -f2)
 echo "Pour suivre les logs : ssh $SSH_TARGET 'cd $REMOTE_DIR && docker compose logs -f'"
-echo "Pour tester l'API   : curl http://$VM_IP:3001/api/health"
+echo "Pour tester en HTTPS : curl -sS https://apiflow.hd.free.fr/api/health"
+echo "Pour tester en local : ssh $SSH_TARGET 'curl -sS http://127.0.0.1:3001/api/health'"
 echo "=========================================================="

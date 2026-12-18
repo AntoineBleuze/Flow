@@ -80,7 +80,8 @@ struct AppMapView: View {
                             LineBadge(
                                 line: StationLine(name: linePreview.lineName, type: linePreview.type),
                                 mini: false,
-                                customSize: 26
+                                customSize: 26,
+                                cityId: linePreview.cityId
                             )
                             VStack(alignment: .leading, spacing: 1) {
                                 Text("Ligne \(linePreview.lineName)")

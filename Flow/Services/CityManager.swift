@@ -93,6 +93,31 @@ final class CityManager: ObservableObject {
         }
     }
 
+    /// Détecte et charge automatiquement la métropole la plus proche lorsque l'utilisateur zoome sur la carte.
+    func handleMapViewportChange(center: CLLocationCoordinate2D, span: MKCoordinateSpan) {
+        guard span.latitudeDelta <= 0.55 else { return }
+        let coordinator = NavigationCoordinator.shared
+        guard !NavigationManager.shared.isNavigating,
+              coordinator.previewJourney == nil,
+              coordinator.focusedLinePreview == nil else {
+            return
+        }
+
+        guard let candidate = FlowCityId.detectNearest(to: center, extraMarginKm: 12.0),
+              candidate != activeCity else {
+            return
+        }
+
+        let centerLoc = CLLocation(latitude: center.latitude, longitude: center.longitude)
+        let candidateLoc = CLLocation(latitude: candidate.defaultCenter.latitude, longitude: candidate.defaultCenter.longitude)
+        let activeLoc = CLLocation(latitude: activeCity.defaultCenter.latitude, longitude: activeCity.defaultCenter.longitude)
+        let distToCandidateKm = centerLoc.distance(from: candidateLoc) / 1000.0
+        let distToActiveKm = centerLoc.distance(from: activeLoc) / 1000.0
+
+        guard distToCandidateKm + 3.5 < distToActiveKm else { return }
+        applyActiveCity(candidate, persistPreference: true, moveCamera: false)
+    }
+
     private func applyActiveCity(_ city: FlowCityId, persistPreference: Bool, moveCamera: Bool) {
         activeCity = city
         if persistPreference && UserPreferencesManager.shared.selectedCityId != city {
@@ -100,10 +125,12 @@ final class CityManager: ObservableObject {
         }
 
         let coordinator = NavigationCoordinator.shared
-        coordinator.selectedStation = nil
+        if moveCamera || coordinator.selectedStation?.cityId != city {
+            coordinator.selectedStation = nil
+            coordinator.highlightedStationPlatform = nil
+        }
         coordinator.focusedLinePreview = nil
         coordinator.selectedLiveVehicle = nil
-        coordinator.highlightedStationPlatform = nil
         if moveCamera {
             coordinator.focusCityRegion(city)
         }

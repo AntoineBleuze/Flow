@@ -224,6 +224,7 @@ nonisolated struct TransportLine: Identifiable, Sendable {
     var colorHex: String? = nil
     var textColorHex: String? = nil
     var isUnderConstruction: Bool = false
+    var cityId: FlowCityId = .paris
 
     var openingDate: String? {
         guard isUnderConstruction else { return nil }

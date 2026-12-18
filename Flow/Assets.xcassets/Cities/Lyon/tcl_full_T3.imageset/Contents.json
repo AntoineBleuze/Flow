@@ -1,0 +1,15 @@
+{
+  "images": [
+    {
+      "filename": "tcl_full_T3.svg",
+      "idiom": "universal"
+    }
+  ],
+  "info": {
+    "author": "xcode",
+    "version": 1
+  },
+  "properties": {
+    "preserves-vector-representation": true
+  }
+}

@@ -5,7 +5,21 @@
 pub struct FeedMessage {
     pub timestamp: Option<u64>,
     pub trip_updates: Vec<TripUpdate>,
+    pub vehicle_positions: Vec<VehiclePosition>,
     pub alerts: Vec<ServiceAlert>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct VehiclePosition {
+    pub entity_id: String,
+    pub trip_id: String,
+    pub route_id: String,
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
+    pub bearing: Option<f32>,
+    pub speed: Option<f32>,
+    pub stop_id: Option<String>,
+    pub timestamp: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -86,6 +100,20 @@ impl<'a> Reader<'a> {
         Some(String::from_utf8_lossy(slice).into_owned())
     }
 
+    fn read_f32(&mut self) -> Option<f32> {
+        if self.pos + 4 > self.data.len() {
+            return None;
+        }
+        let bytes = [
+            self.data[self.pos],
+            self.data[self.pos + 1],
+            self.data[self.pos + 2],
+            self.data[self.pos + 3],
+        ];
+        self.pos += 4;
+        Some(f32::from_le_bytes(bytes))
+    }
+
     fn skip_field(&mut self, wire_type: u64) -> bool {
         match wire_type {
             0 => self.read_varint().is_some(),
@@ -155,6 +183,7 @@ fn parse_entity(slice: &[u8], feed: &mut FeedMessage) {
     let mut entity_id = String::new();
     let mut is_deleted = false;
     let mut trip_update: Option<TripUpdate> = None;
+    let mut vehicle_position: Option<VehiclePosition> = None;
     let mut alert: Option<ServiceAlert> = None;
 
     while !r.is_eof() {
@@ -178,6 +207,11 @@ fn parse_entity(slice: &[u8], feed: &mut FeedMessage) {
                     trip_update = Some(parse_trip_update(b));
                 }
             }
+            (4, 2) => {
+                if let Some(b) = r.read_bytes() {
+                    vehicle_position = Some(parse_vehicle_position(b));
+                }
+            }
             (5, 2) => {
                 if let Some(b) = r.read_bytes() {
                     alert = Some(parse_alert(b));
@@ -198,10 +232,77 @@ fn parse_entity(slice: &[u8], feed: &mut FeedMessage) {
         tu.entity_id = entity_id.clone();
         feed.trip_updates.push(tu);
     }
+    if let Some(mut vp) = vehicle_position {
+        vp.entity_id = entity_id.clone();
+        feed.vehicle_positions.push(vp);
+    }
     if let Some(mut al) = alert {
         al.entity_id = entity_id;
         feed.alerts.push(al);
     }
+}
+
+fn parse_position(slice: &[u8]) -> (Option<f64>, Option<f64>, Option<f32>, Option<f32>) {
+    let mut r = Reader::new(slice);
+    let mut lat = None;
+    let mut lon = None;
+    let mut bearing = None;
+    let mut speed = None;
+
+    while !r.is_eof() {
+        let Some(tag) = r.read_varint() else { break };
+        let field = tag >> 3;
+        let wire = tag & 0x07;
+        match (field, wire) {
+            (1, 5) => lat = r.read_f32().map(|v| v as f64),
+            (2, 5) => lon = r.read_f32().map(|v| v as f64),
+            (3, 5) => bearing = r.read_f32(),
+            (5, 5) => speed = r.read_f32(),
+            _ => {
+                if !r.skip_field(wire) {
+                    break;
+                }
+            }
+        }
+    }
+    (lat, lon, bearing, speed)
+}
+
+fn parse_vehicle_position(slice: &[u8]) -> VehiclePosition {
+    let mut r = Reader::new(slice);
+    let mut vp = VehiclePosition::default();
+
+    while !r.is_eof() {
+        let Some(tag) = r.read_varint() else { break };
+        let field = tag >> 3;
+        let wire = tag & 0x07;
+        match (field, wire) {
+            (1, 2) => {
+                if let Some(b) = r.read_bytes() {
+                    let (tid, rid, _) = parse_trip_descriptor(b);
+                    vp.trip_id = tid;
+                    vp.route_id = rid;
+                }
+            }
+            (2, 2) => {
+                if let Some(b) = r.read_bytes() {
+                    let (lat, lon, bearing, speed) = parse_position(b);
+                    vp.latitude = lat;
+                    vp.longitude = lon;
+                    vp.bearing = bearing;
+                    vp.speed = speed;
+                }
+            }
+            (5, 0) => vp.timestamp = r.read_varint(),
+            (7, 2) => vp.stop_id = r.read_string(),
+            _ => {
+                if !r.skip_field(wire) {
+                    break;
+                }
+            }
+        }
+    }
+    vp
 }
 
 fn parse_trip_descriptor(slice: &[u8]) -> (String, String, Option<u32>) {

@@ -87,9 +87,41 @@ pub async fn load_passkeys(path: &PathBuf) -> Vec<StoredPasskey> {
     }
 }
 
+fn allow_dev_origins() -> bool {
+    matches!(
+        std::env::var("ALLOW_DEV_ORIGINS").ok().as_deref(),
+        Some("1") | Some("true") | Some("TRUE") | Some("yes") | Some("YES")
+    )
+}
+
+fn require_user_verification() -> bool {
+    matches!(
+        std::env::var("REQUIRE_USER_VERIFICATION").ok().as_deref(),
+        Some("1") | Some("true") | Some("TRUE") | Some("yes") | Some("YES")
+    )
+}
+
+fn is_origin_allowed(origin: &str, expected_origin: &str, allow_dev: bool) -> bool {
+    if origin == expected_origin {
+        return true;
+    }
+    allow_dev && (origin.starts_with("http://localhost:") || origin.starts_with("http://192.168."))
+}
+
 pub async fn save_passkeys(path: &PathBuf, keys: &[StoredPasskey]) -> Result<(), String> {
     let data = serde_json::to_string_pretty(keys).map_err(|e| e.to_string())?;
-    tokio::fs::write(path, data)
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let tmp_path = PathBuf::from(tmp_os);
+    tokio::fs::write(&tmp_path, data)
+        .await
+        .map_err(|e| e.to_string())?;
+    tokio::fs::rename(&tmp_path, path)
         .await
         .map_err(|e| e.to_string())
 }
@@ -114,10 +146,7 @@ fn verify_client_data(
         return Err(format!("Type WebAuthn invalide: {}", cd.kind));
     }
 
-    let origin_ok = cd.origin == expected_origin
-        || cd.origin.starts_with("http://localhost:")
-        || cd.origin.starts_with("http://192.168.");
-    if !origin_ok {
+    if !is_origin_allowed(&cd.origin, expected_origin, allow_dev_origins()) {
         return Err(format!("Origin non autorisée: {}", cd.origin));
     }
 
@@ -179,9 +208,13 @@ pub fn verify_registration(
 
     let flags = auth_data[32];
     let up = (flags & 0x01) != 0;
+    let uv = (flags & 0x04) != 0;
     let at = (flags & 0x40) != 0;
     if !up || !at {
         return Err("Flags WebAuthn UP/AT manquants".to_string());
+    }
+    if require_user_verification() && !uv {
+        return Err("Flag WebAuthn UV (User Verification) manquant".to_string());
     }
 
     let sign_count = u32::from_be_bytes([auth_data[33], auth_data[34], auth_data[35], auth_data[36]]);
@@ -282,6 +315,9 @@ pub fn verify_assertion(
     if (flags & 0x01) == 0 {
         return Err("Flag UP manquant".to_string());
     }
+    if require_user_verification() && (flags & 0x04) == 0 {
+        return Err("Flag UV (User Verification) manquant".to_string());
+    }
 
     let sign_count = u32::from_be_bytes([auth_data[33], auth_data[34], auth_data[35], auth_data[36]]);
     if sign_count > 0 && stored.sign_count > 0 && sign_count <= stored.sign_count {
@@ -315,4 +351,20 @@ pub fn verify_assertion(
         stored.sign_count = sign_count;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn origin_validation_respects_dev_flag() {
+        let prod = "https://apiflow.hd.free.fr";
+        assert!(is_origin_allowed(prod, prod, false));
+        assert!(!is_origin_allowed("http://localhost:3001", prod, false));
+        assert!(!is_origin_allowed("http://192.168.1.50:3001", prod, false));
+        assert!(is_origin_allowed("http://localhost:3001", prod, true));
+        assert!(is_origin_allowed("http://192.168.1.50:3001", prod, true));
+        assert!(!is_origin_allowed("https://evil.example", prod, true));
+    }
 }

@@ -169,6 +169,7 @@ struct SelectedLineTileView: View {
     let line: StationLine
     let size: CGFloat
     var lineIdHint: String? = nil
+    var cityId: FlowCityId = MapDataService.shared.currentActiveCityCode
 
     private static let svgExactHexByAssetName: [String: String] = [
         "metro1": "FFCE00", "metro2": "0064B0", "metro3": "9F9825", "metro3bis": "98D4E2",
@@ -186,26 +187,23 @@ struct SelectedLineTileView: View {
         "Cable1": "5291CE"
     ]
 
-    private var shouldUseParisSVGAsset: Bool {
-        MapDataService.shared.currentActiveCityCode == .paris && line.type != .bus
+    private var resolvedSVGAsset: String? {
+        CityCharter.resolvedSVGAssetName(lineId: line.name, type: line.type, city: cityId, preferSquare: true)
     }
 
-    private var exactLineColor: Color {
-        if shouldUseParisSVGAsset, let hex = Self.svgExactHexByAssetName[line.assetName] {
-            return Color(hex: hex)
-        }
-        return resolveLineColor(line.name, type: line.type, lineIdHint: lineIdHint)
+    private var resolvedColors: CityCharterResolvedColors {
+        CityCharter.resolveColors(name: line.name, type: line.type, city: cityId, lineIdHint: lineIdHint)
     }
 
     var body: some View {
         ZStack {
-            if shouldUseParisSVGAsset, AssetPresenceCache.exists(line.assetName) {
-                if line.type == .tram || line.type == .cable {
-                    let barColor = exactLineColor
+            if let asset = resolvedSVGAsset {
+                if cityId == .paris && (line.type == .tram || line.type == .cable) {
+                    let barColor = Self.svgExactHexByAssetName[asset].map { Color(hex: $0) } ?? resolvedColors.bg
                     let barHeight = size * 0.205
 
                     Color.white
-                    Image(line.assetName)
+                    Image(asset)
                         .resizable()
                         .scaledToFit()
                         .frame(width: size * 0.86, height: size * 0.86)
@@ -215,21 +213,36 @@ struct SelectedLineTileView: View {
                         barColor.frame(height: barHeight)
                     }
                 } else {
-                    exactLineColor
-                    Image(line.assetName)
+                    let bg = (cityId == .paris ? Self.svgExactHexByAssetName[asset].map { Color(hex: $0) } : nil) ?? resolvedColors.bg
+                    bg
+                    Image(asset)
                         .resizable()
                         .scaledToFit()
                         .frame(width: size * 0.86, height: size * 0.86)
                 }
             } else {
-                let bgColor = resolveLineColor(line.name, type: line.type, lineIdHint: lineIdHint)
-                bgColor
-                Text(line.name)
-                    .font(.system(size: size * 0.36, weight: .black, design: .rounded))
-                    .foregroundColor(contrastTextColor(for: bgColor, darkColor: Color(hex: "25303B")))
+                let colors = resolvedColors
+                let label = CityCharter.displayLabel(lineId: line.name, type: line.type, city: cityId)
+                colors.bg
+                if CityCharter.isBatobusLine(line.name, city: cityId) {
+                    VStack(spacing: 1) {
+                        Image(systemName: "ferry.fill")
+                            .font(.system(size: size * 0.24, weight: .bold))
+                        Text(label)
+                            .font(.system(size: size * 0.30, weight: .bold, design: .default))
+                    }
+                    .foregroundColor(colors.text)
                     .lineLimit(1)
                     .minimumScaleFactor(0.55)
-                    .padding(.horizontal, 4)
+                    .padding(.horizontal, 3)
+                } else {
+                    Text(label)
+                        .font(.system(size: size * 0.36, weight: .bold, design: .default))
+                        .foregroundColor(colors.text)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.55)
+                        .padding(.horizontal, 4)
+                }
             }
         }
         .frame(width: size, height: size)
@@ -301,8 +314,16 @@ struct StationBadgeView: View {
         }
     }
 
+    private var isRegionalNetwork: Bool {
+        station.cityId != .paris
+    }
+
     private var isBusOnly: Bool {
         nonBusLines.isEmpty
+    }
+
+    private var hasStructuringRegionalBus: Bool {
+        isRegionalNetwork && isBusOnly && !sortedBusLines.isEmpty
     }
 
     private var allSelectedLines: [StationLine] {
@@ -350,7 +371,7 @@ struct StationBadgeView: View {
     }
 
     private var isModeIconZoom: Bool {
-        if isBusOnly {
+        if isBusOnly && !isRegionalNetwork {
             return zoomLevel == .closeUp
         }
         return zoomLevel == .detailed || zoomLevel == .closeUp
@@ -361,7 +382,7 @@ struct StationBadgeView: View {
         if isFocusedLineStop {
             return true
         }
-        if isBusOnly {
+        if isBusOnly && !isRegionalNetwork {
             return zoomLevel == .closeUp
         }
         return zoomLevel != .minimal
@@ -374,13 +395,18 @@ struct StationBadgeView: View {
 
     private var dotColor: Color {
         if isBusOnly {
-            if hasBusEnabled, let firstBus = sortedBusLines.first {
-                return resolveLineColor(firstBus.name, type: firstBus.type, lineIdHint: busLineIdHint(for: firstBus))
+            if (hasBusEnabled || isRegionalNetwork), let firstBus = sortedBusLines.first {
+                return resolveLineColor(
+                    firstBus.name,
+                    type: firstBus.type,
+                    lineIdHint: busLineIdHint(for: firstBus),
+                    cityId: station.cityId
+                )
             }
             return Color.gray
         }
         if let firstLine = focusedLine ?? nonBusLines.first {
-            return resolveLineColor(firstLine.name, type: firstLine.type)
+            return resolveLineColor(firstLine.name, type: firstLine.type, cityId: station.cityId)
         }
         return Color.gray
     }
@@ -447,7 +473,7 @@ struct StationBadgeView: View {
                         .frame(width: tileSize, height: tileSize)
                     } else {
                         ForEach(Array(displayedBannerLines.enumerated()), id: \.element.id) { index, line in
-                            SelectedLineTileView(line: line, size: tileSize, lineIdHint: busLineIdHint(for: line))
+                            SelectedLineTileView(line: line, size: tileSize, lineIdHint: busLineIdHint(for: line), cityId: station.cityId)
                                 .overlay(alignment: .leading) {
                                     if index > 0 {
                                         Rectangle()
@@ -501,7 +527,7 @@ struct StationBadgeView: View {
 
                 HStack(spacing: 3.5) {
                     ForEach(allSelectedLines.prefix(6), id: \.id) { line in
-                        LineBadge(line: line, mini: false, customSize: 18, lineIdHint: busLineIdHint(for: line))
+                        LineBadge(line: line, mini: false, customSize: 18, lineIdHint: busLineIdHint(for: line), cityId: station.cityId)
                     }
                     if allSelectedLines.count > 6 {
                         Text("+\(allSelectedLines.count - 6)")
@@ -547,7 +573,7 @@ struct StationBadgeView: View {
                 if !linesToShow.isEmpty {
                     HStack(spacing: 2.5) {
                         ForEach(linesToShow, id: \.id) { line in
-                            LineBadge(line: line, mini: true, customSize: 15, lineIdHint: busLineIdHint(for: line))
+                            LineBadge(line: line, mini: true, customSize: 15, lineIdHint: busLineIdHint(for: line), cityId: station.cityId)
                         }
                         if extraBusCount > 0 {
                             Text("+\(extraBusCount)")
@@ -598,192 +624,97 @@ struct StationBadgeView: View {
     }
 }
 
-// Badge officiel individuel selon le type de transport
+// Badge officiel individuel selon le type de transport et la charte graphique de la ville
 struct LineBadge: View {
     let line: StationLine
     var mini: Bool = false
     var customSize: CGFloat? = nil
     var lineIdHint: String? = nil
+    var cityId: FlowCityId = MapDataService.shared.currentActiveCityCode
 
     var body: some View {
-        let color = resolveLineColor(line.name, type: line.type, lineIdHint: lineIdHint)
+        let resolved = CityCharter.resolveColors(name: line.name, type: line.type, city: cityId, lineIdHint: lineIdHint)
+        let color = resolved.bg
+        let textColor = resolved.text
         let size: CGFloat = customSize ?? (mini ? 14 : 20)
-        let fontSize: CGFloat = customSize != nil ? (size * 0.55) : (mini ? 8 : 11)
-        let cornerRadius: CGFloat = mini ? 2.5 : 4
+        let fontSize: CGFloat = customSize != nil ? (size * 0.52) : (mini ? 8 : 11)
 
         Group {
-            if MapDataService.shared.currentActiveCityCode == .paris,
-               line.type != .bus,
-               AssetPresenceCache.exists(line.assetName) {
-                Image(line.assetName)
+            if let asset = CityCharter.resolvedSVGAssetName(lineId: line.name, type: line.type, city: cityId, preferSquare: true) {
+                Image(asset)
                     .resizable()
                     .scaledToFit()
                     .frame(width: size, height: size)
             } else {
-                switch line.type {
-                case .metro:
-                    // Métro : Cercle de couleur avec le numéro/nom
-                    Text(line.name)
-                        .font(.system(size: fontSize, weight: .black))
-                        .foregroundColor(textColorForBg(color))
+                let displayText = CityCharter.displayLabel(lineId: line.name, type: line.type, city: cityId)
+                let shape = CityCharter.badgeShape(lineId: line.name, type: line.type, city: cityId)
+                let useIDFFont = CityCharter.usesIDFVoyageurFont(type: line.type, city: cityId)
+
+                switch shape {
+                case .circle:
+                    Text(displayText)
+                        .font(.system(size: displayText.count > 2 ? fontSize * 0.8 : fontSize, weight: .bold, design: .default))
+                        .foregroundColor(textColor)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.5)
                         .frame(width: size, height: size)
                         .background(Circle().fill(color))
 
-                case .rer:
-                    // RER : Carré arrondi avec la lettre
-                    Text(line.name)
-                        .font(.system(size: fontSize, weight: .black))
-                        .foregroundColor(textColorForBg(color))
-                        .frame(width: size, height: size)
-                        .background(RoundedRectangle(cornerRadius: cornerRadius).fill(color))
-
-                case .tram:
-                    // Tramway : Capsule avec "T" + numéro (ou libellé régional exact comme L1, B)
-                    let cleanName: String = {
-                        if MapDataService.shared.currentActiveCityCode != .paris {
-                            return line.name
-                        }
-                        return line.name.hasPrefix("T") ? line.name : "T\(line.name)"
-                    }()
-                    Text(cleanName)
-                        .font(.system(size: fontSize - 1, weight: .black))
-                        .foregroundColor(textColorForBg(color))
+                case .tramStripes:
+                    Text(displayText)
+                        .font(.system(size: fontSize - 1, weight: .bold, design: .default))
+                        .foregroundColor(textColor)
                         .padding(.horizontal, mini ? 3 : 5)
                         .frame(height: size)
                         .background(Capsule().fill(color))
 
-                case .transilien:
-                    // Transilien : Carré arrondi de couleur
-                    Text(line.name)
-                        .font(.system(size: fontSize, weight: .black))
-                        .foregroundColor(textColorForBg(color))
-                        .frame(width: size, height: size)
-                        .background(RoundedRectangle(cornerRadius: cornerRadius).fill(color))
-
-                default:
-                    // Fallback bus ou autre
-                    if line.type == .bus {
-                        Text(line.name)
-                            .font(.custom("IDFVoyageur-Medium", size: fontSize))
-                            .foregroundColor(textColorForBg(color))
-                            .padding(.horizontal, mini ? 3 : 5)
-                            .frame(height: size)
-                            .background(RoundedRectangle(cornerRadius: cornerRadius).fill(color))
-                    } else {
-                        Text(line.name)
-                            .font(.system(size: fontSize, weight: .bold))
-                            .foregroundColor(.white)
-                            .padding(.horizontal, mini ? 3 : 5)
-                            .frame(height: size)
-                            .background(Capsule().fill(color))
+                case .batobus:
+                    HStack(spacing: 2) {
+                        Image(systemName: "ferry.fill")
+                            .font(.system(size: fontSize * 0.72, weight: .bold))
+                        Text(displayText)
+                            .font(.system(size: fontSize * 0.9, weight: .bold, design: .default))
                     }
+                    .foregroundColor(textColor)
+                    .padding(.horizontal, mini ? 4 : 6)
+                    .frame(height: size)
+                    .background(Capsule().fill(color))
+
+                case .capsule:
+                    Text(displayText)
+                        .font(.system(size: fontSize * 0.9, weight: .bold, design: .default))
+                        .foregroundColor(textColor)
+                        .padding(.horizontal, mini ? 3.5 : 5.5)
+                        .frame(minWidth: size, minHeight: size)
+                        .background(Capsule().fill(color))
+
+                case .roundedSquare(let cornerRatio):
+                    let cornerRadius = max(mini ? 2.5 : 4.0, size * cornerRatio)
+                    Text(displayText)
+                        .font(useIDFFont
+                            ? .custom("IDFVoyageur-Medium", size: fontSize)
+                            : .system(size: fontSize, weight: .bold, design: .default))
+                        .foregroundColor(textColor)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.5)
+                        .padding(.horizontal, displayText.count > 2 || line.type == .bus ? (mini ? 3 : 5) : 0)
+                        .frame(minWidth: size, minHeight: size)
+                        .background(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous).fill(color))
                 }
             }
         }
     }
-
-    // Détermine si le texte doit être blanc ou noir pour un bon contraste
-    private func textColorForBg(_ color: Color) -> Color {
-        contrastTextColor(for: color, darkColor: .black)
-    }
 }
 
-// Fonction de résolution des couleurs officielles
-nonisolated func resolveLineColor(_ name: String, type: TransportType, lineIdHint: String? = nil) -> Color {
-    let upperTrimmed = name.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-
-    if upperTrimmed == "TGV" || upperTrimmed == "TGV INOUI" || upperTrimmed == "INOUI" {
-        return Color(hex: "930C38")
-    }
-    if upperTrimmed == "OUIGO" {
-        return Color(hex: "E60075")
-    }
-    if upperTrimmed == "TER" || upperTrimmed.hasPrefix("TER ") {
-        return Color(hex: "004494")
-    }
-    if upperTrimmed == "IC" || upperTrimmed == "INTERCITES" || upperTrimmed == "INTERCITÉS" {
-        return Color(hex: "82BE00")
-    }
-    if upperTrimmed == "LYRIA" || upperTrimmed == "TGV LYRIA" {
-        return Color(hex: "D11D47")
-    }
-
-    if let regionalHex = MapDataService.shared.regionalLineColorHex(for: name, type: type) {
-        return Color(hex: regionalHex)
-    }
-
-    if type == .bus {
-        if let busHex = MapDataService.shared.busColorHex(forName: name, lineIdHint: lineIdHint) {
-            return Color(hex: busHex)
-        }
-        if upperTrimmed.hasPrefix("N") {
-            return Color(hex: "0A1C3F")
-        }
-        if Thread.isMainThread,
-           let cachedColor = MainActor.assumeIsolated({ MapDataService.shared.lineColorCache[name] }) {
-            return cachedColor
-        }
-        return Color(hex: "008B5E")
-    }
-
-    let cleanUpper = name.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-    let normalized: String = {
-        var s = cleanUpper
-            .replacingOccurrences(of: "TRAMWAY", with: "")
-            .replacingOccurrences(of: "TRAM", with: "")
-            .replacingOccurrences(of: "MÉTRO", with: "")
-            .replacingOccurrences(of: "METRO", with: "")
-            .replacingOccurrences(of: "TRANSILIEN", with: "")
-            .replacingOccurrences(of: "TRAIN", with: "")
-            .replacingOccurrences(of: "RER", with: "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        if type == .metro {
-            if s.hasPrefix("M"), s.count > 1 {
-                s = String(s.dropFirst())
-            }
-            if s == "3B" { s = "3BIS" }
-            if s == "7B" { s = "7BIS" }
-        } else if type == .tram {
-            if s.hasPrefix("T"), s.count > 1 {
-                s = String(s.dropFirst())
-            }
-        }
-        return s
-    }()
-
-    let officialColors: [String: String] = [
-        "1": "FFCE00", "2": "0064B0", "3": "9F9825", "3bis": "98D4E2", "3BIS": "98D4E2", "4": "C04191",
-        "5": "F28E42", "6": "83C491", "7": "F3A4BA", "7bis": "83C491", "7BIS": "83C491", "8": "CEADD2",
-        "9": "D5C900", "10": "E3B32A", "11": "8D5E2A", "12": "00814F", "13": "98D4E2",
-        "14": "662483", "15": "B90845", "16": "F3A4BA", "17": "D5C900", "18": "00A88F",
-        "A": "E3051C", "B": "5291CE", "C": "FFCE00", "D": "00814F",
-        "E": "C04191", "H": "8D5E2A", "J": "D5C900", "K": "9F9825", "L": "CEADD2",
-        "N": "00A88F", "P": "F28E42", "R": "F3A4BA", "U": "B90845", "V": "9F9825",
-        "T1": "0064B0", "T2": "C04191", "T3A": "F28E42", "T3B": "00814F",
-        "T4": "E3B32A", "T5": "662483", "T6": "E3051C", "T7": "8D5E2A", "T8": "9F9825",
-        "T9": "5291CE", "T10": "9F9825", "T11": "F28E42", "T12": "B90845", "T13": "8D5E2A",
-        "T14": "00A88F", "C1": "5291CE", "CABLE1": "5291CE"
-    ]
-
-    // For trams, force T-prefix lookup first to avoid clash with metro colors
-    let searchKey: String
-    if type == .tram {
-        searchKey = "T\(normalized)"
-    } else {
-        searchKey = normalized
-    }
-
-    if let hex = officialColors[searchKey] ?? (type == .tram ? nil : officialColors[normalized]) {
-        return Color(hex: hex)
-    }
-
-    if Thread.isMainThread {
-        if let cachedColor = MainActor.assumeIsolated({ MapDataService.shared.lineColorCache[name] }) {
-            return cachedColor
-        }
-    }
-
-    return Color(type.accentColor)
+// Fonction de résolution des couleurs officielles (strictement isolée par ville)
+nonisolated func resolveLineColor(
+    _ name: String,
+    type: TransportType,
+    lineIdHint: String? = nil,
+    cityId: FlowCityId? = nil
+) -> Color {
+    let targetCity = cityId ?? MapDataService.shared.currentActiveCityCode
+    return CityCharter.resolveColors(name: name, type: type, city: targetCity, lineIdHint: lineIdHint).bg
 }
 
 #Preview {

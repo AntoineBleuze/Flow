@@ -106,7 +106,9 @@ class FlowServerService: ObservableObject {
                         }
                         if self.isEnabled {
                             self.connectWebSocket()
-                            LiveVehiclePositionService.shared.prefetchServerLiveTrainsIfNeeded()
+                            if MapDataService.shared.currentActiveCityCode == .paris {
+                                LiveVehiclePositionService.shared.prefetchServerLiveTrainsIfNeeded()
+                            }
                         }
                     }
                 }.resume()
@@ -116,7 +118,9 @@ class FlowServerService: ObservableObject {
                     self.baseURL = "https://\(self.primaryHost)"
                     if self.isEnabled {
                         self.connectWebSocket()
-                        LiveVehiclePositionService.shared.prefetchServerLiveTrainsIfNeeded()
+                        if MapDataService.shared.currentActiveCityCode == .paris {
+                            LiveVehiclePositionService.shared.prefetchServerLiveTrainsIfNeeded()
+                        }
                     }
                 }
             }
@@ -928,6 +932,48 @@ extension FlowServerService {
 
         var req = URLRequest(url: url)
         req.timeoutInterval = 10.0
+        let urlSession = session
+        return await Task.detached(priority: .userInitiated) {
+            do {
+                let (data, resp) = try await urlSession.data(for: req)
+                guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                    return nil
+                }
+                return try JSONDecoder().decode(ServerLiveTrainsResponse.self, from: data)
+            } catch {
+                return nil
+            }
+        }.value
+    }
+
+    func fetchRegionalLiveTrains(city: FlowCityId) async -> ServerLiveTrainsResponse? {
+        guard isEnabled, city != .paris else { return nil }
+        guard let url = URL(string: "\(baseURL)/api/regional/\(city.rawValue)/live-trains") else {
+            return nil
+        }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 10.0
+        let urlSession = session
+        return await Task.detached(priority: .userInitiated) {
+            do {
+                let (data, resp) = try await urlSession.data(for: req)
+                guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                    return nil
+                }
+                return try JSONDecoder().decode(ServerLiveTrainsResponse.self, from: data)
+            } catch {
+                return nil
+            }
+        }.value
+    }
+
+    func fetchSNCFLiveTrains() async -> ServerLiveTrainsResponse? {
+        guard isEnabled else { return nil }
+        guard let url = URL(string: "\(baseURL)/api/sncf/live-trains") else {
+            return nil
+        }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 12.0
         let urlSession = session
         return await Task.detached(priority: .userInitiated) {
             do {

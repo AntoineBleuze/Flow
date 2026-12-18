@@ -2,6 +2,16 @@ apiflow.hd.free.fr {
     # Compression HTTP (zstd / gzip) pour les réponses JSON
     encode zstd gzip
 
+    # En-têtes de sécurité HTTP
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "strict-origin-when-cross-origin"
+        Permissions-Policy "camera=(), microphone=(), geolocation=()"
+        -Server
+    }
+
     # Reverse proxy vers le serveur Rust (HTTP interne)
     reverse_proxy flow-server:3001 {
         header_up Host {host}

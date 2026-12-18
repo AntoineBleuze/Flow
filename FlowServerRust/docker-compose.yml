@@ -5,11 +5,19 @@ services:
       dockerfile: Dockerfile
     container_name: flow-server
     restart: always
+    stop_grace_period: 20s
     mem_limit: 1024m
+    cpus: "1.5"
+    # Port 3001 lié uniquement en loopback (accès externe via Caddy HTTPS uniquement)
     ports:
-      - "3001:3001"
+      - "127.0.0.1:3001:3001"
     expose:
       - "3001"
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
     environment:
       - PORT=3001
       - IDFM_API_KEY=${IDFM_API_KEY}
@@ -30,6 +38,13 @@ services:
     image: caddy:2-alpine
     container_name: flow-caddy
     restart: always
+    mem_limit: 256m
+    cpus: "0.5"
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
     ports:
       - "80:80"
       - "443:443"

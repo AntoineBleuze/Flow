@@ -215,6 +215,19 @@ nonisolated struct SNCFStationsRegistryPayload: Codable, Sendable {
     let stations: [SNCFStationInfo]
 }
 
+nonisolated struct SNCFRailLineDTO: Codable, Sendable {
+    let code: String
+    let name: String
+    let isLGV: Bool
+    let colorHex: String
+    let bbox: [Double]
+    let polylines: [[[Double]]]
+}
+
+nonisolated struct SNCFRailLinesPayload: Codable, Sendable {
+    let lines: [SNCFRailLineDTO]
+}
+
 nonisolated struct SNCFStationInfo: Codable, Identifiable, Sendable, Equatable {
     var id: String { uicCode }
     let uicCode: String

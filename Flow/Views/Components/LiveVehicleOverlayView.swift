@@ -52,6 +52,7 @@ final class LiveVehicleOverlayView: OverlayPlatformBaseView {
     var isLiveEnabled: Bool = true {
         didSet {
             guard oldValue != isLiveEnabled else { return }
+            isHidden = !isLiveEnabled
             updateAnimationState()
         }
     }

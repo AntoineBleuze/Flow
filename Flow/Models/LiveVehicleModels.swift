@@ -132,6 +132,7 @@ nonisolated struct LiveVehicle: Identifiable, Sendable, Equatable {
     /// Coordonnées ordonnées du trajet complet de la mission (si connues) pour mise en surbrillance éventuelle.
     let busLineHintId: String?
     var vehicleJourneyId: String?
+    var cityId: FlowCityId = .paris
 
     init(
         id: String,
@@ -163,7 +164,8 @@ nonisolated struct LiveVehicle: Identifiable, Sendable, Equatable {
         delaySeconds: Int? = nil,
         rollingStockSummary: String? = nil,
         busLineHintId: String? = nil,
-        vehicleJourneyId: String? = nil
+        vehicleJourneyId: String? = nil,
+        cityId: FlowCityId = .paris
     ) {
         self.id = id
         self.tripId = tripId
@@ -195,6 +197,7 @@ nonisolated struct LiveVehicle: Identifiable, Sendable, Equatable {
         self.rollingStockSummary = rollingStockSummary
         self.busLineHintId = busLineHintId
         self.vehicleJourneyId = vehicleJourneyId
+        self.cityId = cityId
     }
 
     static func == (lhs: LiveVehicle, rhs: LiveVehicle) -> Bool {

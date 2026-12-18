@@ -190,6 +190,27 @@ struct MapStation: Identifiable, Equatable, Codable, Sendable {
     let city: String? // Ville de la station
     var prioritizedLine: StationLine? = nil  // Ligne cliquée à afficher en priorité
     let uicCode: String? // Code UIC SNCF optionnel (pour TER / TGV / plan des quais)
+    var cityId: FlowCityId = .paris // Réseau/ville d'appartenance (strictement isolé)
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, latitude, longitude, platforms, isHub, mainType, lines, city, prioritizedLine, uicCode, cityId
+    }
+
+    nonisolated init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        name = try container.decode(String.self, forKey: .name)
+        latitude = try container.decode(Double.self, forKey: .latitude)
+        longitude = try container.decode(Double.self, forKey: .longitude)
+        platforms = try container.decode([StopPoint].self, forKey: .platforms)
+        isHub = try container.decode(Bool.self, forKey: .isHub)
+        mainType = try container.decode(TransportType.self, forKey: .mainType)
+        lines = try container.decode([StationLine].self, forKey: .lines)
+        city = try container.decodeIfPresent(String.self, forKey: .city)
+        prioritizedLine = try container.decodeIfPresent(StationLine.self, forKey: .prioritizedLine)
+        uicCode = try container.decodeIfPresent(String.self, forKey: .uicCode)
+        cityId = try container.decodeIfPresent(FlowCityId.self, forKey: .cityId) ?? .paris
+    }
 
     nonisolated var coordinate: CLLocationCoordinate2D {
         CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
@@ -209,7 +230,8 @@ struct MapStation: Identifiable, Equatable, Codable, Sendable {
         lines: [StationLine],
         city: String? = nil,
         prioritizedLine: StationLine? = nil,
-        uicCode: String? = nil
+        uicCode: String? = nil,
+        cityId: FlowCityId = .paris
     ) {
         self.id = id
         self.name = name
@@ -222,6 +244,7 @@ struct MapStation: Identifiable, Equatable, Codable, Sendable {
         self.city = city
         self.prioritizedLine = prioritizedLine
         self.uicCode = uicCode
+        self.cityId = cityId
     }
 
     nonisolated func departureQueryIds(forLine lineName: String? = nil) -> [String] {
@@ -490,6 +513,18 @@ class MapDataService: ObservableObject {
     // Cache des couleurs de lignes (Nom -> Couleur)
     var lineColorCache: [String: Color] = [:]
 
+    private struct CityMapSnapshot {
+        let lines: [LineTrace]
+        let overlays: [ColoredPolyline]
+        let allStations: [MapStation]
+        let unmergedStations: [MapStation]
+        let majorHubs: [MapStation]
+    }
+
+    private var parisSnapshot: CityMapSnapshot?
+    private var regionalSnapshots: [FlowCityId: CityMapSnapshot] = [:]
+    private var cityLoadGeneration: UInt64 = 0
+
     private var isLoadingData: Bool = false
     private let busColorsLock = NSLock()
     private let regionalColorsLock = NSLock()
@@ -514,12 +549,12 @@ class MapDataService: ObservableObject {
 
     nonisolated private var stationsCacheURL: URL {
         FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
-            .appendingPathComponent("stationsCache_SwiftData_v5.json")
+            .appendingPathComponent("stationsCache_SwiftData_v6.json")
     }
 
     nonisolated private var colorsCacheURL: URL {
         FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
-            .appendingPathComponent("lineColorsCache.json")
+            .appendingPathComponent("parisLineColorsCache_v2.json")
     }
 
     nonisolated private var busColorsCacheV2URL: URL {
@@ -554,11 +589,21 @@ class MapDataService: ObservableObject {
             _ = self.loadColorsFromCache()
             
             DispatchQueue.main.async {
+                guard self.activeCityLoaded == .paris else { return }
                 self.unmergedStations = cached.unmergedStations
                 self.allStations = cached.allStations
                 self.visibleStations = cached.allStations
                 self.majorHubs = cached.allStations.filter { $0.isHub }
                 self.stationsRevision += 1
+                if !self.lines.isEmpty && !self.cachedOverlays.isEmpty {
+                    self.parisSnapshot = CityMapSnapshot(
+                        lines: self.lines,
+                        overlays: self.cachedOverlays,
+                        allStations: self.allStations,
+                        unmergedStations: self.unmergedStations,
+                        majorHubs: self.majorHubs
+                    )
+                }
             }
             FlowPerformanceProfiler.endInterval(token, detail: "stations=\(cached.allStations.count)")
             return true
@@ -570,6 +615,7 @@ class MapDataService: ObservableObject {
     }
 
     func cacheColors(from departures: [Departure]) {
+        guard activeCityLoaded == .paris else { return }
         var changed = false
         for dep in departures {
             guard let label = dep.displayInformations.label ?? dep.displayInformations.code,
@@ -591,6 +637,7 @@ class MapDataService: ObservableObject {
     }
 
     func cacheColorsFromDisruptions(_ disruptions: [Disruption]) {
+        guard activeCityLoaded == .paris else { return }
         var changed = false
         for disruption in disruptions {
             guard let impactedObjects = disruption.impactedObjects else { continue }
@@ -895,11 +942,10 @@ class MapDataService: ObservableObject {
                 print("🔄 Cache obsolète ou incomplet (\(traces.count) lignes), rechargement...")
                 return false
             }
-            let overlays = Self.buildOverlays(from: traces)
+            let overlays = Self.buildOverlays(from: traces, isParis: true)
             print("✅ Loaded \(traces.count) lines and \(overlays.count) overlays directly from cache")
             
             DispatchQueue.main.async {
-                self.lines = traces
                 for line in traces {
                     self.lineColorCache[line.name] = line.color
                 }
@@ -909,9 +955,20 @@ class MapDataService: ObservableObject {
                         self.lineColorCache[name] = Color(hex: hex)
                     }
                 }
+                LiveVehiclePositionService.shared.syncMapLines(from: traces)
+                guard self.activeCityLoaded == .paris else { return }
+                self.lines = traces
                 self.cachedOverlays = overlays
                 self.overlaysRevision += 1
-                LiveVehiclePositionService.shared.syncMapLines(from: traces)
+                if !self.allStations.isEmpty {
+                    self.parisSnapshot = CityMapSnapshot(
+                        lines: self.lines,
+                        overlays: self.cachedOverlays,
+                        allStations: self.allStations,
+                        unmergedStations: self.unmergedStations,
+                        majorHubs: self.majorHubs
+                    )
+                }
             }
             FlowPerformanceProfiler.endInterval(token, detail: "lines=\(traces.count),overlays=\(overlays.count)")
             return true
@@ -1182,6 +1239,13 @@ class MapDataService: ObservableObject {
 
     /// Recharge complètement la carte pour une nouvelle ville française.
     func reloadForCity(_ city: FlowCityId) {
+        if city == activeCityLoaded && !lines.isEmpty && !cachedOverlays.isEmpty && !allStations.isEmpty {
+            return
+        }
+
+        cityLoadGeneration &+= 1
+        let expectedGen = cityLoadGeneration
+
         regionalColorsLock.lock()
         activeCityCode = city
         if city == .paris {
@@ -1193,16 +1257,50 @@ class MapDataService: ObservableObject {
         isLoadingData = false
 
         if city == .paris {
+            if let snap = parisSnapshot, !snap.overlays.isEmpty, !snap.allStations.isEmpty {
+                lines = snap.lines
+                cachedOverlays = snap.overlays
+                allStations = snap.allStations
+                unmergedStations = snap.unmergedStations
+                visibleStations = snap.allStations
+                majorHubs = snap.majorHubs
+                colorsRevision += 1
+                overlaysRevision += 1
+                stationsRevision += 1
+                loadingProgress = 1.0
+                isLoadingData = false
+                LiveVehiclePositionService.shared.syncMapLines(from: snap.lines)
+                LiveVehiclePositionService.shared.prefetchLiveTrainsIfNeeded(for: .paris)
+                return
+            }
+
             lines = []
             cachedOverlays = []
             allStations = []
             unmergedStations = []
             visibleStations = []
             majorHubs = []
-            lineColorCache.removeAll()
+            colorsRevision += 1
             overlaysRevision += 1
             stationsRevision += 1
             loadParisData()
+            return
+        }
+
+        if let snap = regionalSnapshots[city], !snap.overlays.isEmpty, !snap.allStations.isEmpty {
+            lines = snap.lines
+            cachedOverlays = snap.overlays
+            allStations = snap.allStations
+            unmergedStations = snap.unmergedStations
+            visibleStations = snap.allStations
+            majorHubs = snap.majorHubs
+            colorsRevision += 1
+            overlaysRevision += 1
+            stationsRevision += 1
+            loadingProgress = 1.0
+            isLoadingData = false
+            LiveVehiclePositionService.shared.syncMapLines(from: snap.lines)
+            LiveVehiclePositionService.shared.prefetchLiveTrainsIfNeeded(for: city)
             return
         }
 
@@ -1213,6 +1311,7 @@ class MapDataService: ObservableObject {
             guard let self else { return }
             guard let payload = RegionalTransitService.shared.loadPayload(for: city) else {
                 await MainActor.run {
+                    guard self.cityLoadGeneration == expectedGen else { return }
                     self.isLoadingData = false
                     self.loadingProgress = 1.0
                 }
@@ -1249,13 +1348,18 @@ class MapDataService: ObservableObject {
             }
 
             self.regionalColorsLock.lock()
-            self.activeCityCode = city
-            self.regionalColorHexByKey = colorMap
+            if self.activeCityCode == city {
+                self.regionalColorHexByKey = colorMap
+            }
             self.regionalColorsLock.unlock()
+
+            // Ajout des tracés ferroviaires SNCF RFN autour de la métropole
+            let railTraces = Self.loadSNCFRailTraces(near: city.defaultCenter, radiusDeg: 0.45)
+            rawTraces.append(contentsOf: railTraces)
 
             let sortedTraces = rawTraces.sorted { $0.type.priority < $1.type.priority }
             let offsetLines = MapDataService.applyParallelCorridorOffsets(to: sortedTraces)
-            let overlays = MapDataService.buildOverlays(from: offsetLines)
+            let overlays = MapDataService.buildOverlays(from: offsetLines, isParis: false)
 
             var rawBuiltStations: [MapStation] = []
             rawBuiltStations.reserveCapacity(payload.stations.count)
@@ -1265,16 +1369,32 @@ class MapDataService: ObservableObject {
                 }
                 let mainType = stationLines.max(by: { $0.type.priority < $1.type.priority })?.type ?? .tram
                 let coord = CLLocationCoordinate2D(latitude: stDTO.lat, longitude: stDTO.lon)
-                let platforms: [StopPoint] = stationLines.enumerated().map { idx, sLine in
-                    let sid = idx < stDTO.stopIds.count ? stDTO.stopIds[idx] : "\(stDTO.id)_\(sLine.type.rawValue)_\(sLine.name)"
-                    return StopPoint(
-                        id: "regional:\(city.rawValue):\(sid)",
-                        stopAreaId: stDTO.id,
-                        name: stDTO.name,
-                        coordinate: coord,
-                        type: sLine.type,
-                        lineName: sLine.name
-                    )
+                let platforms: [StopPoint] = if !stDTO.stopIds.isEmpty {
+                    stDTO.stopIds.enumerated().map { idx, sid in
+                        let sLine = stationLines.isEmpty
+                            ? StationLine(name: "", type: mainType)
+                            : stationLines[idx % stationLines.count]
+                        return StopPoint(
+                            id: "regional:\(city.rawValue):\(sid)",
+                            stopAreaId: stDTO.id,
+                            name: stDTO.name,
+                            coordinate: coord,
+                            type: sLine.type,
+                            lineName: sLine.name
+                        )
+                    }
+                } else {
+                    stationLines.map { sLine in
+                        let sid = "\(stDTO.id)_\(sLine.type.rawValue)_\(sLine.name)"
+                        return StopPoint(
+                            id: "regional:\(city.rawValue):\(sid)",
+                            stopAreaId: stDTO.id,
+                            name: stDTO.name,
+                            coordinate: coord,
+                            type: sLine.type,
+                            lineName: sLine.name
+                        )
+                    }
                 }
                 let isHub = stationLines.count >= 2 || (stDTO.uicCode != nil && !stDTO.uicCode!.isEmpty)
                 rawBuiltStations.append(
@@ -1287,32 +1407,97 @@ class MapDataService: ObservableObject {
                         mainType: mainType,
                         lines: stationLines,
                         city: payload.name,
-                        uicCode: stDTO.uicCode
+                        uicCode: stDTO.uicCode,
+                        cityId: city
                     )
                 )
             }
             let builtStations = MapDataService.snapStationsToPolylines(
                 rawBuiltStations,
                 lines: offsetLines,
-                platformLookup: [:]
+                platformLookup: [:],
+                includeBusLines: true
             )
 
             await MainActor.run {
-                self.lineColorCache = colorMap.mapValues { Color(hex: $0) }
+                let snapshot = CityMapSnapshot(
+                    lines: offsetLines,
+                    overlays: overlays,
+                    allStations: builtStations,
+                    unmergedStations: builtStations,
+                    majorHubs: builtStations.filter { $0.isHub }
+                )
+                self.regionalSnapshots[city] = snapshot
+
+                guard self.cityLoadGeneration == expectedGen, self.activeCityLoaded == city else {
+                    return
+                }
+
                 self.lines = offsetLines
                 self.cachedOverlays = overlays
                 self.unmergedStations = builtStations
                 self.allStations = builtStations
                 self.visibleStations = builtStations
-                self.majorHubs = builtStations.filter { $0.isHub }
+                self.majorHubs = snapshot.majorHubs
                 self.colorsRevision += 1
                 self.overlaysRevision += 1
                 self.stationsRevision += 1
                 self.loadingProgress = 1.0
                 self.isLoadingData = false
+                LiveVehiclePositionService.shared.syncMapLines(from: offsetLines)
+                LiveVehiclePositionService.shared.prefetchLiveTrainsIfNeeded(for: city)
                 print("✅ [MapDataService] Réseau \(city.displayName) chargé: \(offsetLines.count) lignes, \(builtStations.count) stations")
             }
         }
+    }
+
+    nonisolated private static func loadSNCFRailTraces(near center: CLLocationCoordinate2D, radiusDeg: Double) -> [LineTrace] {
+        let candidates: [URL?] = [
+            Bundle.main.url(forResource: "sncf_rail_lines", withExtension: "json"),
+            Bundle.main.url(forResource: "sncf_rail_lines", withExtension: "json", subdirectory: "Data"),
+            Bundle.main.url(forResource: "sncf_rail_lines", withExtension: "json", subdirectory: "Flow/Data")
+        ]
+        guard let url = candidates.compactMap({ $0 }).first,
+              let data = try? Data(contentsOf: url),
+              let payload = try? JSONDecoder().decode(SNCFRailLinesPayload.self, from: data) else {
+            return []
+        }
+
+        let minLat = center.latitude - radiusDeg
+        let maxLat = center.latitude + radiusDeg
+        let minLon = center.longitude - radiusDeg
+        let maxLon = center.longitude + radiusDeg
+
+        var traces: [LineTrace] = []
+        for line in payload.lines {
+            guard line.bbox.count == 4 else { continue }
+            let bMinLat = line.bbox[0], bMinLon = line.bbox[1], bMaxLat = line.bbox[2], bMaxLon = line.bbox[3]
+            guard bMaxLat >= minLat && bMinLat <= maxLat && bMaxLon >= minLon && bMinLon <= maxLon else { continue }
+
+            let mkPolylines = line.polylines.compactMap { coords -> MKPolyline? in
+                let clCoords = coords.compactMap { pair -> CLLocationCoordinate2D? in
+                    guard pair.count >= 2 else { return nil }
+                    let lat = pair[1], lon = pair[0]
+                    guard lat >= minLat - 0.15 && lat <= maxLat + 0.15 && lon >= minLon - 0.15 && lon <= maxLon + 0.15 else {
+                        return nil
+                    }
+                    return CLLocationCoordinate2D(latitude: lat, longitude: lon)
+                }
+                guard clCoords.count >= 2 else { return nil }
+                return MKPolyline(coordinates: clCoords, count: clCoords.count)
+            }
+            guard !mkPolylines.isEmpty else { continue }
+            traces.append(
+                LineTrace(
+                    id: "sncf_rfn_\(line.code)",
+                    name: "TER/TGV",
+                    color: Color(hex: line.colorHex),
+                    polylines: mkPolylines,
+                    type: .train
+                )
+            )
+        }
+        return traces
     }
 
     private func loadParisData() {
@@ -3181,7 +3366,7 @@ class MapDataService: ObservableObject {
             }.value
         }
 
-        let resolvedColor = preferredColor ?? matchingTrace?.color ?? resolveLineColor(lineName, type: type)
+        let resolvedColor = preferredColor ?? matchingTrace?.color ?? resolveLineColor(lineName, type: type, cityId: activeCityLoaded)
         return FocusedLinePreview(
             id: "\(type.rawValue)__\(lineName)",
             lineName: lineName,
@@ -3189,7 +3374,8 @@ class MapDataService: ObservableObject {
             color: resolvedColor,
             polylines: polylines,
             stops: stops,
-            showDirectionArrows: showDirectionArrows
+            showDirectionArrows: showDirectionArrows,
+            cityId: activeCityLoaded
         )
     }
 
@@ -3198,12 +3384,14 @@ class MapDataService: ObservableObject {
         let center = region.center
         let span = region.span
 
+        let activeCity = self.activeCityLoaded
         let allStationsSnapshot = self.allStations
         let majorHubsSnapshot = self.majorHubs
         let activeCats = self.activeCategories
         let favoriteIds = FavoritesService.shared.favoriteStationIds
         let busEnabled = activeCats.contains("Bus")
         let container = SwiftDataStack.shared.container
+        let isBusPrimaryNetwork = (activeCity == .toulon)
 
         return await Task.detached(priority: .userInitiated) {
             let margin = 0.006
@@ -3213,8 +3401,9 @@ class MapDataService: ObservableObject {
             let maxLon = center.longitude + span.longitudeDelta / 2 + margin
 
             var filtered: [MapStation]
-            if span.latitudeDelta < 0.05 || majorHubsSnapshot.isEmpty || allStationsSnapshot.isEmpty {
-                let source = (span.latitudeDelta < 0.05 || majorHubsSnapshot.isEmpty) ? allStationsSnapshot : majorHubsSnapshot
+            let allStationsZoomThreshold: CLLocationDegrees = (activeCity == .paris) ? 0.05 : 0.22
+            if span.latitudeDelta < allStationsZoomThreshold || majorHubsSnapshot.isEmpty || allStationsSnapshot.isEmpty {
+                let source = (span.latitudeDelta < allStationsZoomThreshold || majorHubsSnapshot.isEmpty) ? allStationsSnapshot : majorHubsSnapshot
                 filtered = source.filter { station in
                     let lat = station.coordinate.latitude
                     let lon = station.coordinate.longitude
@@ -3225,11 +3414,11 @@ class MapDataService: ObservableObject {
                     let lat = station.coordinate.latitude
                     let lon = station.coordinate.longitude
                     guard lat >= minLat && lat <= maxLat && lon >= minLon && lon <= maxLon else { return false }
-                    return station.isHub || Self.matchingMegaPoleRule(for: station) != nil
+                    return station.isHub || (activeCity == .paris && Self.matchingMegaPoleRule(for: station) != nil)
                 }
             }
 
-            if span.latitudeDelta < 0.012 && busEnabled {
+            if activeCity == .paris && span.latitudeDelta < 0.012 && busEnabled {
                 let busStations = await TransportDataImporter.fetchBusStationsBackground(
                     container: container,
                     minLat: minLat,
@@ -3242,6 +3431,7 @@ class MapDataService: ObservableObject {
 
             return filtered.filter { station in
                 favoriteIds.contains(station.id) ||
+                isBusPrimaryNetwork ||
                 station.lines.contains { Self.isLineTypeEnabled($0.type, activeCategories: activeCats) }
             }
         }.value
@@ -3252,11 +3442,13 @@ class MapDataService: ObservableObject {
         let center = region.center
         let span = region.span
         let delta = span.latitudeDelta
+        let activeCity = self.activeCityLoaded
+        let threshold: CLLocationDegrees = (activeCity == .paris) ? 0.05 : 0.22
 
         // On utilise une Task détachée pour ne pas bloquer le thread appelant
         Task.detached(priority: .userInitiated) {
             let source: [MapStation]
-            if delta < 0.05 {
+            if delta < threshold {
                 source = await self.allStations
             } else {
                 source = await self.majorHubs
@@ -3274,7 +3466,7 @@ class MapDataService: ObservableObject {
                 return lat >= minLat && lat <= maxLat && lon >= minLon && lon <= maxLon
             }
 
-            if delta < 0.012 {
+            if activeCity == .paris && delta < 0.012 {
                 let busStations = await self.fetchBusStations(in: minLat, maxLat: maxLat, minLon: minLon, maxLon: maxLon)
                 filtered = self.mergeBusStationsIntoRailStations(railStations: filtered, busStations: busStations)
             }
@@ -3358,13 +3550,13 @@ class MapDataService: ObservableObject {
 
     // MARK: - Overlay Precalculation (Anti-Freeze)
 
-    nonisolated static func buildOverlays(from lines: [LineTrace]) -> [ColoredPolyline] {
+    nonisolated static func buildOverlays(from lines: [LineTrace], isParis: Bool = true) -> [ColoredPolyline] {
         let sortedLines = lines.sorted { $0.type.priority < $1.type.priority }
         var casingOverlays: [ColoredPolyline] = []
         var fillOverlays: [ColoredPolyline] = []
 
         for line in sortedLines {
-            let isDashedLine = line.isDashed || ["15", "16", "17", "18"].contains(line.name)
+            let isDashedLine = line.isDashed || (isParis && line.type == .metro && ["15", "16", "17", "18"].contains(line.name))
             let platformColor = MapPlatformColor(line.color)
 
             for polyline in line.polylines {
@@ -3448,17 +3640,32 @@ class MapDataService: ObservableObject {
         FlowPerformanceProfiler.endInterval(token, detail: "overlays=\(calculatedOverlays.count),persisted=\(shouldPersistCache)")
 
         await MainActor.run {
+            let snapshot = CityMapSnapshot(
+                lines: offsetLines,
+                overlays: calculatedOverlays,
+                allStations: snappedAll,
+                unmergedStations: snappedUnmerged,
+                majorHubs: snappedAll.filter { $0.isHub }
+            )
+            self.parisSnapshot = snapshot
+            LiveVehiclePositionService.shared.syncMapLines(from: offsetLines)
+            LiveVehiclePositionService.shared.prefetchLiveTrainsIfNeeded(for: .paris)
+
+            guard self.activeCityLoaded == .paris else {
+                self.isLoadingData = false
+                return
+            }
+
             self.lines = offsetLines
             self.cachedOverlays = calculatedOverlays
             self.overlaysRevision += 1
             self.allStations = snappedAll
             self.unmergedStations = snappedUnmerged
-            self.majorHubs = snappedAll.filter { $0.isHub }
+            self.majorHubs = snapshot.majorHubs
             self.visibleStations = snappedAll
             self.stationsRevision += 1
             self.loadingProgress = 1.0
             self.isLoadingData = false
-            LiveVehiclePositionService.shared.syncMapLines(from: offsetLines)
         }
     }
 
@@ -4425,7 +4632,8 @@ class MapDataService: ObservableObject {
     nonisolated static func snapStationsToPolylines(
         _ stations: [MapStation],
         lines: [LineTrace],
-        platformLookup providedLookup: [String: [PlatformLookupEntry]]? = nil
+        platformLookup providedLookup: [String: [PlatformLookupEntry]]? = nil,
+        includeBusLines: Bool = false
     ) -> [MapStation] {
         guard !stations.isEmpty, !lines.isEmpty else { return stations }
 
@@ -4444,7 +4652,7 @@ class MapDataService: ObservableObject {
             DispatchQueue.concurrentPerform(iterations: stations.count) { stationIdx in
                 let station = stations[stationIdx]
                 let railLines = station.lines.filter {
-                    $0.type == .metro || $0.type == .rer || $0.type == .tram || $0.type == .transilien || $0.type == .cable
+                    $0.type == .metro || $0.type == .rer || $0.type == .tram || $0.type == .transilien || $0.type == .cable || (includeBusLines && $0.type == .bus)
                 }
                 guard !railLines.isEmpty else {
                     buffer.initializeElement(at: stationIdx, to: station)
@@ -4457,7 +4665,7 @@ class MapDataService: ObservableObject {
                 var snappedLineKeys: Set<String> = []
 
                 for platform in station.platforms {
-                    guard platform.type != .bus else {
+                    guard includeBusLines || platform.type != .bus else {
                         updatedPlatforms.append(platform)
                         continue
                     }
@@ -4616,7 +4824,8 @@ class MapDataService: ObservableObject {
                     lines: station.lines,
                     city: station.city,
                     prioritizedLine: station.prioritizedLine,
-                    uicCode: station.uicCode
+                    uicCode: station.uicCode,
+                    cityId: station.cityId
                 ))
             }
             initializedCount = stations.count
@@ -5145,7 +5354,7 @@ class MapDataService: ObservableObject {
             let hubs = updatedAll.filter { $0.isHub }
 
             await MainActor.run {
-                guard let self else { return }
+                guard let self, self.activeCityLoaded == .paris else { return }
                 self.lines.append(contentsOf: newLines)
                 for line in newLines {
                     self.lineColorCache[line.name] = line.color
