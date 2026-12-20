@@ -627,6 +627,31 @@ pub async fn refresh_siri_global(state: Arc<AppState>) {
 }
 
 /// Interroge l'API SIRI Lite StopMonitoring unitaire (1 000 000 req/j) pour un point d'arrêt.
+fn to_siri_monitoring_ref(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("stop_point:")
+        .or_else(|| trimmed.strip_prefix("stop_area:"))
+        .unwrap_or(trimmed);
+    if stripped.starts_with("STIF:") {
+        return stripped.to_string();
+    }
+    let is_area = trimmed.to_ascii_lowercase().contains("stop_area")
+        || trimmed.to_ascii_lowercase().contains("stoparea");
+    if let Some(num) = stripped
+        .rsplit(':')
+        .find(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+    {
+        if is_area {
+            format!("STIF:StopArea:SP:{}:", num)
+        } else {
+            format!("STIF:StopPoint:Q:{}:", num)
+        }
+    } else {
+        stripped.to_string()
+    }
+}
+
 pub async fn fetch_siri_unitary_stop(
     state: &Arc<AppState>,
     monitoring_ref: &str,
@@ -634,11 +659,12 @@ pub async fn fetch_siri_unitary_stop(
     let qb = bucket(PrimBucket::SiriUnitary);
     let req_ms = now_ms();
     qb.try_acquire(req_ms)?;
+    let siri_ref = to_siri_monitoring_ref(monitoring_ref);
 
     let resp = state
         .http
         .get(SIRI_STOP_MONITORING_URL)
-        .query(&[("MonitoringRef", monitoring_ref)])
+        .query(&[("MonitoringRef", siri_ref.as_str())])
         .header("apiKey", &state.api_key)
         .timeout(Duration::from_secs(10))
         .send()
