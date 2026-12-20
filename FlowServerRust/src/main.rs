@@ -3077,7 +3077,11 @@ async fn main() {
     let initial_elevators =
         load_elevators_from_disk(&elevators_cache_file, &elevators_file).unwrap_or_default();
 
-    let http_client = Client::new();
+    let http_client = Client::builder()
+        .pool_max_idle_per_host(64)
+        .tcp_nodelay(true)
+        .build()
+        .unwrap_or_else(|_| Client::new());
     let regional_keys = regional::RegionalKeys::from_env();
     let regional_state = Arc::new(regional::RegionalState::new(http_client.clone(), regional_keys));
     let lm_studio_state = Arc::new(lm_studio::LmStudioState::new(http_client.clone()));
