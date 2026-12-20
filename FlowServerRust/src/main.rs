@@ -999,7 +999,8 @@ async fn refresh_stop(state: &Arc<AppState>, stop_id: &str) {
             }
         }
         if let Some(stop_name) = resolved_stop_name {
-            let theo_deps = sched.lookup_departures(&stop_name, now, &covered, 24);
+            let overlay = state.disruptions.read().await.clone();
+            let theo_deps = sched.lookup_departures(&stop_name, now, &covered, &overlay, 24);
             if !theo_deps.is_empty() {
                 deps.extend(theo_deps);
             }
@@ -2992,9 +2993,6 @@ async fn refresh_theoretical_live_trains(state: &Arc<AppState>) {
     let now = now_ms();
     let overlay = state.disruptions.read().await.clone();
     let pairs = sched.active_trains(now, &overlay);
-    if pairs.is_empty() {
-        return;
-    }
 
     let mut recs = Vec::with_capacity(pairs.len());
     let mut timetables = Vec::with_capacity(pairs.len());
@@ -3003,7 +3001,9 @@ async fn refresh_theoretical_live_trains(state: &Arc<AppState>) {
         timetables.push(tt);
     }
 
-    let _ = state.timetable_cache.put_batch(timetables).await;
+    if !timetables.is_empty() {
+        let _ = state.timetable_cache.put_batch(timetables).await;
+    }
 
     let topo = topology::idf_topology();
     let delta = {

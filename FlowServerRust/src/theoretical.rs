@@ -5,7 +5,7 @@ use crate::live_trains::validator::{
     compact_window_stops, compute_train_fingerprint, paris_midnight_epoch_ms,
     paris_secs_from_epoch_ms, secs_to_hhmmss,
 };
-use crate::topology::normalize_stop_name;
+use crate::topology::{idf_topology, normalize_stop_name};
 use chrono::{DateTime, Datelike, Utc};
 use chrono_tz::Europe::Paris;
 use serde_json::{json, Value};
@@ -362,6 +362,7 @@ impl TheoreticalSchedule {
         let shift_back = now_s < 4 * 3600;
         let midnight_ms = paris_midnight_epoch_ms(now_epoch_ms, shift_back);
 
+        let topo = idf_topology();
         let mut out = Vec::with_capacity(1024);
 
         for trip in &self.trips {
@@ -369,6 +370,35 @@ impl TheoreticalSchedule {
                 continue;
             }
             let line = &self.lines[trip.line_idx as usize];
+            if overlay.is_line_closed(&line.code) {
+                continue;
+            }
+
+            // Vérifier si le segment courant du train théorique traverse une coupure travaux
+            let slice = &self.trip_conns[trip.start as usize..(trip.start as usize + trip.len as usize)];
+            if !slice.is_empty() && !overlay.blocked_segments_for_line(&line.code).is_empty() {
+                let current_conn = slice
+                    .iter()
+                    .find(|c| eval_now_s >= c.dep_s - 30 && eval_now_s <= c.arr_s + 30);
+                if let Some(c) = current_conn {
+                    let dep_name = &self.stops[c.dep_stop as usize].name;
+                    let arr_name = &self.stops[c.arr_stop as usize].name;
+                    if let (Some(idx_a), Some(idx_b)) = (
+                        topo.stop_index_on_line(&line.code, "", dep_name),
+                        topo.stop_index_on_line(&line.code, "", arr_name),
+                    ) {
+                        if overlay.crosses_blocked_segment(&line.code, idx_a, idx_b) {
+                            continue;
+                        }
+                    }
+                    if overlay.is_stop_closed(&line.code, dep_name)
+                        && overlay.is_stop_closed(&line.code, arr_name)
+                    {
+                        continue;
+                    }
+                }
+            }
+
             let full_stops = self.build_full_stops(trip, &line.code, overlay);
             if full_stops.len() < 2 {
                 continue;
@@ -440,6 +470,7 @@ impl TheoreticalSchedule {
         stop_name: &str,
         now_epoch_ms: u64,
         covered_line_dirs: &HashSet<(String, String)>,
+        overlay: &DisruptionOverlay,
         limit: usize,
     ) -> Vec<Value> {
         let norm = normalize_stop_name(stop_name);
@@ -490,7 +521,14 @@ impl TheoreticalSchedule {
             let terminus = &self.stops[last_conn.arr_stop as usize];
 
             let line_upper = line.code.to_uppercase();
+            if overlay.is_line_closed(&line_upper) {
+                continue;
+            }
             if covered_line_dirs.contains(&(line_upper.clone(), terminus.norm_name.clone())) {
+                continue;
+            }
+            let conn_check = &self.trip_conns[(trip.start as usize) + (rel_idx as usize)];
+            if overlay.is_stop_closed(&line_upper, &self.stops[conn_check.dep_stop as usize].name) {
                 continue;
             }
             if !seen.insert((line_upper, terminus.norm_name.clone(), dep_s / 60)) {
@@ -586,7 +624,7 @@ mod tests {
 
         let mut covered = HashSet::new();
         covered.insert(("4".to_string(), normalize_stop_name("Bagneux - Lucie Aubrac")));
-        let deps = sched.lookup_departures("Châtelet", noon_ms, &covered, 20);
+        let deps = sched.lookup_departures("Châtelet", noon_ms, &covered, &overlay, 20);
         assert!(!deps.is_empty());
         assert!(deps
             .iter()
@@ -596,5 +634,26 @@ mod tests {
                 && normalize_stop_name(d["display_informations"]["direction"].as_str().unwrap_or(""))
                     == normalize_stop_name("Bagneux - Lucie Aubrac")
         }));
+
+        // Vérifier que les travaux fermant toute une ligne suppriment ses trains et départs théoriques
+        let mut closed_overlay = DisruptionOverlay::default();
+        closed_overlay.update_from_navitia_disruptions(
+            &[json!({
+                "id": "closed-m14",
+                "status": "active",
+                "cause": "travaux",
+                "severity": { "effect": "NO_SERVICE" },
+                "messages": [{ "text": "Trafic interrompu sur l'ensemble de la ligne pour travaux" }],
+                "impacted_objects": [{ "pt_object": { "line": { "code": "14" } } }]
+            })],
+            idf_topology(),
+            noon_ms,
+        );
+        let active_closed = sched.active_trains(noon_ms, &closed_overlay);
+        assert!(active_closed.iter().all(|(r, _)| r.line_code != "14"));
+        let deps_closed = sched.lookup_departures("Châtelet", noon_ms, &covered, &closed_overlay, 40);
+        assert!(deps_closed
+            .iter()
+            .all(|d| d["display_informations"]["label"] != "14"));
     }
 }
