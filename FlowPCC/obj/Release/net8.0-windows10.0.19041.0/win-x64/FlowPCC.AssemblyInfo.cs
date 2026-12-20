@@ -13,7 +13,7 @@ using System.Reflection;
 [assembly: System.Reflection.AssemblyCompanyAttribute("FlowPCC")]
 [assembly: System.Reflection.AssemblyConfigurationAttribute("Release")]
 [assembly: System.Reflection.AssemblyFileVersionAttribute("1.0.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+f6288533cd471059ea8eaf301c03bdfcd2abda96")]
+[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+36aa3da63ee328cb0301616486a52d34e3858ffa")]
 [assembly: System.Reflection.AssemblyProductAttribute("FlowPCC")]
 [assembly: System.Reflection.AssemblyTitleAttribute("FlowPCC")]
 [assembly: System.Reflection.AssemblyVersionAttribute("1.0.0.0")]
