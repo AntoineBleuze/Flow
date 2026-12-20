@@ -11,6 +11,7 @@ struct JourneyCard: View {
                 Text(formatTime(journey.departure_date_time ?? ""))
                     .font(.title3)
                     .fontWeight(.bold)
+                    .monospacedDigit()
                     .foregroundColor(.primary)
                 
                 Image(systemName: "arrow.right")
@@ -20,6 +21,7 @@ struct JourneyCard: View {
                 Text(formatTime(journey.arrival_date_time ?? ""))
                     .font(.title3)
                     .fontWeight(.bold)
+                    .monospacedDigit()
                     .foregroundColor(.primary)
                 
                 Spacer()
@@ -31,6 +33,7 @@ struct JourneyCard: View {
                     Text(formatDuration(journey.duration ?? 0))
                         .font(.subheadline)
                         .fontWeight(.semibold)
+                        .monospacedDigit()
                 }
                 .foregroundColor(isSelected ? .white : .blue)
                 .padding(.horizontal, 8)
@@ -68,10 +71,9 @@ struct JourneyCard: View {
             }
         }
         .padding()
-        .background(.ultraThinMaterial)
-        .clipShape(RoundedRectangle(cornerRadius: 16))
+        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: FlowTheme.standardCornerRadius, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 16)
+            RoundedRectangle(cornerRadius: FlowTheme.standardCornerRadius, style: .continuous)
                 .stroke(isSelected ? Color.blue : Color.clear, lineWidth: 2)
         )
         .padding(.horizontal)

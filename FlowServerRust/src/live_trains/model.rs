@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 pub enum TrainSource {
     SiriGlobal,
     SiriUnitary,
+    Theoretical,
     Navitia,
 }
 
@@ -17,7 +18,7 @@ pub enum DataSource {
     TheoreticalOnly,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LiveStop {
     pub id: String,
     #[serde(skip_serializing_if = "Option::is_none")]

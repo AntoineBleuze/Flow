@@ -1,6 +1,9 @@
 use crate::disruptions::DisruptionOverlay;
-use crate::live_trains::model::{DeltaOp, LiveTrainRecord, LiveTrainsDelta, TrainSource};
-use crate::live_trains::validator::compute_train_fingerprint;
+use crate::live_trains::model::{DataSource, DeltaOp, LiveStop, LiveTrainRecord, LiveTrainsDelta, TrainSource};
+use crate::live_trains::validator::{
+    compact_window_stops, compute_schedule_bounds, compute_train_fingerprint, hhmmss_to_secs,
+    merge_past_and_future_stops, paris_secs_from_epoch_ms, secs_to_hhmmss,
+};
 use crate::topology::{normalize_stop_name, IdfTopology};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -186,6 +189,9 @@ impl LiveTrainsRegistry {
                     }
                 }
             }
+            // Conserver le dernier arrêt déjà dépassé pour garder l'ancre d'interpolation, puis compacter à <= 5 arrêts en RAM
+            let merged = merge_past_and_future_stops(&existing.stops, std::mem::take(&mut rec.stops));
+            rec.stops = compact_window_stops(&merged, now_epoch_ms);
             rec.fingerprint = compute_train_fingerprint(rec.mission_code.as_deref(), &rec.stops);
 
             let meta_changed = rec.data_source != existing.data_source
@@ -256,7 +262,29 @@ impl LiveTrainsRegistry {
         }
 
         let mut seen_ids = HashSet::with_capacity(fresh_trains.len());
-        for rec in fresh_trains {
+        for mut rec in fresh_trains {
+            if source == TrainSource::Theoretical
+                && self.has_matching_realtime_train(&rec, now_epoch_ms)
+            {
+                continue;
+            }
+            if source == TrainSource::SiriGlobal {
+                if let Some(theo) = self.find_and_remove_matching_theoretical(&rec, now_epoch_ms, &mut removed) {
+                    // Préserver les horaires théoriques de référence sur les arrêts communs
+                    for st in rec.stops.iter_mut() {
+                        let st_norm = normalize_stop_name(&st.name);
+                        if let Some(t_st) = theo.stops.iter().find(|ts| normalize_stop_name(&ts.name) == st_norm) {
+                            if st.base_arrival_time.is_none() {
+                                st.base_arrival_time = t_st.base_arrival_time.clone();
+                            }
+                            if st.base_departure_time.is_none() {
+                                st.base_departure_time = t_st.base_departure_time.clone();
+                            }
+                        }
+                    }
+                    rec.fingerprint = compute_train_fingerprint(rec.mission_code.as_deref(), &rec.stops);
+                }
+            }
             seen_ids.insert(rec.id.clone());
             match self.upsert_train_inner(rec, now_epoch_ms, overlay_ctx) {
                 Some(DeltaOp::Added(v)) => added.push(v),
@@ -265,19 +293,28 @@ impl LiveTrainsRegistry {
             }
         }
 
-        let vanished: Vec<(String, String)> = self
+        let vanished: Vec<String> = self
             .trains
             .iter()
-            .filter(|(id, rec)| rec.source == source && !seen_ids.contains(*id))
-            .map(|(id, rec)| (id.clone(), rec.vehicle_journey_id.clone()))
+            .filter(|(id, rec)| {
+                if source == TrainSource::Theoretical {
+                    // Ne pas supprimer un train théorique déjà calibré en temps réel
+                    rec.source == TrainSource::Theoretical
+                        && rec.data_source == DataSource::TheoreticalOnly
+                        && !seen_ids.contains(*id)
+                } else {
+                    rec.source == source && !seen_ids.contains(*id)
+                }
+            })
+            .map(|(id, _)| id.clone())
             .collect();
 
         if !vanished.is_empty() {
             self.version += 1;
             let new_ver = self.version;
-            for (id, vj_id) in vanished {
+            for id in vanished {
                 self.trains.remove(&id);
-                self.recently_expired.insert(vj_id, now_epoch_ms);
+                // Ne pas bloquer dans recently_expired : un train disparu d'un cycle SIRI peut revenir au cycle suivant
                 self.push_removed_history(new_ver, id.clone());
                 removed.push(id);
             }
@@ -292,6 +329,169 @@ impl LiveTrainsRegistry {
             updated,
             removed,
         }
+    }
+
+    fn stop_time_secs_with_midnight(st: &LiveStop, eval_now_s: i32) -> Option<i32> {
+        let raw = st
+            .departure_time
+            .as_deref()
+            .or(st.arrival_time.as_deref())
+            .and_then(hhmmss_to_secs)?;
+        if eval_now_s >= 86_400 && raw < 6 * 3600 {
+            Some(raw + 86_400)
+        } else {
+            Some(raw)
+        }
+    }
+
+    fn eval_now_secs(now_epoch_ms: u64) -> i32 {
+        let s = paris_secs_from_epoch_ms(now_epoch_ms);
+        if s < 4 * 3600 { s + 86_400 } else { s }
+    }
+
+    fn has_matching_realtime_train(&self, theo: &LiveTrainRecord, now_epoch_ms: u64) -> bool {
+        let eval_now = Self::eval_now_secs(now_epoch_ms);
+        let theo_line = theo.line_code.to_uppercase();
+        let theo_term = normalize_stop_name(&theo.terminus_name);
+        let Some(theo_ref_stop) = theo.stops.first() else {
+            return false;
+        };
+        let theo_ref_norm = normalize_stop_name(&theo_ref_stop.name);
+        let Some(theo_ref_s) = Self::stop_time_secs_with_midnight(theo_ref_stop, eval_now) else {
+            return false;
+        };
+
+        self.trains.values().any(|rt| {
+            if rt.source == TrainSource::Theoretical && rt.data_source == DataSource::TheoreticalOnly {
+                return false;
+            }
+            if rt.line_code.to_uppercase() != theo_line {
+                return false;
+            }
+            let rt_term = normalize_stop_name(&rt.terminus_name);
+            if !rt_term.is_empty() && !theo_term.is_empty() && rt_term != theo_term {
+                return false;
+            }
+            if let Some(rt_stop) = rt.stops.iter().find(|s| normalize_stop_name(&s.name) == theo_ref_norm) {
+                if let Some(rt_s) = Self::stop_time_secs_with_midnight(rt_stop, eval_now) {
+                    return (rt_s - theo_ref_s).abs() <= 360;
+                }
+            }
+            false
+        })
+    }
+
+    fn find_and_remove_matching_theoretical(
+        &mut self,
+        rt: &LiveTrainRecord,
+        now_epoch_ms: u64,
+        removed_out: &mut Vec<String>,
+    ) -> Option<LiveTrainRecord> {
+        let eval_now = Self::eval_now_secs(now_epoch_ms);
+        let rt_line = rt.line_code.to_uppercase();
+        let rt_term = normalize_stop_name(&rt.terminus_name);
+        let ref_stop = rt.stops.first()?;
+        let ref_norm = normalize_stop_name(&ref_stop.name);
+        let rt_s = Self::stop_time_secs_with_midnight(ref_stop, eval_now)?;
+
+        let best_id = self
+            .trains
+            .iter()
+            .filter(|(_, t)| {
+                t.source == TrainSource::Theoretical
+                    && t.line_code.to_uppercase() == rt_line
+                    && (rt_term.is_empty() || normalize_stop_name(&t.terminus_name) == rt_term)
+            })
+            .filter_map(|(id, t)| {
+                let ts = t
+                    .stops
+                    .iter()
+                    .find(|s| normalize_stop_name(&s.name) == ref_norm)
+                    .and_then(|s| Self::stop_time_secs_with_midnight(s, eval_now))?;
+                let diff = (rt_s - ts).abs();
+                (diff <= 360).then_some((id.clone(), diff))
+            })
+            .min_by_key(|(_, d)| *d)
+            .map(|(id, _)| id)?;
+
+        let removed_rec = self.trains.remove(&best_id)?;
+        self.version += 1;
+        let ver = self.version;
+        self.push_removed_history(ver, best_id.clone());
+        removed_out.push(best_id);
+        Some(removed_rec)
+    }
+
+    /// Calibre un train théorique (ou déjà calibré) à partir d'un passage SIRI StopMonitoring :
+    /// décale ses horaires de `delay_s = rt_secs - base_s` en conservant `base_*`.
+    pub fn calibrate_theoretical_train_from_stop(
+        &mut self,
+        line_code: &str,
+        dest_name: &str,
+        obs_stop_name: &str,
+        rt_secs: i32,
+        now_epoch_ms: u64,
+    ) -> Option<(String, i32, Value)> {
+        let eval_now = Self::eval_now_secs(now_epoch_ms);
+        let line_up = line_code.trim().to_uppercase();
+        let dest_norm = normalize_stop_name(dest_name);
+        let obs_norm = normalize_stop_name(obs_stop_name);
+        if line_up.is_empty() || obs_norm.is_empty() {
+            return None;
+        }
+
+        let best = self
+            .trains
+            .iter()
+            .filter(|(_, t)| {
+                t.source == TrainSource::Theoretical
+                    && t.line_code.to_uppercase() == line_up
+                    && (dest_norm.is_empty() || normalize_stop_name(&t.terminus_name) == dest_norm)
+            })
+            .filter_map(|(id, t)| {
+                let st = t.stops.iter().find(|s| normalize_stop_name(&s.name) == obs_norm)?;
+                let base_s = st
+                    .base_departure_time
+                    .as_deref()
+                    .or(st.base_arrival_time.as_deref())
+                    .or(st.departure_time.as_deref())
+                    .and_then(hhmmss_to_secs)?;
+                let base_adj = if eval_now >= 86_400 && base_s < 6 * 3600 {
+                    base_s + 86_400
+                } else {
+                    base_s
+                };
+                let diff = (rt_secs - base_adj).abs();
+                (diff <= 360).then_some((id.clone(), rt_secs - base_adj, diff))
+            })
+            .min_by_key(|(_, _, diff)| *diff)?;
+
+        let (train_id, delay_s, _) = best;
+        self.version += 1;
+        let new_ver = self.version;
+        let rec = self.trains.get_mut(&train_id)?;
+
+        for st in rec.stops.iter_mut() {
+            if let Some(base_arr) = st.base_arrival_time.as_deref().and_then(hhmmss_to_secs) {
+                st.arrival_time = Some(secs_to_hhmmss(base_arr + delay_s));
+            }
+            if let Some(base_dep) = st.base_departure_time.as_deref().and_then(hhmmss_to_secs) {
+                st.departure_time = Some(secs_to_hhmmss(base_dep + delay_s));
+            }
+        }
+        if let Some(bounds) = compute_schedule_bounds(&rec.stops, now_epoch_ms) {
+            rec.departure_time = bounds.departure_time;
+            rec.arrival_time = bounds.arrival_time;
+            rec.theoretical_arrival_time = bounds.theoretical_arrival_time;
+            rec.expires_at_ms = bounds.expires_at_ms;
+        }
+        rec.data_source = DataSource::InterpolatedFromLive;
+        rec.last_live_update = Some(now_epoch_ms);
+        rec.last_seen_ms = now_epoch_ms;
+        rec.updated_version = new_ver;
+        rec.fingerprint = compute_train_fingerprint(rec.mission_code.as_deref(), &rec.stops);
+
+        Some((rec.vehicle_journey_id.clone(), delay_s, rec.to_client_json()))
     }
 
     pub fn build_response(&self, since: Option<u64>, epoch: Option<&str>, now_epoch_ms: u64) -> Value {
@@ -517,7 +717,8 @@ mod tests {
         reg.upsert_train(rec2, t0 + 30_000);
 
         let stored = reg.trains.get("live_base").unwrap();
-        assert_eq!(stored.stops[0].base_arrival_time.as_deref(), Some("120400"));
+        let chatelet = stored.stops.iter().find(|s| s.name == "Châtelet").unwrap();
+        assert_eq!(chatelet.base_arrival_time.as_deref(), Some("120400"));
     }
 
     #[test]
@@ -559,5 +760,46 @@ mod tests {
         rec_south.line_code = "4".to_string();
         rec_south.stops[0].name = "Alésia".to_string();
         assert!(reg.upsert_train_with_overlay(rec_south, t0 + 30_000, topo, &overlay).is_none());
+    }
+
+    #[test]
+    fn test_siri_global_replaces_theoretical_twin_and_unitary_calibrates_it() {
+        let t0 = 1_796_727_600_000u64; // 12:00:00 Paris
+        let mut reg = LiveTrainsRegistry::new(t0);
+
+        let mut theo1 = make_rec(TrainSource::Theoretical, "theo_101", t0 + 900_000, "120500", t0);
+        theo1.data_source = DataSource::TheoreticalOnly;
+        theo1.stops[0].base_arrival_time = Some("120500".to_string());
+        theo1.stops[0].base_departure_time = Some("120500".to_string());
+
+        let mut theo2 = make_rec(TrainSource::Theoretical, "theo_102", t0 + 900_000, "121000", t0);
+        theo2.data_source = DataSource::TheoreticalOnly;
+        theo2.stops[0].base_arrival_time = Some("121000".to_string());
+        theo2.stops[0].base_departure_time = Some("121000".to_string());
+
+        reg.reconcile_source(TrainSource::Theoretical, vec![theo1, theo2], t0);
+        assert_eq!(reg.active_count(t0), 2);
+
+        // SIRI Global arrive pour theo_101 avec 2 min de retard -> doit remplacer theo_101 sans doublon
+        let siri1 = make_rec(TrainSource::SiriGlobal, "live_siri_101", t0 + 900_000, "120700", t0);
+        let d_siri = reg.reconcile_source(TrainSource::SiriGlobal, vec![siri1], t0);
+        assert!(d_siri.removed.contains(&"theo_101".to_string()));
+        assert!(!reg.trains.contains_key("theo_101"));
+        assert!(reg.trains.contains_key("live_siri_101"));
+
+        // SIRI Unitary calibre theo_102 avec +90s de retard (12:11:30 au lieu de 12:10:00)
+        let cal = reg.calibrate_theoretical_train_from_stop(
+            "1",
+            "La Défense",
+            "Châtelet",
+            12 * 3600 + 11 * 60 + 30,
+            t0,
+        );
+        let (_, delay_s, _) = cal.expect("theo_102 calibrated");
+        assert_eq!(delay_s, 90);
+        let t2 = reg.trains.get("theo_102").unwrap();
+        assert_eq!(t2.data_source, DataSource::InterpolatedFromLive);
+        assert_eq!(t2.stops[0].departure_time.as_deref(), Some("121130"));
+        assert_eq!(t2.stops[0].base_departure_time.as_deref(), Some("121000"));
     }
 }

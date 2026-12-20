@@ -155,11 +155,15 @@ struct ImmersiveNavigationView: View {
                         Text("Arrivée \(formatTime(journey.arrival_date_time ?? ""))")
                             .font(.system(isCompact ? .headline : .title3, design: .rounded))
                             .fontWeight(.bold)
+                            .monospacedDigit()
+                            .contentTransition(.numericText(countsDown: true))
                             .foregroundColor(.primary)
 
                         Text("• \(durationMinutes) min")
                             .font(.system(isCompact ? .subheadline : .headline, design: .rounded))
                             .fontWeight(.bold)
+                            .monospacedDigit()
+                            .contentTransition(.numericText(countsDown: true))
                             .foregroundColor(.blue)
                     }
                     .contentShape(Rectangle())
@@ -203,6 +207,7 @@ struct ImmersiveNavigationView: View {
                         Image(systemName: navigationManager.isSimulating ? "stop.fill" : "play.fill")
                             .font(.system(size: 13, weight: .bold))
                             .foregroundColor(navigationManager.isSimulating ? .orange : .green)
+                            .contentTransition(.symbolEffect(.replace))
                             .frame(width: 34, height: 34)
                             .background(
                                 (navigationManager.isSimulating ? Color.orange : Color.green).opacity(0.14),
@@ -210,6 +215,7 @@ struct ImmersiveNavigationView: View {
                             )
                     }
                     .buttonStyle(.plain)
+                    .flowHaptic(.impactLight, trigger: navigationManager.isSimulating)
                     .accessibilityLabel(navigationManager.isSimulating ? "Arrêter la simulation" : "Lancer la simulation")
 
                     Button(action: {
@@ -228,10 +234,12 @@ struct ImmersiveNavigationView: View {
                         Image(systemName: isCompact ? "chevron.up" : "chevron.down")
                             .font(.system(size: 13, weight: .bold))
                             .foregroundColor(.primary)
+                            .contentTransition(.symbolEffect(.replace))
                             .frame(width: 34, height: 34)
                             .background(Color.primary.opacity(0.08), in: Circle())
                     }
                     .buttonStyle(.plain)
+                    .flowHaptic(.selection, trigger: isCompact)
                     .accessibilityLabel(isCompact ? "Déplier les détails" : "Affichage réduit")
 
                     Button(action: {
@@ -336,11 +344,15 @@ struct ImmersiveNavigationView: View {
                             HStack(spacing: 6) {
                                 Text("ÉTAPE \(min(currentStepIndex + 1, max(1, steps.count)))/\(max(1, steps.count))")
                                     .font(.system(size: 10, weight: .bold, design: .rounded))
+                                    .monospacedDigit()
+                                    .contentTransition(.numericText(countsDown: true))
                                     .foregroundColor(.blue)
 
                                 if let dur = step.duration, dur > 0 {
                                     Text("• \(max(1, dur / 60)) min")
                                         .font(.system(size: 10, weight: .semibold, design: .rounded))
+                                        .monospacedDigit()
+                                        .contentTransition(.numericText(countsDown: true))
                                         .foregroundColor(.secondary)
                                 }
                             }
@@ -537,7 +549,7 @@ struct ImmersiveNavigationView: View {
                         if let dir = display?.direction {
                             Text("Direction \(dir)")
                                 .font(.caption)
-                                .foregroundColor(.secondary)
+                                .foregroundColor(FlowTheme.secondaryText(for: colorScheme))
                                 .lineLimit(1)
                         }
                     }
@@ -548,17 +560,22 @@ struct ImmersiveNavigationView: View {
                         Text(formatDuration(dur))
                             .font(.system(.caption, design: .rounded))
                             .fontWeight(.semibold)
-                            .foregroundColor(.secondary)
+                            .foregroundColor(FlowTheme.secondaryText(for: colorScheme))
                     }
                 }
                 .padding(10)
-                .background(
-                    isCurrent ? lineColor.opacity(0.12) : Color.primary.opacity(0.04),
-                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-                )
+                .background {
+                    let cardShape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    ZStack {
+                        if isCurrent && colorScheme == .dark {
+                            cardShape.fill(Color.black.opacity(0.24))
+                        }
+                        cardShape.fill(isCurrent ? lineColor.opacity(colorScheme == .dark ? 0.18 : 0.12) : Color.primary.opacity(0.04))
+                    }
+                }
                 .overlay(
                     RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .stroke(isCurrent ? lineColor.opacity(0.35) : Color.clear, lineWidth: 1.5)
+                        .stroke(isCurrent ? FlowTheme.readableColor(lineColor, for: colorScheme).opacity(colorScheme == .dark ? 0.42 : 0.35) : Color.clear, lineWidth: 1.5)
                 )
                 
                 // Si en attente à la station et que c'est l'étape active : sélecteur de trains temps réel
@@ -671,7 +688,7 @@ struct ImmersiveNavigationView: View {
                         let remaining = DateFormat.timeRemainingWithPast(from: selected.stopDateTime.departureDateTime)
                         Text("Départ : \(remaining)")
                             .font(.caption2)
-                            .foregroundColor(.green)
+                            .foregroundColor(FlowTheme.liveGreen(for: colorScheme))
                             .fontWeight(.semibold)
                     }
                     
@@ -682,12 +699,13 @@ struct ImmersiveNavigationView: View {
                             navigationManager.confirmBoarding()
                         }
                     }) {
+                        let btnBg = FlowTheme.liveGreen(for: colorScheme)
                         Text("Je monte à bord")
                             .font(.caption).bold()
-                            .foregroundColor(.white)
+                            .foregroundColor(FlowTheme.contrastTextColor(forColor: btnBg))
                             .padding(.horizontal, 12)
                             .padding(.vertical, 6)
-                            .background(Color.green, in: Capsule())
+                            .background(btnBg, in: Capsule())
                     }
                     .buttonStyle(.plain)
                 }

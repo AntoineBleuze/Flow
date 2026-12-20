@@ -39,7 +39,7 @@ struct AffluenceBadgeView: View {
         case .high:
             return colorScheme == .dark ? Color(hex: "FF9F0A") : Color(hex: "D96B00")
         case .veryHigh:
-            return colorScheme == .dark ? Color(hex: "FF453A") : Color(hex: "D70015")
+            return colorScheme == .dark ? Color(hex: "FF6961") : Color(hex: "D70015")
         }
     }
 }
@@ -48,6 +48,8 @@ struct AffluenceBadgeView: View {
 struct AffluenceSectionCard: View {
     let affluence: EstimatedAffluence
     @Environment(\.colorScheme) var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var appeared = false
 
     public init(affluence: EstimatedAffluence) {
         self.affluence = affluence
@@ -84,7 +86,20 @@ struct AffluenceSectionCard: View {
                     RoundedRectangle(cornerRadius: 2)
                         .fill(index <= affluence.level.segmentsCount ? accentColor : (colorScheme == .dark ? Color.white.opacity(0.12) : Color.black.opacity(0.08)))
                         .frame(height: 4)
-                        .animation(.easeInOut(duration: 0.2), value: affluence.level)
+                        .scaleEffect(x: (appeared || reduceMotion) ? 1.0 : 0.01, anchor: .leading)
+                        .animation(
+                            FlowMotion.resolved(
+                                FlowMotion.snappy.delay(FlowMotion.staggerDelay(index: index - 1, step: 0.035)),
+                                reduceMotion: reduceMotion
+                            ),
+                            value: appeared
+                        )
+                        .animation(FlowMotion.resolved(FlowMotion.snappy, reduceMotion: reduceMotion), value: affluence.level)
+                }
+            }
+            .onAppear {
+                if !appeared {
+                    appeared = true
                 }
             }
 
@@ -117,7 +132,7 @@ struct AffluenceSectionCard: View {
         case .high:
             return colorScheme == .dark ? Color(hex: "FF9F0A") : Color(hex: "D96B00")
         case .veryHigh:
-            return colorScheme == .dark ? Color(hex: "FF453A") : Color(hex: "D70015")
+            return colorScheme == .dark ? Color(hex: "FF6961") : Color(hex: "D70015")
         }
     }
 }
@@ -147,7 +162,7 @@ struct StopAffluenceIndicator: View {
         case .high:
             return colorScheme == .dark ? Color(hex: "FF9F0A") : Color(hex: "D96B00")
         case .veryHigh:
-            return colorScheme == .dark ? Color(hex: "FF453A") : Color(hex: "D70015")
+            return colorScheme == .dark ? Color(hex: "FF6961") : Color(hex: "D70015")
         }
     }
 }

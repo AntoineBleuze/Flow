@@ -3,24 +3,170 @@
 
 use crate::gtfs_rt::{self, FeedMessage};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
-use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
+use chrono::{DateTime, Datelike, NaiveDateTime, TimeZone, Timelike, Utc};
 use chrono_tz::Europe::Paris;
 use reqwest::Client;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
-    time::{Duration, Instant},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex as StdMutex, OnceLock,
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::{RwLock, Semaphore};
+use tokio::sync::{Mutex, Notify, RwLock, Semaphore};
 
 const GTFS_FEED_TTL: Duration = Duration::from_secs(25);
 const JSON_QUERY_TTL: Duration = Duration::from_secs(25);
 const LIVE_TRAINS_TTL: Duration = Duration::from_secs(20);
 const SNCF_CACHE_TTL: Duration = Duration::from_secs(45);
 const MAX_CACHE_ENTRIES: usize = 250;
+const MS_PER_DAY: u64 = 86_400_000;
 const FLOW_SERVER_UA: &str = "FlowServer/1.0 (contact: apiflow)";
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+struct CityQuotaBucket {
+    label: &'static str,
+    daily_limit: u64,
+    reset_lock: StdMutex<()>,
+    day: AtomicU64,
+    used: AtomicU64,
+    circuit_open_until_ms: AtomicU64,
+}
+
+impl CityQuotaBucket {
+    const fn new(label: &'static str, daily_limit: u64) -> Self {
+        Self {
+            label,
+            daily_limit,
+            reset_lock: StdMutex::new(()),
+            day: AtomicU64::new(0),
+            used: AtomicU64::new(0),
+            circuit_open_until_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn maybe_reset(&self, now_ms: u64) {
+        let today = now_ms / MS_PER_DAY;
+        if self.day.load(Ordering::Acquire) == today {
+            return;
+        }
+        let _guard = self.reset_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.day.load(Ordering::Relaxed) != today {
+            self.used.store(0, Ordering::Release);
+            self.circuit_open_until_ms.store(0, Ordering::Release);
+            self.day.store(today, Ordering::Release);
+        }
+    }
+
+    fn try_acquire(&self, now_ms: u64) -> bool {
+        self.maybe_reset(now_ms);
+        if now_ms < self.circuit_open_until_ms.load(Ordering::Acquire) {
+            return false;
+        }
+        self.used
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |u| {
+                if u < self.daily_limit {
+                    Some(u + 1)
+                } else {
+                    None
+                }
+            })
+            .is_ok()
+    }
+
+    fn record_status(&self, status: u16, now_ms: u64) {
+        self.maybe_reset(now_ms);
+        if status == 429 {
+            self.circuit_open_until_ms
+                .store(now_ms.saturating_add(120_000), Ordering::Release);
+        } else if status >= 500 {
+            self.circuit_open_until_ms
+                .store(now_ms.saturating_add(30_000), Ordering::Release);
+        }
+    }
+
+    fn snapshot(&self, now_ms: u64) -> Value {
+        self.maybe_reset(now_ms);
+        let open_until = self.circuit_open_until_ms.load(Ordering::Acquire);
+        serde_json::json!({
+            "label": self.label,
+            "localUsed": self.used.load(Ordering::Acquire),
+            "localLimit": self.daily_limit,
+            "circuitOpen": now_ms < open_until,
+        })
+    }
+}
+
+pub struct RegionalQuotaTracker {
+    tisseo: CityQuotaBucket,
+    cts: CityQuotaBucket,
+    tcl: CityQuotaBucket,
+    star: CityQuotaBucket,
+    ilevia: CityQuotaBucket,
+    rtm: CityQuotaBucket,
+    gtfs_proxy: CityQuotaBucket,
+    sncf: CityQuotaBucket,
+}
+
+impl Default for RegionalQuotaTracker {
+    fn default() -> Self {
+        Self {
+            tisseo: CityQuotaBucket::new("Toulouse (Tisséo)", 25_000),
+            cts: CityQuotaBucket::new("Strasbourg (CTS)", 8_000),
+            tcl: CityQuotaBucket::new("Lyon (TCL)", 15_000),
+            star: CityQuotaBucket::new("Rennes (STAR)", 15_000),
+            ilevia: CityQuotaBucket::new("Lille (ilévia)", 20_000),
+            rtm: CityQuotaBucket::new("Marseille (RTM)", 20_000),
+            gtfs_proxy: CityQuotaBucket::new("GTFS-RT Villes", 30_000),
+            sncf: CityQuotaBucket::new("SNCF National", 15_000),
+        }
+    }
+}
+
+impl RegionalQuotaTracker {
+    fn bucket_for_city(&self, city: &str) -> &CityQuotaBucket {
+        match city {
+            "toulouse" => &self.tisseo,
+            "strasbourg" => &self.cts,
+            "lyon" => &self.tcl,
+            "rennes" => &self.star,
+            "lille" => &self.ilevia,
+            "marseille" => &self.rtm,
+            "sncf" => &self.sncf,
+            _ => &self.gtfs_proxy,
+        }
+    }
+
+    pub fn try_acquire(&self, city: &str) -> bool {
+        self.bucket_for_city(city).try_acquire(now_epoch_ms())
+    }
+
+    pub fn record_status(&self, city: &str, status: u16) {
+        self.bucket_for_city(city).record_status(status, now_epoch_ms());
+    }
+
+    pub fn snapshot(&self, now_ms: u64) -> Value {
+        serde_json::json!({
+            "toulouse": self.tisseo.snapshot(now_ms),
+            "strasbourg": self.cts.snapshot(now_ms),
+            "lyon": self.tcl.snapshot(now_ms),
+            "rennes": self.star.snapshot(now_ms),
+            "lille": self.ilevia.snapshot(now_ms),
+            "marseille": self.rtm.snapshot(now_ms),
+            "gtfsVilles": self.gtfs_proxy.snapshot(now_ms),
+            "sncf": self.sncf.snapshot(now_ms),
+        })
+    }
+}
 
 #[derive(Clone, Default)]
 pub struct RegionalKeys {
@@ -177,9 +323,12 @@ pub struct RegionalState {
     pub keys: RegionalKeys,
     sem: Arc<Semaphore>,
     gtfs_cache: RwLock<HashMap<String, CachedFeed>>,
+    departures_cache: RwLock<HashMap<String, CachedDepartures>>,
     sncf_cache: RwLock<HashMap<String, CachedDepartures>>,
     alerts_cache: RwLock<HashMap<String, CachedAlerts>>,
     live_trains_cache: RwLock<HashMap<String, CachedLiveTrains>>,
+    in_flight: Mutex<HashMap<String, Arc<Notify>>>,
+    pub quotas: RegionalQuotaTracker,
 }
 
 impl RegionalState {
@@ -189,10 +338,17 @@ impl RegionalState {
             keys,
             sem: Arc::new(Semaphore::new(8)),
             gtfs_cache: RwLock::new(HashMap::new()),
+            departures_cache: RwLock::new(HashMap::new()),
             sncf_cache: RwLock::new(HashMap::new()),
             alerts_cache: RwLock::new(HashMap::new()),
             live_trains_cache: RwLock::new(HashMap::new()),
+            in_flight: Mutex::new(HashMap::new()),
+            quotas: RegionalQuotaTracker::default(),
         }
+    }
+
+    pub fn quotas_snapshot(&self, now_ms: u64) -> Value {
+        self.quotas.snapshot(now_ms)
     }
 
     pub fn supported_cities(&self) -> Vec<Value> {
@@ -222,41 +378,89 @@ impl RegionalState {
             }
         }
 
-        let _permit = self.sem.acquire().await.ok()?;
-        let mut req = self
-            .http
-            .get(url)
-            .header("User-Agent", FLOW_SERVER_UA)
-            .timeout(Duration::from_secs(12));
-        if url.contains("proxy.transport.data.gouv.fr") {
-            if let Some(ref tok) = self.keys.transport_datagouv_token {
-                req = req.header("Authorization", tok.as_str());
+        let (notify, is_leader) = {
+            let mut inflight = self.in_flight.lock().await;
+            if let Some(existing) = inflight.get(cache_key) {
+                (Arc::clone(existing), false)
+            } else {
+                let n = Arc::new(Notify::new());
+                inflight.insert(cache_key.to_string(), Arc::clone(&n));
+                (n, true)
             }
-        }
-        let resp = req.send().await.ok()?;
-        if !resp.status().is_success() {
-            return None;
-        }
-        let bytes = resp.bytes().await.ok()?;
-        if bytes.is_empty() {
-            return None;
+        };
+
+        if !is_leader {
+            notify.notified().await;
+            let guard = self.gtfs_cache.read().await;
+            return guard
+                .get(cache_key)
+                .filter(|e| e.fetched_at.elapsed() < GTFS_FEED_TTL)
+                .map(|e| Arc::clone(&e.feed));
         }
 
-        let feed = Arc::new(tokio::task::spawn_blocking(move || gtfs_rt::parse_feed(&bytes)).await.ok()?);
-        {
-            let mut guard = self.gtfs_cache.write().await;
-            if guard.len() >= MAX_CACHE_ENTRIES {
-                guard.retain(|_, v| v.fetched_at.elapsed() < GTFS_FEED_TTL);
+        let quota_city = if cache_key.starts_with("sncf") {
+            "sncf"
+        } else if cache_key.starts_with("toulouse") {
+            "toulouse"
+        } else if cache_key.starts_with("marseille") {
+            "marseille"
+        } else if cache_key.starts_with("lille") {
+            "lille"
+        } else {
+            "gtfs"
+        };
+
+        let result = async {
+            if !self.quotas.try_acquire(quota_city) {
+                return None;
             }
-            guard.insert(
-                cache_key.to_string(),
-                CachedFeed {
-                    fetched_at: Instant::now(),
-                    feed: Arc::clone(&feed),
-                },
-            );
+            let _permit = self.sem.acquire().await.ok()?;
+            let mut req = self
+                .http
+                .get(url)
+                .header("User-Agent", FLOW_SERVER_UA)
+                .timeout(Duration::from_secs(12));
+            if url.contains("proxy.transport.data.gouv.fr") {
+                if let Some(ref tok) = self.keys.transport_datagouv_token {
+                    req = req.header("Authorization", tok.as_str());
+                }
+            }
+            let resp = req.send().await.ok()?;
+            let status = resp.status().as_u16();
+            self.quotas.record_status(quota_city, status);
+            if !resp.status().is_success() {
+                return None;
+            }
+            let bytes = resp.bytes().await.ok()?;
+            if bytes.is_empty() {
+                return None;
+            }
+
+            let feed =
+                Arc::new(tokio::task::spawn_blocking(move || gtfs_rt::parse_feed(&bytes)).await.ok()?);
+            {
+                let mut guard = self.gtfs_cache.write().await;
+                if guard.len() >= MAX_CACHE_ENTRIES {
+                    guard.retain(|_, v| v.fetched_at.elapsed() < GTFS_FEED_TTL);
+                }
+                guard.insert(
+                    cache_key.to_string(),
+                    CachedFeed {
+                        fetched_at: Instant::now(),
+                        feed: Arc::clone(&feed),
+                    },
+                );
+            }
+            Some(feed)
         }
-        Some(feed)
+        .await;
+
+        {
+            let mut inflight = self.in_flight.lock().await;
+            inflight.remove(cache_key);
+        }
+        notify.notify_waiters();
+        result
     }
 
     // ============================================================
@@ -269,14 +473,33 @@ impl RegionalState {
         stop_ids: &[String],
         station_name: Option<&str>,
     ) -> Result<Vec<ServerRegionalDeparture>, String> {
+        let city_lc = city.to_lowercase();
         let clean_stops: Vec<String> = stop_ids
             .iter()
             .map(|s| strip_regional_prefix(s))
             .filter(|s| !s.is_empty())
             .collect();
 
-        match city.to_lowercase().as_str() {
-            "bordeaux" => Ok(self
+        let mut sorted_key_stops = clean_stops.clone();
+        sorted_key_stops.sort();
+        let cache_key = format!(
+            "dep:{}:{}:{}",
+            city_lc,
+            sorted_key_stops.join(","),
+            station_name.unwrap_or("")
+        );
+
+        {
+            let guard = self.departures_cache.read().await;
+            if let Some(entry) = guard.get(&cache_key) {
+                if entry.fetched_at.elapsed() < JSON_QUERY_TTL {
+                    return Ok(entry.items.clone());
+                }
+            }
+        }
+
+        let deps = match city_lc.as_str() {
+            "bordeaux" => self
                 .gtfs_rt_departures(
                     "bordeaux_tu",
                     "https://bdx.mecatran.com/utw/ws/gtfsfeed/realtime/bordeaux?apiKey=opendata-bordeaux-metropole-flux-gtfs-rt",
@@ -284,25 +507,28 @@ impl RegionalState {
                     "TBM",
                     "bus",
                 )
-                .await),
+                .await,
             "toulouse" => {
+                let mut res = Vec::new();
                 if let Some(ref key) = self.keys.tisseo_api_key {
-                    let deps = self.fetch_tisseo_v2_departures(&clean_stops, key).await;
-                    if !deps.is_empty() {
-                        return Ok(deps);
+                    if self.quotas.try_acquire("toulouse") {
+                        res = self.fetch_tisseo_v2_departures(&clean_stops, key).await;
                     }
                 }
-                Ok(self
-                    .gtfs_rt_departures(
-                        "toulouse_tu",
-                        "https://api.tisseo.fr/opendata/gtfsrt/GtfsRt.pb",
-                        &clean_stops,
-                        "Tisséo",
-                        "bus",
-                    )
-                    .await)
+                if res.is_empty() {
+                    res = self
+                        .gtfs_rt_departures(
+                            "toulouse_tu",
+                            "https://api.tisseo.fr/opendata/gtfsrt/GtfsRt.pb",
+                            &clean_stops,
+                            "Tisséo",
+                            "bus",
+                        )
+                        .await;
+                }
+                res
             }
-            "nantes" => Ok(self
+            "nantes" => self
                 .gtfs_rt_departures(
                     "nantes_tu",
                     "https://proxy.transport.data.gouv.fr/resource/naolib-nantes-gtfs-rt-trip-update",
@@ -310,8 +536,8 @@ impl RegionalState {
                     "Naolib",
                     "bus",
                 )
-                .await),
-            "montpellier" => Ok(self
+                .await,
+            "montpellier" => self
                 .gtfs_rt_departures(
                     "montpellier_tu",
                     "https://gtfsproxy.e-tam.fr/COMMON/TripUpdate.pb",
@@ -319,8 +545,8 @@ impl RegionalState {
                     "TaM",
                     "tram",
                 )
-                .await),
-            "nice" => Ok(self
+                .await,
+            "nice" => self
                 .gtfs_rt_departures(
                     "nice_tu",
                     "https://ara-api.enroute.mobi/rla/gtfs/trip-updates",
@@ -328,47 +554,99 @@ impl RegionalState {
                     "Lignes d'Azur",
                     "tram",
                 )
-                .await),
-            "toulon" => Ok(self
-                .gtfs_rt_departures(
-                    "toulon_tu",
-                    "https://feed-rdtpm-toulon.ratpdev.com/TripUpdate/GTFS-RT",
-                    &clean_stops,
-                    "Réseau Mistral",
-                    "bus",
-                )
-                .await),
-            "lille" => {
-                let ogc = self.fetch_lille_ogc_departures(&clean_stops, station_name).await;
-                if !ogc.is_empty() {
-                    return Ok(ogc);
-                }
-                Ok(self
+                .await,
+            "toulon" => {
+                let mut deps = self
                     .gtfs_rt_departures(
+                        "toulon_tu",
+                        "https://feed-rdtpm-toulon.ratpdev.com/TripUpdate/GTFS-RT",
+                        &clean_stops,
+                        "Réseau Mistral",
+                        "bus",
+                    )
+                    .await;
+                let covered_routes: HashSet<String> = deps
+                    .iter()
+                    .flat_map(|d| [d.route_id.to_uppercase(), d.line_code.to_uppercase()])
+                    .collect();
+                let static_deps = lookup_toulon_static_departures(&clean_stops, &covered_routes);
+                if !static_deps.is_empty() {
+                    deps.extend(static_deps);
+                    deps.sort_by(|a, b| a.departure_time.cmp(&b.departure_time));
+                    deps.truncate(24);
+                }
+                deps
+            }
+            "lille" => {
+                let ogc = if self.quotas.try_acquire("lille") {
+                    self.fetch_lille_ogc_departures(&clean_stops, station_name).await
+                } else {
+                    Vec::new()
+                };
+                if !ogc.is_empty() {
+                    ogc
+                } else {
+                    self.gtfs_rt_departures(
                         "lille_tu",
                         "https://proxy.transport.data.gouv.fr/resource/ilevia-lille-gtfs-rt",
                         &clean_stops,
                         "ilévia",
                         "bus",
                     )
-                    .await)
+                    .await
+                }
             }
-            "rennes" => Ok(self.fetch_rennes_departures(&clean_stops).await),
-            "marseille" => Ok(self.fetch_marseille_departures(&clean_stops).await),
+            "rennes" => {
+                if self.quotas.try_acquire("rennes") {
+                    self.fetch_rennes_departures(&clean_stops).await
+                } else {
+                    Vec::new()
+                }
+            }
+            "marseille" => {
+                if self.quotas.try_acquire("marseille") {
+                    self.fetch_marseille_departures(&clean_stops).await
+                } else {
+                    Vec::new()
+                }
+            }
             "strasbourg" => {
                 let Some(ref token) = self.keys.cts_api_key else {
                     return Ok(Vec::new());
                 };
-                Ok(self.fetch_cts_siri_departures(&clean_stops, token).await)
+                if self.quotas.try_acquire("strasbourg") {
+                    self.fetch_cts_siri_departures(&clean_stops, token).await
+                } else {
+                    Vec::new()
+                }
             }
             "lyon" => {
                 let Some(ref creds) = self.keys.tcl_api_key else {
                     return Ok(Vec::new());
                 };
-                Ok(self.fetch_lyon_siri_departures(&clean_stops, creds).await)
+                if self.quotas.try_acquire("lyon") {
+                    self.fetch_lyon_siri_departures(&clean_stops, creds).await
+                } else {
+                    Vec::new()
+                }
             }
-            other => Err(format!("Ville non supportée: {}", other)),
+            other => return Err(format!("Ville non supportée: {}", other)),
+        };
+
+        if !deps.is_empty() {
+            let mut guard = self.departures_cache.write().await;
+            if guard.len() >= MAX_CACHE_ENTRIES {
+                guard.retain(|_, v| v.fetched_at.elapsed() < JSON_QUERY_TTL);
+            }
+            guard.insert(
+                cache_key,
+                CachedDepartures {
+                    fetched_at: Instant::now(),
+                    items: deps.clone(),
+                },
+            );
         }
+        Ok(deps)
     }
 
     async fn gtfs_rt_departures(
@@ -888,18 +1166,38 @@ impl RegionalState {
                 )
                 .await
             }
-            "rennes" => self.fetch_rennes_alerts().await,
-            "lille" => self.fetch_lille_alerts().await,
+            "rennes" => {
+                if self.quotas.try_acquire("rennes") {
+                    self.fetch_rennes_alerts().await
+                } else {
+                    Vec::new()
+                }
+            }
+            "lille" => {
+                if self.quotas.try_acquire("lille") {
+                    self.fetch_lille_alerts().await
+                } else {
+                    Vec::new()
+                }
+            }
             "strasbourg" => {
                 if let Some(ref token) = self.keys.cts_api_key {
-                    self.fetch_cts_alerts(token).await
+                    if self.quotas.try_acquire("strasbourg") {
+                        self.fetch_cts_alerts(token).await
+                    } else {
+                        Vec::new()
+                    }
                 } else {
                     Vec::new()
                 }
             }
             "lyon" => {
                 if let Some(ref creds) = self.keys.tcl_api_key {
-                    self.fetch_lyon_alerts(creds).await
+                    if self.quotas.try_acquire("lyon") {
+                        self.fetch_lyon_alerts(creds).await
+                    } else {
+                        Vec::new()
+                    }
                 } else {
                     Vec::new()
                 }
@@ -1116,13 +1414,19 @@ impl RegionalState {
             }
         }
 
-        let mut items = self.fetch_trainnomade(&clean_uic).await;
+        let mut items = if self.quotas.try_acquire("sncf") {
+            self.fetch_trainnomade(&clean_uic).await
+        } else {
+            Vec::new()
+        };
         let gtfs_rt_items = self.fetch_sncf_gtfs_rt_departures(&clean_uic).await;
         if items.is_empty() {
             if !gtfs_rt_items.is_empty() {
                 items = gtfs_rt_items;
             } else if let Some(ref key) = self.keys.sncf_api_key {
-                items = self.fetch_sncf_navitia(&clean_uic, key).await;
+                if self.quotas.try_acquire("sncf") {
+                    items = self.fetch_sncf_navitia(&clean_uic, key).await;
+                }
             }
         } else if !gtfs_rt_items.is_empty() {
             // Enrichir les trains existants avec les retards GTFS-RT officiels par numéro de train
@@ -1537,10 +1841,20 @@ impl RegionalState {
                 )
                 .await
             }
-            "rennes" => self.fetch_rennes_live_trains().await,
+            "rennes" => {
+                if self.quotas.try_acquire("rennes") {
+                    self.fetch_rennes_live_trains().await
+                } else {
+                    Vec::new()
+                }
+            }
             "lyon" => {
                 if let Some(ref creds) = self.keys.tcl_api_key {
-                    self.fetch_lyon_live_trains(creds).await
+                    if self.quotas.try_acquire("lyon") {
+                        self.fetch_lyon_live_trains(creds).await
+                    } else {
+                        Vec::new()
+                    }
                 } else {
                     Vec::new()
                 }
@@ -1587,7 +1901,7 @@ impl RegionalState {
         if let Some(feed) = self
             .fetch_gtfs_rt(
                 "sncf_gtfs_rt_tu",
-                "https://proxy.transport.data.gouv.fr/resource/sncf-sncf-gtfs-rt-trip-updates",
+                "https://proxy.transport.data.gouv.fr/resource/sncf-gtfs-rt-trip-updates",
             )
             .await
         {
@@ -1646,7 +1960,7 @@ impl RegionalState {
                 let (Some(f_ep), Some(l_ep)) = (first_epoch, last_epoch) else {
                     continue;
                 };
-                if stops.len() < 2 || now_epoch < f_ep - 180 || now_epoch > l_ep + 180 {
+                if stops.len() < 2 || now_epoch < f_ep - 2700 || now_epoch > l_ep + 120 {
                     continue;
                 }
 
@@ -1757,7 +2071,7 @@ impl RegionalState {
             let (Some(f_ep), Some(l_ep)) = (first_ep, last_ep) else {
                 continue;
             };
-            if stops.len() < 2 || now_epoch < f_ep - 120 || now_epoch > l_ep + 120 {
+            if stops.len() < 2 || now_epoch < f_ep - 900 || now_epoch > l_ep + 120 {
                 continue;
             }
 
@@ -2121,5 +2435,181 @@ fn urlencoding(s: &str) -> String {
             _ => out.push_str(&format!("%{:02X}", b)),
         }
     }
+    out
+}
+
+// ============================================================
+// Fallback horaires théoriques GTFS (Réseau Mistral Toulon)
+// ============================================================
+
+#[derive(Deserialize)]
+struct StaticScheduleFile {
+    services: HashMap<String, (u8, String, String)>,
+    #[serde(default)]
+    added: HashMap<String, Vec<String>>,
+    #[serde(default)]
+    removed: HashMap<String, Vec<String>>,
+    /// [route_id, line_code, mode, headsign, service_id]
+    patterns: Vec<[String; 5]>,
+    /// stop_id -> [(pattern_index, sorted minutes since service midnight)]
+    stops: HashMap<String, Vec<(usize, Vec<i32>)>>,
+}
+
+static TOULON_STATIC_SCHEDULE: OnceLock<Option<StaticScheduleFile>> = OnceLock::new();
+
+fn toulon_static_schedule() -> Option<&'static StaticScheduleFile> {
+    TOULON_STATIC_SCHEDULE
+        .get_or_init(|| {
+            let candidates = [
+                "data/toulon_schedule.json",
+                "FlowServerRust/data/toulon_schedule.json",
+            ];
+            for path in candidates {
+                if let Ok(raw) = std::fs::read_to_string(path) {
+                    if let Ok(parsed) = serde_json::from_str::<StaticScheduleFile>(&raw) {
+                        println!(
+                            "✅ [Regional] Horaires théoriques Toulon chargés: {} arrêts, {} patterns",
+                            parsed.stops.len(),
+                            parsed.patterns.len()
+                        );
+                        return Some(parsed);
+                    }
+                }
+            }
+            None
+        })
+        .as_ref()
+}
+
+fn is_service_active_on(
+    sched: &StaticScheduleFile,
+    service_id: &str,
+    yyyymmdd: &str,
+    weekday_bit: u8,
+) -> bool {
+    if sched
+        .removed
+        .get(service_id)
+        .map_or(false, |list| list.iter().any(|d| d == yyyymmdd))
+    {
+        return false;
+    }
+    if sched
+        .added
+        .get(service_id)
+        .map_or(false, |list| list.iter().any(|d| d == yyyymmdd))
+    {
+        return true;
+    }
+    let Some((mask, start, end)) = sched.services.get(service_id) else {
+        return false;
+    };
+    (mask & weekday_bit) != 0 && yyyymmdd >= start.as_str() && yyyymmdd <= end.as_str()
+}
+
+fn lookup_toulon_static_departures(
+    stop_ids: &[String],
+    covered_routes: &HashSet<String>,
+) -> Vec<ServerRegionalDeparture> {
+    let Some(sched) = toulon_static_schedule() else {
+        return Vec::new();
+    };
+
+    let now_paris = Utc::now().with_timezone(&Paris);
+    let today_str = format!(
+        "{:04}{:02}{:02}",
+        now_paris.year(),
+        now_paris.month(),
+        now_paris.day()
+    );
+    let weekday_bit = 1u8 << now_paris.weekday().num_days_from_monday();
+    let now_min = (now_paris.hour() * 60 + now_paris.minute()) as i32;
+    let max_min = now_min + 240; // fenêtre de 4h
+
+    let mut active_cache: HashMap<&str, bool> = HashMap::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+
+    for sid in stop_ids {
+        let Some(entries) = sched.stops.get(sid) else {
+            continue;
+        };
+        for (pat_idx, minutes_list) in entries {
+            let Some(pat) = sched.patterns.get(*pat_idx) else {
+                continue;
+            };
+            let route_id = &pat[0];
+            let line_code = &pat[1];
+            let mode = &pat[2];
+            let headsign = &pat[3];
+            let service_id = pat[4].as_str();
+
+            // Ne compléter que les lignes absentes du flux GTFS-RT temps réel
+            if covered_routes.contains(&route_id.to_uppercase())
+                || covered_routes.contains(&line_code.to_uppercase())
+            {
+                continue;
+            }
+
+            let is_active = *active_cache
+                .entry(service_id)
+                .or_insert_with(|| is_service_active_on(sched, service_id, &today_str, weekday_bit));
+            if !is_active {
+                continue;
+            }
+
+            let mut added_for_pat = 0;
+            for &m in minutes_list {
+                if m < now_min - 1 || m > max_min {
+                    continue;
+                }
+                let day_offset = m / 1440;
+                let hh = (m % 1440) / 60;
+                let mm = m % 60;
+                let date = now_paris.date_naive() + chrono::Duration::days(day_offset as i64);
+                let dep_str = format!(
+                    "{:04}{:02}{:02}T{:02}{:02}00",
+                    date.year(),
+                    date.month(),
+                    date.day(),
+                    hh,
+                    mm
+                );
+                let dedup_key = format!("{}|{}|{}", line_code, headsign, dep_str);
+                if !seen_keys.insert(dedup_key) {
+                    continue;
+                }
+                out.push(ServerRegionalDeparture {
+                    id: format!("static_toulon_{}_{}_{}", line_code, sid, dep_str),
+                    route_id: route_id.clone(),
+                    line_code: line_code.clone(),
+                    direction: if headsign.is_empty() {
+                        format!("Ligne {}", line_code)
+                    } else {
+                        headsign.clone()
+                    },
+                    departure_time: dep_str,
+                    base_departure_time: None,
+                    delay_minutes: None,
+                    is_cancelled: false,
+                    realtime_status: Some("Théorique".into()),
+                    platform: None,
+                    train_number: None,
+                    network: "Réseau Mistral".to_string(),
+                    mode: mode.clone(),
+                    color_hex: None,
+                    text_color_hex: None,
+                    source: "gtfs-static".to_string(),
+                });
+                added_for_pat += 1;
+                if added_for_pat >= 3 {
+                    break;
+                }
+            }
+        }
+    }
+
+    out.sort_by(|a, b| a.departure_time.cmp(&b.departure_time));
+    out.truncate(24);
     out
 }

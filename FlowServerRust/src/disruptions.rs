@@ -1,4 +1,6 @@
 use crate::topology::{normalize_stop_name, IdfTopology};
+use chrono::Utc;
+use chrono_tz::Europe::Paris;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -18,6 +20,7 @@ pub struct LineDisruptionState {
     pub closed_stops: HashSet<String>,
     pub blocked_segments: Vec<BlockedSegment>,
     pub provisional_termini: HashSet<String>,
+    pub siri_cancel_counts: HashMap<String, (usize, u64)>,
     pub updated_at_ms: u64,
 }
 
@@ -55,15 +58,48 @@ impl DisruptionOverlay {
     ) {
         self.lines.clear();
 
+        let ref_date_str = chrono::DateTime::from_timestamp_millis(now_ms as i64)
+            .unwrap_or_else(Utc::now)
+            .with_timezone(&Paris)
+            .format("%Y%m%dT%H%M%S")
+            .to_string();
+
         for d in disruptions {
-            let is_active = d
-                .get("status")
-                .and_then(|v| v.as_str())
-                .map(|s| s.eq_ignore_ascii_case("active"))
-                .unwrap_or(false);
+            let status = d.get("status").and_then(|v| v.as_str()).unwrap_or("");
+            if status.eq_ignore_ascii_case("past") {
+                continue;
+            }
+            let is_active = if let Some(periods) =
+                d.get("application_periods").and_then(|v| v.as_array())
+            {
+                if periods.is_empty() {
+                    status.eq_ignore_ascii_case("active")
+                } else {
+                    periods.iter().any(|p| {
+                        let begin = p.get("begin").and_then(|v| v.as_str());
+                        let end = p.get("end").and_then(|v| v.as_str());
+                        match (begin, end) {
+                            (Some(b), Some(e)) => {
+                                ref_date_str.as_str() >= b && ref_date_str.as_str() <= e
+                            }
+                            (Some(b), None) => ref_date_str.as_str() >= b,
+                            (None, Some(e)) => ref_date_str.as_str() <= e,
+                            (None, None) => true,
+                        }
+                    })
+                }
+            } else {
+                status.eq_ignore_ascii_case("active")
+            };
             if !is_active {
                 continue;
             }
+
+            let severity_effect = d
+                .pointer("/severity/effect")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let is_no_service = severity_effect.eq_ignore_ascii_case("NO_SERVICE");
 
             let reason = extract_reason(d);
             let Some(impacted_objects) = d.get("impacted_objects").and_then(|v| v.as_array()) else {
@@ -93,6 +129,25 @@ impl DisruptionOverlay {
 
                 if let Some(stops) = obj.get("impacted_stops").and_then(|v| v.as_array()) {
                     for s in stops {
+                        let stop_effect = s
+                            .get("stop_time_effect")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let arr_status = s
+                            .get("arrival_status")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let dep_status = s
+                            .get("departure_status")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let explicitly_deleted = stop_effect.eq_ignore_ascii_case("deleted")
+                            || arr_status.eq_ignore_ascii_case("deleted")
+                            || dep_status.eq_ignore_ascii_case("deleted");
+                        if !explicitly_deleted && !is_no_service {
+                            continue;
+                        }
+
                         let stop_name = s
                             .pointer("/stop_point/name")
                             .and_then(|v| v.as_str())
@@ -169,7 +224,16 @@ impl DisruptionOverlay {
                 line_code: code,
                 ..Default::default()
             });
-        entry.closed_stops.insert(norm);
+        let counter = entry.siri_cancel_counts.entry(norm.clone()).or_insert((0, now_ms));
+        if now_ms.saturating_sub(counter.1) > 15 * 60 * 1000 {
+            *counter = (1, now_ms);
+        } else {
+            counter.0 += 1;
+            counter.1 = now_ms;
+        }
+        if counter.0 >= 3 {
+            entry.closed_stops.insert(norm);
+        }
         entry.updated_at_ms = now_ms;
     }
 
@@ -285,6 +349,7 @@ mod tests {
                 "id": "dis-1",
                 "status": "active",
                 "cause": "travaux",
+                "severity": { "effect": "NO_SERVICE" },
                 "messages": [{ "text": "Trafic interrompu entre Châtelet et Denfert-Rochereau" }],
                 "impacted_objects": [{
                     "pt_object": { "line": { "code": "4" } },

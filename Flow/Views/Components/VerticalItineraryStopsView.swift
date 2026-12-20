@@ -2,6 +2,7 @@ import SwiftUI
 
 struct VerticalItineraryStopsView: View {
     let section: ItinerarySection
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         if let stops = section.stop_date_times, !stops.isEmpty {
@@ -83,7 +84,7 @@ struct VerticalItineraryStopsView: View {
                                 if stop.isSkipped {
                                     Text("NON DESSERVI")
                                         .font(.system(size: 8, weight: .bold))
-                                        .foregroundColor(.white)
+                                        .foregroundColor(FlowTheme.contrastTextColor(forColor: .orange))
                                         .padding(.horizontal, 5)
                                         .padding(.vertical, 2)
                                         .background(Color.orange)
@@ -96,12 +97,12 @@ struct VerticalItineraryStopsView: View {
                                 if let reason = stop.disruptionReason, !reason.isEmpty {
                                     Text(reason)
                                         .font(.system(size: 11, weight: .medium))
-                                        .foregroundColor(.orange)
+                                        .foregroundColor(FlowTheme.readableColor(.orange, for: colorScheme))
                                         .lineLimit(2)
                                 } else {
                                     Text("Station fermée — les trains ne marquent pas l'arrêt")
                                         .font(.system(size: 11, weight: .medium))
-                                        .foregroundColor(.orange)
+                                        .foregroundColor(FlowTheme.readableColor(.orange, for: colorScheme))
                                 }
                             } else if isStop(index: index, total: stops.count) {
                                 HStack(spacing: 6) {

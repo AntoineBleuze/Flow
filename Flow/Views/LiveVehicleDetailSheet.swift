@@ -31,6 +31,18 @@ struct LiveVehicleDetailSheet: View {
         Color(hex: activeVehicle.colorHex)
     }
 
+    private var readableLineColor: Color {
+        FlowTheme.readableColor(lineColor, for: colorScheme)
+    }
+
+    private var liveGreenColor: Color {
+        FlowTheme.liveGreen(for: colorScheme)
+    }
+
+    private var mutedTextColor: Color {
+        FlowTheme.secondaryText(for: colorScheme)
+    }
+
     private func resolveTrafficLine() -> TransportLine? {
         let code = activeVehicle.lineCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         return trafficService.lines.first { line in
@@ -278,21 +290,22 @@ struct LiveVehicleDetailSheet: View {
         let prevStop = cachedStops[segIdx]
         let nextStop = cachedStops[nextIdx]
 
-        let segMeters = LiveVehiclePositionService.shared.estimatedSegmentMeters(
+        let segMetrics = LiveVehiclePositionService.shared.estimatedSegmentMetrics(
             lineCode: activeVehicle.lineCode,
             transportType: activeVehicle.transportType,
             from: prevStop.coordinate,
             to: nextStop.coordinate
         )
         let motion = LiveVehiclePositionService.trapezoidalMotionState(
-            segmentMeters: segMeters,
+            segmentMeters: segMetrics.meters,
             durationSeconds: totalSeg,
             elapsedSeconds: elapsed,
             transportType: activeVehicle.transportType,
             lineCode: activeVehicle.lineCode,
             hasExplicitDwell: hasExplicitDwell,
             departureStationName: prevStop.stopName,
-            arrivalStationName: nextStop.stopName
+            arrivalStationName: nextStop.stopName,
+            sinuosityRatio: segMetrics.sinuosity
         )
         let travelT = motion.travelT
         let isAtStation = motion.isAtStation
@@ -346,7 +359,7 @@ struct LiveVehicleDetailSheet: View {
         }) {
             Image(systemName: isFollowing ? "location.fill" : "location")
                 .font(.system(size: 14, weight: .semibold))
-                .foregroundColor(isFollowing ? (colorScheme == .dark ? .black : .white) : .primary)
+                .foregroundColor(isFollowing ? FlowTheme.contrastTextColor(forColor: lineColor) : .primary)
                 .frame(width: 36, height: 36)
                 .background(isFollowing ? lineColor : Color.clear, in: Circle())
         }
@@ -358,20 +371,15 @@ struct LiveVehicleDetailSheet: View {
             preferences.triggerHapticImpact()
             openFullLinePreview(for: activeVehicle)
         }) {
-            Group {
-                if isLoadingLinePreview {
-                    ProgressView()
-                        .controlSize(.small)
-                } else {
-                    Image(systemName: "map.fill")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundColor(.primary)
-                }
-            }
-            .frame(width: 36, height: 36)
+            Image(systemName: "map.fill")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundColor(.primary)
+                .symbolEffect(.pulse, isActive: isLoadingLinePreview)
+                .frame(width: 36, height: 36)
         }
         .buttonStyle(.plain)
         .glassEffect(.regular.interactive(), in: Circle())
+        .liquidGlassLoadingCircleBorder(isLoading: isLoadingLinePreview)
         .disabled(isLoadingLinePreview)
         .accessibilityLabel("Voir la ligne")
 
@@ -406,13 +414,13 @@ struct LiveVehicleDetailSheet: View {
                     Text("• \(state.remainingMinutesToTerminus) min")
                         .font(.system(.headline, design: .rounded))
                         .fontWeight(.bold)
-                        .foregroundColor(lineColor)
+                        .foregroundColor(readableLineColor)
                         .monospacedDigit()
                 }
 
                 HStack(spacing: 5) {
                     Circle()
-                        .fill(activeVehicle.dataSource == .siriRealTimeCalibrated ? Color.green : lineColor)
+                        .fill(activeVehicle.dataSource == .siriRealTimeCalibrated ? liveGreenColor : readableLineColor)
                         .frame(width: 6, height: 6)
 
                     let headerStatusText = state.isAtStation
@@ -420,7 +428,7 @@ struct LiveVehicleDetailSheet: View {
                         : "\(state.statusPhrase) • \(formattedCountdown(seconds: state.secondsToNextStop))"
                     Text(headerStatusText)
                         .font(.system(.caption, design: .rounded))
-                        .foregroundColor(.secondary)
+                        .foregroundColor(mutedTextColor)
                         .lineLimit(1)
                 }
             }
@@ -509,7 +517,7 @@ struct LiveVehicleDetailSheet: View {
                 if let firstTime = cachedFormattedStopTimes.first {
                     Text("Départ à \(firstTime)")
                         .font(.caption2)
-                        .foregroundColor(.secondary)
+                        .foregroundColor(mutedTextColor)
                 }
             }
             .padding(.top, -2)
@@ -523,14 +531,14 @@ struct LiveVehicleDetailSheet: View {
         HStack(alignment: .top, spacing: 14) {
             VStack(spacing: 0) {
                 Circle()
-                    .fill(Color.green)
+                    .fill(liveGreenColor)
                     .frame(width: 14, height: 14)
                     .overlay(
                         Image(systemName: "flag.fill")
                             .font(.system(size: 7, weight: .bold))
-                            .foregroundColor(.white)
+                            .foregroundColor(FlowTheme.contrastTextColor(forColor: liveGreenColor))
                     )
-                    .shadow(color: Color.green.opacity(0.4), radius: 3)
+                    .shadow(color: liveGreenColor.opacity(0.4), radius: 3)
             }
             .frame(width: 24)
 
@@ -544,7 +552,7 @@ struct LiveVehicleDetailSheet: View {
                 if let terminusTime = cachedFormattedStopTimes.last {
                     Text("Arrivée au terminus à \(terminusTime)")
                         .font(.caption2)
-                        .foregroundColor(.secondary)
+                        .foregroundColor(mutedTextColor)
                 }
             }
             .padding(.top, -2)
@@ -586,24 +594,26 @@ struct LiveVehicleDetailSheet: View {
                                     .fontWeight(.bold)
                                     .foregroundColor(.primary)
 
-                                Text(activeVehicle.dataSource == .siriRealTimeCalibrated ? "TEMPS RÉEL" : "ESTIMÉ")
+                                let isRealTimeSource = activeVehicle.dataSource == .siriRealTimeCalibrated
+                                let badgeBg = isRealTimeSource ? liveGreenColor : lineColor
+                                Text(isRealTimeSource ? "TEMPS RÉEL" : "ESTIMÉ")
                                     .font(.system(size: 9, weight: .black))
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 2)
-                                    .background(activeVehicle.dataSource == .siriRealTimeCalibrated ? Color.green : lineColor)
-                                    .foregroundColor(.white)
+                                    .background(badgeBg)
+                                    .foregroundColor(FlowTheme.contrastTextColor(forColor: badgeBg))
                                     .clipShape(Capsule())
 
                                 if let mission = activeVehicle.missionCode, !mission.isEmpty {
                                     Text(mission)
                                         .font(.system(size: 10, weight: .black, design: .monospaced))
-                                        .foregroundColor(lineColor)
+                                        .foregroundColor(readableLineColor)
                                         .padding(.horizontal, 6)
                                         .padding(.vertical, 2)
-                                        .background(lineColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                        .background(readableLineColor.opacity(colorScheme == .dark ? 0.18 : 0.14), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
                                         .overlay(
                                             RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                                .stroke(lineColor.opacity(0.35), lineWidth: 0.75)
+                                                .stroke(readableLineColor.opacity(colorScheme == .dark ? 0.45 : 0.35), lineWidth: 0.75)
                                         )
                                 }
                             }
@@ -611,7 +621,7 @@ struct LiveVehicleDetailSheet: View {
                             HStack(spacing: 5) {
                                 Text("Direction \(activeVehicle.terminusName)")
                                     .font(.caption)
-                                    .foregroundColor(.secondary)
+                                    .foregroundColor(mutedTextColor)
                                     .lineLimit(1)
 
                                 if let mission = activeVehicle.missionCode, !mission.isEmpty,
@@ -622,7 +632,7 @@ struct LiveVehicleDetailSheet: View {
                                    ) {
                                     Text("• \(summary)")
                                         .font(.caption)
-                                        .foregroundColor(.secondary.opacity(0.9))
+                                        .foregroundColor(mutedTextColor.opacity(0.95))
                                         .lineLimit(1)
                                 }
 
@@ -642,14 +652,14 @@ struct LiveVehicleDetailSheet: View {
                                 Text(formattedShortTimer(seconds: state.secondsToNextStop))
                                     .font(.system(.subheadline, design: .rounded))
                                     .fontWeight(.bold)
-                                    .foregroundColor(lineColor)
+                                    .foregroundColor(readableLineColor)
                                     .monospacedDigit()
 
                                 if let delay = activeVehicle.delaySeconds, abs(delay) >= 60 {
                                     let mins = Int((Double(delay) / 60.0).rounded())
                                     Text(mins > 0 ? "+\(mins) min" : "\(mins) min")
                                         .font(.system(size: 10, weight: .bold, design: .rounded))
-                                        .foregroundColor(mins > 0 ? .orange : .green)
+                                        .foregroundColor(mins > 0 ? FlowTheme.readableColor(.orange, for: colorScheme) : liveGreenColor)
                                 }
                             }
                         }
@@ -682,11 +692,11 @@ struct LiveVehicleDetailSheet: View {
                                         .contentTransition(.numericText())
                                         .animation(.linear(duration: 0.2), value: speed)
                                 }
-                                .foregroundColor(.secondary)
+                                .foregroundColor(mutedTextColor)
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 4)
                                 .background(
-                                    Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.05),
+                                    Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.05),
                                     in: Capsule()
                                 )
                             }
@@ -694,13 +704,18 @@ struct LiveVehicleDetailSheet: View {
                     }
                 }
                 .padding(11)
-                .background(
-                    lineColor.opacity(colorScheme == .dark ? 0.16 : 0.11),
-                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-                )
+                .background {
+                    let cardShape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    ZStack {
+                        if colorScheme == .dark {
+                            cardShape.fill(Color.black.opacity(0.24))
+                        }
+                        cardShape.fill(lineColor.opacity(colorScheme == .dark ? 0.18 : 0.11))
+                    }
+                }
                 .overlay(
                     RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .stroke(lineColor.opacity(0.35), lineWidth: 1.5)
+                        .stroke(readableLineColor.opacity(colorScheme == .dark ? 0.40 : 0.35), lineWidth: 1.5)
                 )
 
                 // Bouton d'expansion des arrêts déjà passés + timeline continue fluide (1 Hz texte + 20 Hz indicateur)
@@ -722,14 +737,14 @@ struct LiveVehicleDetailSheet: View {
                                         Image(systemName: showPassedStops ? "chevron.up" : "chevron.down")
                                             .font(.system(size: 10, weight: .bold))
                                     }
-                                    .foregroundColor(lineColor)
+                                    .foregroundColor(readableLineColor)
                                     .padding(.vertical, 3)
                                 }
                                 .buttonStyle(.plain)
                             } else {
                                 Text("\(cachedStops.count) arrêts • \(state.remainingMinutesToTerminus) min")
                                     .font(.system(size: 12, weight: .semibold, design: .rounded))
-                                    .foregroundColor(.secondary)
+                                    .foregroundColor(mutedTextColor)
                                     .padding(.vertical, 2)
                             }
 
@@ -760,7 +775,7 @@ struct LiveVehicleDetailSheet: View {
         HStack(spacing: 4) {
             Image(systemName: icon)
                 .font(.system(size: 9, weight: .semibold))
-                .foregroundColor(.secondary)
+                .foregroundColor(mutedTextColor)
             Text(text)
                 .font(.system(size: 11, weight: .semibold, design: .rounded))
                 .foregroundColor(.primary)
@@ -768,7 +783,7 @@ struct LiveVehicleDetailSheet: View {
         }
         .padding(.horizontal, 7)
         .padding(.vertical, 3)
-        .background(Capsule().fill(Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.06)))
+        .background(Capsule().fill(Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.06)))
     }
 
     @ViewBuilder
@@ -776,14 +791,14 @@ struct LiveVehicleDetailSheet: View {
         HStack(spacing: 5) {
             HStack(spacing: 1.5) {
                 Capsule()
-                    .fill(lineColor)
+                    .fill(readableLineColor)
                     .frame(width: composition == .doubleUnit ? 7 : 11, height: 4)
                 if composition == .doubleUnit {
                     Rectangle()
-                        .fill(lineColor.opacity(0.65))
+                        .fill(readableLineColor.opacity(0.75))
                         .frame(width: 2, height: 1.5)
                     Capsule()
-                        .fill(lineColor)
+                        .fill(readableLineColor)
                         .frame(width: 7, height: 4)
                 }
             }
@@ -793,7 +808,10 @@ struct LiveVehicleDetailSheet: View {
         }
         .padding(.horizontal, 7)
         .padding(.vertical, 3)
-        .background(Capsule().fill(lineColor.opacity(colorScheme == .dark ? 0.22 : 0.14)))
+        .background(Capsule().fill(readableLineColor.opacity(colorScheme == .dark ? 0.20 : 0.14)))
+        .overlay(
+            Capsule().stroke(readableLineColor.opacity(colorScheme == .dark ? 0.35 : 0.0), lineWidth: 0.75)
+        )
     }
 
     // MARK: - Helpers & Navigation
@@ -1059,6 +1077,8 @@ private struct LiveVehicleStopsRowsView: View, Equatable {
     let stopHeight: CGFloat
     let onSelectStop: (LiveVehicleStopProgress) -> Void
 
+    @Environment(\.colorScheme) private var colorScheme
+
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.currentSegmentIndex == rhs.currentSegmentIndex
             && lhs.showPassedStops == rhs.showPassedStops
@@ -1068,6 +1088,11 @@ private struct LiveVehicleStopsRowsView: View, Equatable {
     }
 
     var body: some View {
+        let readableColor = FlowTheme.readableColor(color, for: colorScheme)
+        let liveGreen = FlowTheme.liveGreen(for: colorScheme)
+        let readableRed = FlowTheme.readableColor(.red, for: colorScheme)
+        let readableOrange = FlowTheme.readableColor(.orange, for: colorScheme)
+
         VStack(alignment: .leading, spacing: 0) {
             ForEach(visibleStartIndex..<stops.count, id: \.self) { origIndex in
                 let stop = stops[origIndex]
@@ -1083,7 +1108,7 @@ private struct LiveVehicleStopsRowsView: View, Equatable {
                 }) {
                     HStack(spacing: 6) {
                         Text(stop.stopName)
-                            .strikethrough(stop.isCancelled, color: .red)
+                            .strikethrough(stop.isCancelled, color: readableRed)
                             .font(
                                 .system(
                                     size: 13,
@@ -1093,65 +1118,65 @@ private struct LiveVehicleStopsRowsView: View, Equatable {
                             )
                             .foregroundColor(
                                 stop.isCancelled
-                                    ? .secondary.opacity(0.75)
-                                    : (isPassed ? .secondary.opacity(0.7) : .primary)
+                                    ? FlowTheme.secondaryText(for: colorScheme).opacity(0.85)
+                                    : (isPassed ? FlowTheme.secondaryText(for: colorScheme).opacity(0.75) : .primary)
                             )
                             .lineLimit(1)
 
                         if stop.isCancelled {
                             Text("Supprimé")
                                 .font(.system(size: 10, weight: .bold, design: .rounded))
-                                .foregroundColor(.red)
+                                .foregroundColor(readableRed)
                                 .padding(.horizontal, 5)
                                 .padding(.vertical, 1.5)
-                                .background(Color.red.opacity(0.14), in: Capsule())
+                                .background(readableRed.opacity(0.16), in: Capsule())
                         } else if isLast {
                             Text("TERMINUS")
                                 .font(.system(size: 8, weight: .heavy))
-                                .foregroundColor(.green)
+                                .foregroundColor(liveGreen)
                                 .padding(.horizontal, 5)
                                 .padding(.vertical, 2)
-                                .background(Color.green.opacity(0.14), in: Capsule())
+                                .background(liveGreen.opacity(0.16), in: Capsule())
                         } else if isNext {
                             Text("PROCHAIN")
                                 .font(.system(size: 8, weight: .heavy))
-                                .foregroundColor(color)
+                                .foregroundColor(readableColor)
                                 .padding(.horizontal, 5)
                                 .padding(.vertical, 2)
-                                .background(color.opacity(0.14), in: Capsule())
+                                .background(readableColor.opacity(0.16), in: Capsule())
                         }
 
                         Spacer()
 
                         if stop.isCancelled {
                             Text(timeLabel)
-                                .strikethrough(true, color: .red.opacity(0.7))
+                                .strikethrough(true, color: readableRed.opacity(0.75))
                                 .font(.system(size: 11, weight: .regular, design: .rounded))
-                                .foregroundColor(.secondary.opacity(0.55))
+                                .foregroundColor(FlowTheme.secondaryText(for: colorScheme).opacity(0.65))
                                 .monospacedDigit()
                         } else if stop.delayMinutes > 0, let baseDate = stop.baseScheduledDate {
                             let oldTimeLabel = DateFormat.shortTime.string(from: baseDate)
                             VStack(alignment: .trailing, spacing: 0) {
                                 HStack(spacing: 4) {
                                     Text(oldTimeLabel)
-                                        .strikethrough(true, color: .orange)
+                                        .strikethrough(true, color: readableOrange)
                                         .font(.system(size: 10, weight: .regular, design: .rounded))
-                                        .foregroundColor(.orange)
+                                        .foregroundColor(readableOrange)
                                         .monospacedDigit()
                                     Text(timeLabel)
                                         .font(.system(size: 11, weight: .bold, design: .rounded))
-                                        .foregroundColor(.orange)
+                                        .foregroundColor(readableOrange)
                                         .monospacedDigit()
                                 }
                                 Text("+\(stop.delayMinutes) min")
                                     .font(.system(size: 9, weight: .bold, design: .rounded))
-                                    .foregroundColor(.orange)
+                                    .foregroundColor(readableOrange)
                                     .monospacedDigit()
                             }
                         } else {
                             let normalColor: Color = stop.isRealTime
-                                ? (isPassed ? Color.green.opacity(0.65) : Color.green)
-                                : (isNext ? .primary : .secondary)
+                                ? (isPassed ? liveGreen.opacity(0.72) : liveGreen)
+                                : (isNext ? .primary : FlowTheme.secondaryText(for: colorScheme))
                             Text(timeLabel)
                                 .font(.system(size: 11, weight: (isNext || stop.isRealTime) ? .bold : .regular, design: .rounded))
                                 .foregroundColor(normalColor)

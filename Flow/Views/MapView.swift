@@ -26,6 +26,7 @@ struct AppMapView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.duoPosture) private var duoPosture
+    @State private var recenterBounceCount = 0
 
     @EnvironmentObject var coordinator: NavigationCoordinator
     @State private var visibleRegion: MKCoordinateRegion?
@@ -396,6 +397,7 @@ struct AppMapView: View {
                         Image(systemName: data.activeCategories.count < 4 ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
                             .font(.system(size: 17, weight: .semibold))
                             .foregroundStyle(data.activeCategories.count < 4 ? Color.blue : Color.primary)
+                            .contentTransition(.symbolEffect(.replace))
                             .frame(width: 44, height: 46)
                             .contentShape(Rectangle())
                     }
@@ -406,15 +408,19 @@ struct AppMapView: View {
 
                     // Recenter / Location Button
                     Button(action: {
+                        recenterBounceCount &+= 1
                         coordinator.recenterMap()
                     }) {
                         Image(systemName: coordinator.userTrackingModeImageName)
                             .font(.system(size: 17, weight: .semibold))
                             .foregroundStyle(coordinator.userTrackingMode == .none ? Color.primary : Color.blue)
+                            .contentTransition(.symbolEffect(.replace))
+                            .symbolEffect(.bounce, value: recenterBounceCount)
                             .frame(width: 44, height: 46)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .flowHaptic(.impactLight, trigger: recenterBounceCount)
                 }
                 .foregroundStyle(.primary)
                 .glassEffect(.regular.interactive(), in: .capsule)

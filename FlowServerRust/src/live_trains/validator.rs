@@ -291,9 +291,20 @@ fn extract_monotonic_secs(stops: &[LiveStop]) -> Option<Vec<i32>> {
 /// Reconstruit les arrêts manquants sur le squelette topologique (lignes omnibus métro/tram),
 /// tronque avant tout tronçon bloqué (`BlockedSegment`) et valide via le pare-feu strict.
 pub fn reconstruct_and_validate_stops(
+    stops: Vec<LiveStop>,
+    line_code: &str,
+    transport_type: &str,
+    topo: &IdfTopology,
+    overlay: &DisruptionOverlay,
+) -> Option<(Vec<LiveStop>, DataSource, Vec<String>, Vec<BlockedSegment>)> {
+    reconstruct_and_validate_stops_with_hint(stops, line_code, transport_type, None, topo, overlay)
+}
+
+pub fn reconstruct_and_validate_stops_with_hint(
     mut stops: Vec<LiveStop>,
     line_code: &str,
     transport_type: &str,
+    terminus_hint: Option<&str>,
     topo: &IdfTopology,
     overlay: &DisruptionOverlay,
 ) -> Option<(Vec<LiveStop>, DataSource, Vec<String>, Vec<BlockedSegment>)> {
@@ -335,7 +346,13 @@ pub fn reconstruct_and_validate_stops(
     let interrupted_segments = overlay.blocked_segments_for_line(line_code);
 
     let is_omnibus = topo.is_omnibus_line(line_code, transport_type);
-    let skeleton = topo.line_skeleton(line_code);
+    let stop_pairs: Vec<(String, String)> = deduped
+        .iter()
+        .map(|s| (s.id.clone(), s.name.clone()))
+        .collect();
+    let branch = topo
+        .best_matching_branch(line_code, &stop_pairs, terminus_hint)
+        .or_else(|| topo.line_skeleton(line_code));
 
     let mut reconstructed: Vec<LiveStop> = Vec::with_capacity(deduped.len());
     let mut prev_anchor_idx: Option<usize> = None;
@@ -350,7 +367,7 @@ pub fn reconstruct_and_validate_stops(
             push_unique_name(&mut skipped_stops, &st.name);
         }
 
-        let curr_idx = topo.stop_index_on_line(line_code, &st.id, &st.name);
+        let curr_idx = branch.and_then(|b| b.stop_index(&st.id, &st.name));
 
         if let (Some(idx_a), Some(idx_b)) = (prev_anchor_idx, curr_idx) {
             if idx_a == idx_b {
@@ -372,8 +389,8 @@ pub fn reconstruct_and_validate_stops(
             }
 
             if is_omnibus && idx_a.abs_diff(idx_b) > 1 {
-                if let Some(skel) = skeleton {
-                    let inter = topo.intermediate_stops(line_code, idx_a, idx_b);
+                if let Some(skel) = branch {
+                    let inter = skel.intermediate_stops(idx_a, idx_b);
                     if !inter.is_empty() {
                         let t_a = prev_t?;
                         let mut seg_weights: Vec<f64> = Vec::with_capacity(inter.len() + 1);
@@ -435,7 +452,7 @@ pub fn reconstruct_and_validate_stops(
         prev_t = Some(t_curr);
     }
 
-    if !validate_stops_strict(&reconstructed, line_code, transport_type, topo, overlay) {
+    if !validate_stops_strict_on_branch(&reconstructed, line_code, transport_type, branch, topo, overlay) {
         return None;
     }
 
@@ -461,11 +478,25 @@ pub fn validate_stops_strict(
     topo: &IdfTopology,
     overlay: &DisruptionOverlay,
 ) -> bool {
-    let min_stops = match transport_type {
-        "metro" | "tram" => 3,
-        _ => 2,
-    };
-    if stops.len() < min_stops {
+    let stop_pairs: Vec<(String, String)> = stops
+        .iter()
+        .map(|s| (s.id.clone(), s.name.clone()))
+        .collect();
+    let branch = topo
+        .best_matching_branch(line_code, &stop_pairs, None)
+        .or_else(|| topo.line_skeleton(line_code));
+    validate_stops_strict_on_branch(stops, line_code, transport_type, branch, topo, overlay)
+}
+
+pub fn validate_stops_strict_on_branch(
+    stops: &[LiveStop],
+    line_code: &str,
+    transport_type: &str,
+    branch: Option<&crate::topology::LineSkeleton>,
+    topo: &IdfTopology,
+    overlay: &DisruptionOverlay,
+) -> bool {
+    if stops.len() < 2 {
         return false;
     }
     if stops.iter().any(|s| s.name.trim().is_empty()) {
@@ -489,13 +520,15 @@ pub fn validate_stops_strict(
     // Contrôle topologique sur tous les arrêts ancrés (actifs ou non) pour anti-retour et coupures
     let topo_indices: Vec<Option<usize>> = stops
         .iter()
-        .map(|st| topo.stop_index_on_line(line_code, &st.id, &st.name))
+        .map(|st| branch.and_then(|b| b.stop_index(&st.id, &st.name)))
         .collect();
 
     let mut dir_sign: Option<isize> = None;
     let mut prev_idx: Option<usize> = None;
+    let mut anchored_count = 0usize;
     for idx_opt in &topo_indices {
         if let Some(idx_b) = *idx_opt {
+            anchored_count += 1;
             if let Some(idx_a) = prev_idx {
                 if idx_b == idx_a {
                     return false;
@@ -515,6 +548,7 @@ pub fn validate_stops_strict(
             prev_idx = Some(idx_b);
         }
     }
+    let all_anchored_on_branch = anchored_count >= 2 && anchored_count == stops.len();
 
     let is_metro_or_tram = matches!(transport_type, "metro" | "tram");
     let (min_gap, max_gap, max_dist_m, max_speed_kmh) = match transport_type {
@@ -529,12 +563,12 @@ pub fn validate_stops_strict(
         let skipped_count = i1.saturating_sub(i0).saturating_sub(1);
 
         if is_metro_or_tram && topo.is_omnibus_line(line_code, transport_type) {
-            if let (Some(idx_a), Some(idx_b)) = (topo_indices[i0], topo_indices[i1]) {
+            if let (Some(skel), Some(idx_a), Some(idx_b)) = (branch, topo_indices[i0], topo_indices[i1]) {
                 if overlay.crosses_blocked_segment(line_code, idx_a, idx_b) {
                     return false;
                 }
                 if idx_a.abs_diff(idx_b) > 1 {
-                    let inter_topo = topo.intermediate_stops(line_code, idx_a, idx_b);
+                    let inter_topo = skel.intermediate_stops(idx_a, idx_b);
                     let all_accounted = inter_topo.iter().all(|ord| {
                         let ord_norm = normalize_stop_name(&ord.name);
                         let skipped_in_slice = stops[(i0 + 1)..i1].iter().any(|s| {
@@ -581,35 +615,38 @@ pub fn validate_stops_strict(
     }
 
     // Contrôle anti-demi-tour géométrique sur arrêts actifs géolocalisés
-    let positioned: Vec<(f64, f64)> = active_indices
-        .iter()
-        .filter_map(|&idx| {
-            let st = &stops[idx];
-            st.lat
-                .zip(st.lon)
-                .or_else(|| topo.lookup_stop(&st.id, line_code, &st.name))
-        })
-        .collect();
+    // (ignoré si la séquence suit déjà exactement l'ordre d'une branche officielle de la topologie)
+    if !all_anchored_on_branch {
+        let positioned: Vec<(f64, f64)> = active_indices
+            .iter()
+            .filter_map(|&idx| {
+                let st = &stops[idx];
+                st.lat
+                    .zip(st.lon)
+                    .or_else(|| topo.lookup_stop(&st.id, line_code, &st.name))
+            })
+            .collect();
 
-    if positioned.len() >= 3 {
-        let cos_lat = positioned[0].0.to_radians().cos();
-        for w in positioned.windows(3) {
-            let (lat_a, lon_a) = w[0];
-            let (lat_b, lon_b) = w[1];
-            let (lat_c, lon_c) = w[2];
-            let d_ab = haversine_meters(lat_a, lon_a, lat_b, lon_b);
-            let d_bc = haversine_meters(lat_b, lon_b, lat_c, lon_c);
-            if d_ab > 400.0 && d_bc > 400.0 {
-                let v1x = (lon_b - lon_a) * cos_lat;
-                let v1y = lat_b - lat_a;
-                let v2x = (lon_c - lon_b) * cos_lat;
-                let v2y = lat_c - lat_b;
-                let n1 = (v1x * v1x + v1y * v1y).sqrt();
-                let n2 = (v2x * v2x + v2y * v2y).sqrt();
-                if n1 > 0.0 && n2 > 0.0 {
-                    let dot = (v1x * v2x + v1y * v2y) / (n1 * n2);
-                    if dot < -0.5 {
-                        return false;
+        if positioned.len() >= 3 {
+            let cos_lat = positioned[0].0.to_radians().cos();
+            for w in positioned.windows(3) {
+                let (lat_a, lon_a) = w[0];
+                let (lat_b, lon_b) = w[1];
+                let (lat_c, lon_c) = w[2];
+                let d_ab = haversine_meters(lat_a, lon_a, lat_b, lon_b);
+                let d_bc = haversine_meters(lat_b, lon_b, lat_c, lon_c);
+                if d_ab > 400.0 && d_bc > 400.0 {
+                    let v1x = (lon_b - lon_a) * cos_lat;
+                    let v1y = lat_b - lat_a;
+                    let v2x = (lon_c - lon_b) * cos_lat;
+                    let v2y = lat_c - lat_b;
+                    let n1 = (v1x * v1x + v1y * v1y).sqrt();
+                    let n2 = (v2x * v2x + v2y * v2y).sqrt();
+                    if n1 > 0.0 && n2 > 0.0 {
+                        let dot = (v1x * v2x + v1y * v2y) / (n1 * n2);
+                        if dot < -0.5 {
+                            return false;
+                        }
                     }
                 }
             }
@@ -617,6 +654,153 @@ pub fn validate_stops_strict(
     }
 
     true
+}
+
+/// Préfixe l'arrêt précédent sur la branche directionnelle si le premier appel est dans le futur
+/// (train actuellement en tunnel/voie entre deux gares) afin qu'il reste visible sur la carte.
+pub fn prefix_previous_branch_stop_if_approaching(
+    stops: &mut Vec<LiveStop>,
+    line_code: &str,
+    terminus_hint: Option<&str>,
+    now_epoch_ms: u64,
+    topo: &IdfTopology,
+    overlay: &DisruptionOverlay,
+) {
+    if stops.len() < 2 {
+        return;
+    }
+    let Some(first_raw) = stop_raw_secs(&stops[0]) else {
+        return;
+    };
+    let now_s = paris_secs_from_epoch_ms(now_epoch_ms);
+    let eval_now_s = if now_s < 6 * 3600 && first_raw >= 18 * 3600 {
+        now_s + 86_400
+    } else {
+        now_s
+    };
+    if eval_now_s >= first_raw - 15 {
+        return;
+    }
+
+    let pairs: Vec<(String, String)> = stops.iter().map(|s| (s.id.clone(), s.name.clone())).collect();
+    let Some(branch) = topo.best_matching_branch(line_code, &pairs, terminus_hint) else {
+        return;
+    };
+    let (Some(i0), Some(i1)) = (
+        branch.stop_index(&stops[0].id, &stops[0].name),
+        branch.stop_index(&stops[1].id, &stops[1].name),
+    ) else {
+        return;
+    };
+    if i0 == i1 {
+        return;
+    }
+    let step_dir: isize = if i1 > i0 { 1 } else { -1 };
+    let prev_idx_isize = (i0 as isize) - step_dir;
+    if prev_idx_isize < 0 || prev_idx_isize >= branch.ordered_stops.len() as isize {
+        return;
+    }
+    let prev_idx = prev_idx_isize as usize;
+    if overlay.crosses_blocked_segment(line_code, prev_idx, i0) {
+        return;
+    }
+    let prev_ord = &branch.ordered_stops[prev_idx];
+    let travel_s = if step_dir > 0 {
+        branch.ordered_stops[i0].travel_secs_from_prev.max(45)
+    } else {
+        prev_ord.travel_secs_from_prev.max(45)
+    };
+    // Ne préfixer que si le train est raisonnablement sur ce segment (pas 2h à l'avance)
+    if first_raw - eval_now_s > travel_s.max(300) {
+        return;
+    }
+    let dep_s = first_raw - travel_s;
+    let dep_str = secs_to_hhmmss(dep_s);
+    stops.insert(
+        0,
+        LiveStop {
+            id: prev_ord.id.clone(),
+            stop_area_id: prev_ord.stop_area_id.clone(),
+            name: prev_ord.name.clone(),
+            lat: Some(prev_ord.lat),
+            lon: Some(prev_ord.lon),
+            arrival_time: Some(dep_str.clone()),
+            departure_time: Some(dep_str.clone()),
+            base_arrival_time: Some(dep_str.clone()),
+            base_departure_time: Some(dep_str),
+            skipped_stop: overlay.is_stop_closed(line_code, &prev_ord.name),
+            deleted_stop: false,
+        },
+    );
+}
+
+/// Fusionne les arrêts déjà passés (issus de l'historique disque/RAM) avec un nouveau snapshot
+/// SIRI qui ne contient souvent que les arrêts restants à venir.
+pub fn merge_past_and_future_stops(
+    existing_stops: &[LiveStop],
+    mut fresh_stops: Vec<LiveStop>,
+) -> Vec<LiveStop> {
+    if existing_stops.is_empty() || fresh_stops.is_empty() {
+        return fresh_stops;
+    }
+    let first_fresh_norm = normalize_stop_name(&fresh_stops[0].name);
+    let first_fresh_id = fresh_stops[0].id.as_str();
+    let match_pos = existing_stops.iter().position(|s| {
+        (!first_fresh_id.is_empty() && s.id == first_fresh_id)
+            || (!first_fresh_norm.is_empty() && normalize_stop_name(&s.name) == first_fresh_norm)
+    });
+    let Some(pos) = match_pos else {
+        return fresh_stops;
+    };
+    if pos == 0 {
+        return fresh_stops;
+    }
+    let mut merged = Vec::with_capacity(pos + fresh_stops.len());
+    merged.extend_from_slice(&existing_stops[..pos]);
+    merged.append(&mut fresh_stops);
+    merged
+}
+
+/// Réduit une fiche horaire complète à une fenêtre glissante compacte (<= 5 arrêts)
+/// pour économiser la RAM du registre et alléger les payloads carte :
+/// 1 arrêt précédent + jusqu'à 3 prochains arrêts + le terminus.
+pub fn compact_window_stops(full_stops: &[LiveStop], now_epoch_ms: u64) -> Vec<LiveStop> {
+    if full_stops.len() <= 5 {
+        return full_stops.to_vec();
+    }
+    let Some(first_raw) = stop_raw_secs(&full_stops[0]) else {
+        return full_stops.to_vec();
+    };
+    let now_s = paris_secs_from_epoch_ms(now_epoch_ms);
+    let eval_now_s = if now_s < 6 * 3600 && first_raw >= 18 * 3600 {
+        now_s + 86_400
+    } else {
+        now_s
+    };
+
+    let mut last_passed_idx = 0usize;
+    let mut prev_s = first_raw;
+    for (i, st) in full_stops.iter().enumerate() {
+        let mut s = stop_raw_secs(st).unwrap_or(prev_s);
+        if i > 0 && s < prev_s && (prev_s - s) > 6 * 3600 {
+            s += 86_400;
+        }
+        prev_s = s;
+        if s <= eval_now_s {
+            last_passed_idx = i;
+        } else {
+            break;
+        }
+    }
+
+    let start = last_passed_idx;
+    let end = (start + 4).min(full_stops.len());
+    let mut window: Vec<LiveStop> = full_stops[start..end].to_vec();
+    let last_idx = full_stops.len() - 1;
+    if end <= last_idx {
+        window.push(full_stops[last_idx].clone());
+    }
+    window
 }
 
 pub fn compute_schedule_bounds(stops: &[LiveStop], now_epoch_ms: u64) -> Option<ScheduleBounds> {
@@ -899,7 +1083,9 @@ mod tests {
             return;
         }
         let mut overlay = DisruptionOverlay::default();
-        overlay.record_siri_stop_cancellation("4", "Simplon", 1_796_727_600_000);
+        for i in 0..3 {
+            overlay.record_siri_stop_cancellation("4", "Simplon", 1_796_727_600_000 + i * 1000);
+        }
 
         // Course M4 avec Simplon absent du flux brut mais fermé dans DisruptionOverlay
         let stops = vec![

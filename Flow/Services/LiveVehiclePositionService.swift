@@ -1197,7 +1197,8 @@ nonisolated final class LiveVehiclePositionService: @unchecked Sendable {
                 lineCode: slot.meta.normalizedCode,
                 hasExplicitDwell: hasExplicitDwell,
                 departureStationName: effectiveDepName,
-                arrivalStationName: effectiveArrName
+                arrivalStationName: effectiveArrName,
+                sinuosityRatio: Self.segmentSinuosityRatio(for: geometry)
             )
 
             // Retenir le train à quai tant que le "0" (arrivée imminente) est encore affiché en temps réel
@@ -1922,6 +1923,19 @@ nonisolated final class LiveVehiclePositionService: @unchecked Sendable {
         }
     }
 
+    /// Purge immédiatement les tracés en cache et l'état de scan lors d'un changement de ville
+    /// afin d'éviter tout affichage résiduel d'un véhicule ou d'une polyline de l'ancienne ville.
+    func resetForCitySwitch(to city: FlowCityId) {
+        withLock {
+            self.mapPolylinesByLineKey.removeAll(keepingCapacity: true)
+            self.mapLinesGeneration &+= 1
+            self.segmentGeometryCache.removeAll(keepingCapacity: true)
+            self.segmentResolutionInFlight.removeAll(keepingCapacity: true)
+            self.cachedScan = nil
+        }
+        prefetchLiveTrainsIfNeeded(for: city)
+    }
+
     func prefetchServerLiveTrainsIfNeeded() {
         refreshServerLiveTrainsIfNeeded(at: Date())
     }
@@ -2555,7 +2569,8 @@ nonisolated final class LiveVehiclePositionService: @unchecked Sendable {
                 lineCode: normCode,
                 hasExplicitDwell: hasExplicitDwell,
                 departureStationName: depName,
-                arrivalStationName: arrName
+                arrivalStationName: arrName,
+                sinuosityRatio: Self.segmentSinuosityRatio(for: geo)
             )
             let headDist = state.travelT * geo.totalMeters
             let headSample = geo.sample(atDistanceMeters: headDist)
@@ -2701,13 +2716,14 @@ nonisolated final class LiveVehiclePositionService: @unchecked Sendable {
         }
     }
 
-    /// Retourne la longueur réelle de tunnel/voie mise en cache entre deux gares, ou une estimation courbée fiable.
-    func estimatedSegmentMeters(
+    /// Retourne la longueur réelle de tunnel/voie mise en cache entre deux gares et son ratio de sinuosité.
+    func estimatedSegmentMetrics(
         lineCode: String,
         transportType: TransportType,
         from: CLLocationCoordinate2D,
         to: CLLocationCoordinate2D
-    ) -> Double {
+    ) -> (meters: Double, sinuosity: Double) {
+        let direct = CachedSegmentGeometry.distanceMeters(from: from, to: to)
         let matched = withLock { () -> Double? in
             for (_, geo) in self.segmentGeometryCache {
                 guard let first = geo.coordinates.first, let last = geo.coordinates.last else { continue }
@@ -2720,42 +2736,192 @@ nonisolated final class LiveVehiclePositionService: @unchecked Sendable {
             return nil
         }
         if let matched {
-            return matched
+            let sinuosity = direct > 10.0 ? max(1.0, matched / direct) : 1.0
+            return (matched, sinuosity)
         }
-        return CachedSegmentGeometry.distanceMeters(from: from, to: to) * 1.12
+        return (direct * 1.12, 1.12)
     }
 
-    /// Vitesse maximale d'exploitation commerciale par mode/ligne et longueur d'interstation (en km/h).
+    /// Retourne la longueur réelle de tunnel/voie mise en cache entre deux gares, ou une estimation courbée fiable.
+    func estimatedSegmentMeters(
+        lineCode: String,
+        transportType: TransportType,
+        from: CLLocationCoordinate2D,
+        to: CLLocationCoordinate2D
+    ) -> Double {
+        estimatedSegmentMetrics(lineCode: lineCode, transportType: transportType, from: from, to: to).meters
+    }
+
+    /// Ratio de sinuosité d'un segment (`longueur réelle / distance à vol d'oiseau`).
+    /// Une valeur proche de 1.0 indique un alignement droit ; > 1.15 indique des courbes marquées.
+    private static func segmentSinuosityRatio(for geometry: CachedSegmentGeometry) -> Double {
+        guard let first = geometry.coordinates.first,
+              let last = geometry.coordinates.last,
+              geometry.totalMeters > 10.0 else {
+            return 1.0
+        }
+        let direct = CachedSegmentGeometry.distanceMeters(from: first, to: last)
+        guard direct > 10.0 else { return 1.0 }
+        return max(1.0, geometry.totalMeters / direct)
+    }
+
+    /// Coefficient de réduction de vitesse lié aux courbes (sinuosité de la voie).
+    static func curvatureSpeedFactor(forSinuosity sinuosityRatio: Double) -> Double {
+        let s = max(1.0, sinuosityRatio)
+        if s <= 1.04 {
+            return 1.0
+        } else if s <= 1.15 {
+            // 1.00 -> 0.88 sur courbes modérées
+            let t = (s - 1.04) / (1.15 - 1.04)
+            return 1.0 - 0.12 * t
+        } else if s <= 1.35 {
+            // 0.88 -> 0.72 sur courbes serrées / tunnel sinueux
+            let t = (s - 1.15) / (1.35 - 1.15)
+            return 0.88 - 0.16 * t
+        } else {
+            return 0.68
+        }
+    }
+
+    /// Vitesse maximale d'exploitation effective par mode/ligne, longueur d'interstation et sinuosité des courbes (en km/h).
+    /// Référence : vitesses d'exploitation Île-de-France (Métro 1–13, 14, GPE 15–18, RER A–E, Transilien H–V).
     static func maxOperatingSpeedKmh(
         for transportType: TransportType,
         lineCode: String,
-        segmentMeters: Double = 2000.0
+        segmentMeters: Double = 2000.0,
+        sinuosityRatio: Double = 1.0
     ) -> Int {
-        let codeUpper = lineCode.uppercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        var codeUpper = lineCode.uppercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        if transportType == .metro, codeUpper.hasPrefix("M"), codeUpper.count > 1 {
+            codeUpper = String(codeUpper.dropFirst())
+        }
+        if transportType == .rer, codeUpper.hasPrefix("RER") {
+            codeUpper = String(codeUpper.dropFirst(3)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        let baseKmh: Double
+        let floorKmh: Double
         switch transportType {
         case .metro:
-            if codeUpper == "14" {
-                return segmentMeters < 700.0 ? 65 : 80
+            floorKmh = 30.0
+            if ["15", "16", "17"].contains(codeUpper) {
+                // Grand Paris Express : Vmax 110 km/h
+                if segmentMeters < 1200.0 { baseKmh = 85.0 }
+                else if segmentMeters < 2200.0 { baseKmh = 100.0 }
+                else { baseKmh = 110.0 }
+            } else if codeUpper == "18" {
+                // Grand Paris Express Ligne 18 : Vmax 100 km/h
+                if segmentMeters < 1200.0 { baseKmh = 80.0 }
+                else if segmentMeters < 2200.0 { baseKmh = 92.0 }
+                else { baseKmh = 100.0 }
+            } else if codeUpper == "14" {
+                // Ligne 14 (MP14 8 voitures) : Vmax 80 km/h
+                if segmentMeters < 600.0 { baseKmh = 60.0 }
+                else if segmentMeters < 900.0 { baseKmh = 72.0 }
+                else { baseKmh = 80.0 }
+            } else {
+                // Métro historique (lignes 1 à 13) : Vmax 70 km/h, croisière effective ~50–60 km/h sur interstations courtes
+                if segmentMeters < 400.0 { baseKmh = 50.0 }
+                else if segmentMeters < 550.0 { baseKmh = 55.0 }
+                else if segmentMeters < 750.0 { baseKmh = 62.0 }
+                else { baseKmh = 70.0 }
             }
-            return segmentMeters < 550.0 ? 55 : 70
         case .tram:
-            return segmentMeters < 600.0 ? 50 : 65
+            floorKmh = 25.0
+            if segmentMeters < 450.0 { baseKmh = 42.0 }
+            else if segmentMeters < 700.0 { baseKmh = 52.0 }
+            else { baseKmh = 65.0 }
         case .rer:
-            if codeUpper == "C" {
-                if segmentMeters < 1500.0 { return 70 }
-                if segmentMeters < 3500.0 { return 90 }
-                return 120
+            floorKmh = 50.0
+            switch codeUpper {
+            case "A":
+                // Tronçon central 100 km/h, banlieue 120 km/h
+                if segmentMeters < 1400.0 { baseKmh = 80.0 }
+                else if segmentMeters < 2800.0 { baseKmh = 100.0 }
+                else { baseKmh = 120.0 }
+            case "B":
+                // Tronçon central 90–100 km/h, banlieue 120 km/h
+                if segmentMeters < 1400.0 { baseKmh = 78.0 }
+                else if segmentMeters < 2600.0 { baseKmh = 95.0 }
+                else if segmentMeters < 3600.0 { baseKmh = 110.0 }
+                else { baseKmh = 120.0 }
+            case "C":
+                // Tronçon central 60–90 km/h, branches sud 120–140 km/h
+                if segmentMeters < 1300.0 { baseKmh = 60.0 }
+                else if segmentMeters < 2400.0 { baseKmh = 85.0 }
+                else if segmentMeters < 4500.0 { baseKmh = 120.0 }
+                else { baseKmh = 140.0 }
+            case "D":
+                // Tronçon central 90–100 km/h, banlieue 140 km/h
+                if segmentMeters < 1400.0 { baseKmh = 78.0 }
+                else if segmentMeters < 2800.0 { baseKmh = 100.0 }
+                else if segmentMeters < 4200.0 { baseKmh = 120.0 }
+                else { baseKmh = 140.0 }
+            case "E":
+                // Tronçon central 120 km/h (RER le plus rapide dans Paris), banlieue 140 km/h
+                if segmentMeters < 1400.0 { baseKmh = 92.0 }
+                else if segmentMeters < 3000.0 { baseKmh = 120.0 }
+                else { baseKmh = 140.0 }
+            default:
+                if segmentMeters < 1500.0 { baseKmh = 85.0 }
+                else if segmentMeters < 3500.0 { baseKmh = 110.0 }
+                else { baseKmh = 140.0 }
             }
-            if segmentMeters < 1500.0 { return 85 }
-            if segmentMeters < 3500.0 { return 110 }
-            return 140
         case .transilien, .train:
-            if segmentMeters < 1500.0 { return 85 }
-            if segmentMeters < 3500.0 { return 110 }
-            return 140
+            floorKmh = 50.0
+            switch codeUpper {
+            case "H":
+                if segmentMeters < 1500.0 { baseKmh = 95.0 }
+                else if segmentMeters < 3200.0 { baseKmh = 120.0 }
+                else { baseKmh = 140.0 }
+            case "J", "K":
+                if segmentMeters < 1500.0 { baseKmh = 95.0 }
+                else if segmentMeters < 3500.0 { baseKmh = 125.0 }
+                else { baseKmh = 140.0 }
+            case "L":
+                // Interstations courtes en petite couronne : 100–120 km/h
+                if segmentMeters < 1400.0 { baseKmh = 82.0 }
+                else if segmentMeters < 2800.0 { baseKmh = 100.0 }
+                else { baseKmh = 120.0 }
+            case "N":
+                // Regio 2N : 140 km/h (160 km/h sur longues sections)
+                if segmentMeters < 1600.0 { baseKmh = 100.0 }
+                else if segmentMeters < 3500.0 { baseKmh = 130.0 }
+                else if segmentMeters < 6000.0 { baseKmh = 140.0 }
+                else { baseKmh = 160.0 }
+            case "P":
+                // Francilien / AGC : 140–160 km/h sur branches longues
+                if segmentMeters < 1600.0 { baseKmh = 100.0 }
+                else if segmentMeters < 3500.0 { baseKmh = 130.0 }
+                else if segmentMeters < 6000.0 { baseKmh = 140.0 }
+                else { baseKmh = 160.0 }
+            case "R":
+                // Regio 2N axe rapide Paris–Melun–Fontainebleau : jusqu'à 160 km/h
+                if segmentMeters < 1800.0 { baseKmh = 110.0 }
+                else if segmentMeters < 4500.0 { baseKmh = 140.0 }
+                else { baseKmh = 160.0 }
+            case "U":
+                // 90–110 km/h petite couronne, 130–140 km/h grande couronne
+                if segmentMeters < 2200.0 { baseKmh = 95.0 }
+                else if segmentMeters < 4000.0 { baseKmh = 115.0 }
+                else { baseKmh = 140.0 }
+            case "V":
+                // 80–90 km/h vers Versailles-Chantiers, 100 km/h Massy–Igny
+                if segmentMeters < 1500.0 { baseKmh = 80.0 }
+                else if segmentMeters < 2800.0 { baseKmh = 90.0 }
+                else { baseKmh = 100.0 }
+            default:
+                if segmentMeters < 1500.0 { baseKmh = 85.0 }
+                else if segmentMeters < 3500.0 { baseKmh = 110.0 }
+                else { baseKmh = 140.0 }
+            }
         case .bus, .cable:
-            return 50
+            floorKmh = 20.0
+            baseKmh = 50.0
         }
+
+        let curveFactor = curvatureSpeedFactor(forSinuosity: sinuosityRatio)
+        return max(Int(floorKmh), Int((baseKmh * curveFactor).rounded()))
     }
 
     private static let majorDwellHubKeywords: [String] = [
@@ -2819,7 +2985,8 @@ nonisolated final class LiveVehiclePositionService: @unchecked Sendable {
         lineCode: String = "",
         hasExplicitDwell: Bool = false,
         departureStationName: String = "",
-        arrivalStationName: String = ""
+        arrivalStationName: String = "",
+        sinuosityRatio: Double = 1.0
     ) -> (travelT: Double, isAtStation: Bool, speedKmh: Int, remainingSeconds: Int, departureRemainingSeconds: Int?) {
         let rawDuration = max(1.0, durationSeconds)
         let dwellStart = effectiveHalfDwellSeconds(
@@ -2889,7 +3056,12 @@ nonisolated final class LiveVehiclePositionService: @unchecked Sendable {
         }
 
         let travelT = min(1.0, max(0.0, pos / distanceL))
-        let maxKmh = maxOperatingSpeedKmh(for: transportType, lineCode: lineCode, segmentMeters: distanceL)
+        let maxKmh = maxOperatingSpeedKmh(
+            for: transportType,
+            lineCode: lineCode,
+            segmentMeters: distanceL,
+            sinuosityRatio: sinuosityRatio
+        )
         let speedKmh = min(maxKmh, max(0, Int((speedMs * 3.6).rounded())))
         return (travelT, false, speedKmh, remaining, nil)
     }
@@ -4549,7 +4721,7 @@ nonisolated final class LiveVehiclePositionService: @unchecked Sendable {
 
     private static func maxRealisticKmh(for type: TransportType) -> Double {
         switch type {
-        case .metro, .cable: return 95.0
+        case .metro, .cable: return 125.0
         case .tram: return 85.0
         case .rer, .transilien, .train: return 170.0
         case .bus: return 80.0

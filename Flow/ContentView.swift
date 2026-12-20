@@ -7,11 +7,16 @@ struct ContentView: View {
     @StateObject private var coordinator = NavigationCoordinator.shared
     @ObservedObject private var navigationManager = NavigationManager.shared
     @ObservedObject private var routeManager = RouteNavigationManager.shared
+    @ObservedObject private var cityManager = CityManager.shared
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var routeMorphNamespace
     @State private var searchText = ""
     @State private var showLoading: Bool
     @State private var hasStartedPrewarm = false
+    @State private var citySwitchBannerCity: FlowCityId? = nil
+    @State private var citySwitchHideTask: Task<Void, Never>?
     @AppStorage("hasSeenWelcomeSplash") private var hasSeenWelcomeSplash = false
     #if os(macOS)
     @State private var isMacSidebarVisible: Bool = true
@@ -103,8 +108,32 @@ struct ContentView: View {
                     .transition(.opacity)
                     .zIndex(998)
             }
+
+            if let switchedCity = citySwitchBannerCity, !showLoading {
+                VStack {
+                    citySwitchToast(for: switchedCity)
+                        .padding(.top, 56)
+                    Spacer()
+                }
+                .allowsHitTesting(false)
+                .transition(.move(edge: .top).combined(with: .opacity))
+                .zIndex(900)
+            }
         }
         .environmentObject(coordinator)
+        .onChange(of: cityManager.activeCity) { _, newCity in
+            citySwitchHideTask?.cancel()
+            withAnimation(FlowMotion.resolved(FlowMotion.fluid, reduceMotion: reduceMotion)) {
+                citySwitchBannerCity = newCity
+            }
+            citySwitchHideTask = Task { @MainActor in
+                try? await Task.sleep(for: .seconds(2.2))
+                guard !Task.isCancelled else { return }
+                withAnimation(FlowMotion.resolved(FlowMotion.fluid, reduceMotion: reduceMotion)) {
+                    citySwitchBannerCity = nil
+                }
+            }
+        }
         .onAppear {
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
                 if showLoading {
@@ -127,6 +156,26 @@ struct ContentView: View {
             }.value
         }
         #endif
+    }
+
+    private func citySwitchToast(for city: FlowCityId) -> some View {
+        HStack(spacing: 8) {
+            Text(city.shortNetworkBadge)
+                .font(.system(size: 11, weight: .heavy, design: .rounded))
+                .foregroundStyle(city.accentColor)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(city.accentColor.opacity(0.16), in: Capsule())
+
+            Text(city.displayName)
+                .font(.system(.subheadline, design: .rounded).weight(.semibold))
+                .foregroundStyle(.primary)
+                .contentTransition(.interpolate)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .glassEffect(.regular, in: Capsule())
+        .animation(FlowMotion.resolved(FlowMotion.fluid, reduceMotion: reduceMotion), value: city)
     }
 
     private func reservedRegionsInfo(from proxy: GeometryProxy) -> (division: CGRect?, occlusions: [CGRect]) {
@@ -486,9 +535,12 @@ struct ContentView: View {
                             && (!routeManager.isShowingRouteSheet || coordinator.selectedTab != "Explore")
                             && !isShowingExploreInlineRoute
                             && expandProgress > 0.2 {
-                            ActiveRouteResumePill(routeManager: routeManager)
-                                .padding(.horizontal, 16)
-                                .transition(.move(edge: .bottom).combined(with: .opacity))
+                            GlassEffectContainer(spacing: 10) {
+                                ActiveRouteResumePill(routeManager: routeManager)
+                                    .glassEffectID("activeRoutePill", in: routeMorphNamespace)
+                            }
+                            .padding(.horizontal, 16)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
                         }
 
                         LiquidGlassFloatingTabBar(
@@ -798,20 +850,15 @@ struct TrafficViewContent: View {
                 Button(action: {
                     service.refresh()
                 }) {
-                    Group {
-                        if service.isRefreshing {
-                            ProgressView()
-                                .controlSize(.small)
-                        } else {
-                            Image(systemName: "arrow.clockwise")
-                                .font(.system(size: 15, weight: .semibold))
-                                .foregroundColor(.primary)
-                        }
-                    }
-                    .frame(width: 36, height: 36)
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundColor(.primary)
+                        .symbolEffect(.rotate, isActive: service.isRefreshing)
+                        .frame(width: 36, height: 36)
                 }
                 .buttonStyle(.plain)
                 .glassEffect(.regular.interactive(), in: Circle())
+                .liquidGlassLoadingCircleBorder(isLoading: service.isRefreshing)
                 .disabled(service.isRefreshing)
                 .accessibilityLabel("Actualiser le trafic")
             } trailingContent: {
@@ -1061,6 +1108,8 @@ struct TrafficStatusMeshBackground: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+    @ObservedObject private var powerMonitor = FlowPowerStateMonitor.shared
 
     private var phaseOffset: Double {
         let hash = seed.unicodeScalars.reduce(0) { ($0 &* 31) &+ Int($1.value) }
@@ -1079,7 +1128,7 @@ struct TrafficStatusMeshBackground: View {
 
     var body: some View {
         let colors = status.meshColors(for: colorScheme)
-        if reduceMotion {
+        if reduceMotion || powerMonitor.isLowPowerMode {
             MeshGradient(
                 width: 3,
                 height: 3,
@@ -1090,7 +1139,7 @@ struct TrafficStatusMeshBackground: View {
             .opacity(intensity)
             .allowsHitTesting(false)
         } else {
-            TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
+            TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: scenePhase != .active)) { context in
                 let t = context.date.timeIntervalSinceReferenceDate * speed + phaseOffset
                 MeshGradient(
                     width: 3,
@@ -1128,6 +1177,8 @@ struct TrafficLineCell: View {
     @ObservedObject var favoritesService = FavoritesService.shared
     @ObservedObject var watchlistService = TrafficWatchlistService.shared
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hasWiggled = false
 
     var isFav: Bool {
         favoritesService.isFavoriteLine(lineId: line.lineId, type: line.type)
@@ -1186,11 +1237,17 @@ struct TrafficLineCell: View {
                         Image(systemName: line.status.badgeSymbol)
                             .font(.system(size: isIPad ? 11 : 9.5, weight: .bold))
                             .foregroundColor(line.status.badgeForegroundColor)
+                            .symbolEffect(.wiggle, value: hasWiggled)
                     }
                     .frame(width: badgeSize, height: badgeSize)
                     .shadow(color: line.status.badgeColor.opacity(0.35), radius: 3, x: 0, y: 1)
                     .padding(7)
                     .allowsHitTesting(false)
+                    .onAppear {
+                        if !reduceMotion && !hasWiggled && (line.status == .disrupted || line.status == .interrupted) {
+                            hasWiggled = true
+                        }
+                    }
                 }
             }
         }

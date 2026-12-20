@@ -7,6 +7,8 @@ use unicode_normalization::UnicodeNormalization;
 struct RawTopology {
     lines: Vec<RawLine>,
     stops: Vec<RawStop>,
+    #[serde(default)]
+    routes: Vec<RawRouteSpec>,
 }
 
 #[derive(Deserialize)]
@@ -14,6 +16,15 @@ struct RawLine {
     code: String,
     mode: String,
     color_hex: String,
+    #[serde(default)]
+    c_codes: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct RawRouteSpec {
+    code: String,
+    mode: String,
+    branches: Vec<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -44,6 +55,39 @@ pub struct LineSkeleton {
     pub line_code: String,
     pub mode: String,
     pub ordered_stops: Vec<OrderedStop>,
+    #[serde(skip)]
+    pub idx_by_num_id: HashMap<String, usize>,
+    #[serde(skip)]
+    pub idx_by_name: HashMap<String, usize>,
+}
+
+impl LineSkeleton {
+    pub fn stop_index(&self, raw_id: &str, stop_name: &str) -> Option<usize> {
+        if let Some(num_id) = extract_numeric_stop_id(raw_id) {
+            if let Some(&idx) = self.idx_by_num_id.get(num_id) {
+                return Some(idx);
+            }
+        }
+        let norm = normalize_stop_name(stop_name);
+        if !norm.is_empty() {
+            if let Some(&idx) = self.idx_by_name.get(&norm) {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    pub fn intermediate_stops(&self, from_idx: usize, to_idx: usize) -> Vec<&OrderedStop> {
+        let len = self.ordered_stops.len();
+        if from_idx >= len || to_idx >= len || from_idx == to_idx {
+            return Vec::new();
+        }
+        if from_idx < to_idx {
+            self.ordered_stops[(from_idx + 1)..to_idx].iter().collect()
+        } else {
+            self.ordered_stops[(to_idx + 1)..from_idx].iter().rev().collect()
+        }
+    }
 }
 
 pub struct IdfTopology {
@@ -51,6 +95,8 @@ pub struct IdfTopology {
     by_line_num_id: HashMap<(String, String), (f64, f64)>,
     /// num_id -> (lat, lon)
     by_num_id: HashMap<String, (f64, f64)>,
+    /// num_id -> stop_name
+    stop_name_by_num_id: HashMap<String, String>,
     /// (line_code_upper, normalized_name) -> (lat, lon)
     by_line_name: HashMap<(String, String), (f64, f64)>,
     /// normalized_name -> (lat, lon)
@@ -59,11 +105,15 @@ pub struct IdfTopology {
     line_colors: HashMap<(String, String), String>,
     /// line_code_upper -> color_hex
     line_colors_any_mode: HashMap<String, String>,
-    /// line_code_upper -> LineSkeleton
+    /// C-code (ex: "C01742") -> (line_code, transport_type)
+    line_by_c_code: HashMap<String, (String, String)>,
+    /// line_code_upper -> LineSkeleton (branche principale)
     skeletons: HashMap<String, LineSkeleton>,
-    /// (line_code_upper, num_id) -> index dans ordered_stops
+    /// line_code_upper -> toutes les branches directionnelles
+    branches_by_line: HashMap<String, Vec<LineSkeleton>>,
+    /// (line_code_upper, num_id) -> index dans ordered_stops (branche principale)
     stop_idx_by_line_num_id: HashMap<(String, String), usize>,
-    /// (line_code_upper, normalized_name) -> index dans ordered_stops
+    /// (line_code_upper, normalized_name) -> index dans ordered_stops (branche principale)
     stop_idx_by_line_name: HashMap<(String, String), usize>,
 }
 
@@ -171,11 +221,14 @@ impl IdfTopology {
         Self {
             by_line_num_id: HashMap::new(),
             by_num_id: HashMap::new(),
+            stop_name_by_num_id: HashMap::new(),
             by_line_name: HashMap::new(),
             by_name: HashMap::new(),
             line_colors: HashMap::new(),
             line_colors_any_mode: HashMap::new(),
+            line_by_c_code: HashMap::new(),
             skeletons: HashMap::new(),
+            branches_by_line: HashMap::new(),
             stop_idx_by_line_num_id: HashMap::new(),
             stop_idx_by_line_name: HashMap::new(),
         }
@@ -192,6 +245,7 @@ impl IdfTopology {
 
         let mut by_line_num_id = HashMap::with_capacity(raw.stops.len());
         let mut by_num_id = HashMap::with_capacity(raw.stops.len());
+        let mut stop_name_by_num_id = HashMap::with_capacity(raw.stops.len());
         let mut by_line_name = HashMap::with_capacity(raw.stops.len());
         let mut by_name = HashMap::with_capacity(raw.stops.len());
 
@@ -212,6 +266,9 @@ impl IdfTopology {
                     .entry((line_upper.clone(), stop.num_id.clone()))
                     .or_insert(coords);
                 by_num_id.entry(stop.num_id.clone()).or_insert(coords);
+                stop_name_by_num_id
+                    .entry(stop.num_id.clone())
+                    .or_insert_with(|| stop.name.clone());
             }
             let norm_name = normalize_stop_name(&stop.name);
             if !norm_name.is_empty() {
@@ -250,6 +307,8 @@ impl IdfTopology {
         let mut line_colors = HashMap::with_capacity(raw.lines.len());
         let mut line_colors_any_mode = HashMap::with_capacity(raw.lines.len());
         let mut line_modes: HashMap<String, String> = HashMap::with_capacity(raw.lines.len());
+        let mut line_by_c_code: HashMap<String, (String, String)> =
+            HashMap::with_capacity(raw.lines.len() * 2);
         for line in raw.lines {
             let code_upper = line.code.trim().to_uppercase();
             let mode_lower = line.mode.trim().to_lowercase();
@@ -257,50 +316,120 @@ impl IdfTopology {
             line_colors_any_mode
                 .entry(code_upper.clone())
                 .or_insert(line.color_hex);
+            for cc in line.c_codes {
+                let cc_up = cc.trim().to_uppercase();
+                if !cc_up.is_empty() {
+                    line_by_c_code.insert(cc_up, (line.code.trim().to_string(), mode_lower.clone()));
+                }
+            }
             line_modes.entry(code_upper).or_insert(mode_lower);
         }
 
+        let mut routes_by_line: HashMap<String, (String, Vec<Vec<String>>)> = HashMap::new();
+        for r in raw.routes {
+            let code_upper = r.code.trim().to_uppercase();
+            let mode_lower = r.mode.trim().to_lowercase();
+            routes_by_line.insert(code_upper, (mode_lower, r.branches));
+        }
+
         let mut skeletons = HashMap::with_capacity(by_line_stations.len());
+        let mut branches_by_line: HashMap<String, Vec<LineSkeleton>> =
+            HashMap::with_capacity(by_line_stations.len());
         let mut stop_idx_by_line_num_id = HashMap::with_capacity(by_line_num_id.len());
         let mut stop_idx_by_line_name = HashMap::with_capacity(by_line_name.len());
 
         for (line_code, (stop_mode, stations_map)) in by_line_stations {
-            let mode = line_modes
-                .get(&line_code)
-                .cloned()
-                .unwrap_or(stop_mode);
-            let mut items: Vec<(OrderedStop, Vec<String>)> = stations_map
-                .into_values()
-                .map(|agg| (agg.stop, agg.num_ids))
-                .collect();
-            // Tri déterministe avant chaînage pour reproductibilité
-            items.sort_by(|a, b| a.0.normalized_name.cmp(&b.0.normalized_name));
+            let mode = if !stop_mode.is_empty() {
+                stop_mode
+            } else {
+                line_modes.get(&line_code).cloned().unwrap_or_default()
+            };
 
-            let (ordered_stops, num_ids_per_stop) = order_stops_nearest_neighbor(items, &mode);
-            for (idx, stop) in ordered_stops.iter().enumerate() {
-                stop_idx_by_line_name.insert((line_code.clone(), stop.normalized_name.clone()), idx);
-                for nid in &num_ids_per_stop[idx] {
-                    stop_idx_by_line_num_id.insert((line_code.clone(), nid.clone()), idx);
+            let mut line_branches: Vec<LineSkeleton> = Vec::new();
+            if let Some((_, raw_branches)) = routes_by_line.get(&line_code) {
+                for branch_names in raw_branches {
+                    let mut ordered_stops: Vec<OrderedStop> = Vec::with_capacity(branch_names.len());
+                    let mut idx_by_num_id = HashMap::new();
+                    let mut idx_by_name = HashMap::new();
+                    for raw_name in branch_names {
+                        let norm = normalize_stop_name(raw_name);
+                        let Some(agg) = stations_map.get(&norm) else {
+                            continue;
+                        };
+                        if idx_by_name.contains_key(&norm) {
+                            continue;
+                        }
+                        let mut st = agg.stop.clone();
+                        st.travel_secs_from_prev = ordered_stops
+                            .last()
+                            .map(|prev| estimate_travel_secs(prev, &st, &mode))
+                            .unwrap_or(0);
+                        let idx = ordered_stops.len();
+                        idx_by_name.insert(norm, idx);
+                        for nid in &agg.num_ids {
+                            idx_by_num_id.insert(nid.clone(), idx);
+                        }
+                        ordered_stops.push(st);
+                    }
+                    if ordered_stops.len() >= 2 {
+                        line_branches.push(LineSkeleton {
+                            line_code: line_code.clone(),
+                            mode: mode.clone(),
+                            ordered_stops,
+                            idx_by_num_id,
+                            idx_by_name,
+                        });
+                    }
                 }
             }
-            skeletons.insert(
-                line_code.clone(),
-                LineSkeleton {
-                    line_code,
-                    mode,
+
+            if line_branches.is_empty() {
+                let mut items: Vec<(OrderedStop, Vec<String>)> = stations_map
+                    .into_values()
+                    .map(|agg| (agg.stop, agg.num_ids))
+                    .collect();
+                items.sort_by(|a, b| a.0.normalized_name.cmp(&b.0.normalized_name));
+                let (ordered_stops, num_ids_per_stop) = order_stops_nearest_neighbor(items, &mode);
+                let mut idx_by_num_id = HashMap::new();
+                let mut idx_by_name = HashMap::new();
+                for (idx, stop) in ordered_stops.iter().enumerate() {
+                    idx_by_name.insert(stop.normalized_name.clone(), idx);
+                    for nid in &num_ids_per_stop[idx] {
+                        idx_by_num_id.insert(nid.clone(), idx);
+                    }
+                }
+                line_branches.push(LineSkeleton {
+                    line_code: line_code.clone(),
+                    mode: mode.clone(),
                     ordered_stops,
-                },
-            );
+                    idx_by_num_id,
+                    idx_by_name,
+                });
+            }
+
+            if let Some(primary) = line_branches.first() {
+                for (k, &v) in &primary.idx_by_name {
+                    stop_idx_by_line_name.insert((line_code.clone(), k.clone()), v);
+                }
+                for (k, &v) in &primary.idx_by_num_id {
+                    stop_idx_by_line_num_id.insert((line_code.clone(), k.clone()), v);
+                }
+                skeletons.insert(line_code.clone(), primary.clone());
+            }
+            branches_by_line.insert(line_code, line_branches);
         }
 
         Some(IdfTopology {
             by_line_num_id,
             by_num_id,
+            stop_name_by_num_id,
             by_line_name,
             by_name,
             line_colors,
             line_colors_any_mode,
+            line_by_c_code,
             skeletons,
+            branches_by_line,
             stop_idx_by_line_num_id,
             stop_idx_by_line_name,
         })
@@ -342,6 +471,81 @@ impl IdfTopology {
 
     pub fn line_skeleton(&self, line_code: &str) -> Option<&LineSkeleton> {
         self.skeletons.get(&line_code.trim().to_uppercase())
+    }
+
+    pub fn lookup_line_by_ref(&self, raw_line_ref: &str) -> Option<(&str, &str)> {
+        let up = raw_line_ref.trim().to_uppercase();
+        for part in up.split([':', '.']) {
+            if part.starts_with('C')
+                && part.len() == 6
+                && part[1..].chars().all(|c| c.is_ascii_digit())
+            {
+                if let Some((code, mode)) = self.line_by_c_code.get(part) {
+                    return Some((code.as_str(), mode.as_str()));
+                }
+            }
+        }
+        None
+    }
+
+    pub fn stop_name_by_id(&self, raw_id: &str) -> Option<&str> {
+        let num_id = extract_numeric_stop_id(raw_id)?;
+        self.stop_name_by_num_id.get(num_id).map(|s| s.as_str())
+    }
+
+    /// Sélectionne la branche directionnelle correspondant le mieux aux arrêts observés
+    /// (ordre croissant d'index sur la branche + correspondance éventuelle du terminus).
+    pub fn best_matching_branch(
+        &self,
+        line_code: &str,
+        stops: &[(String, String)],
+        terminus_hint: Option<&str>,
+    ) -> Option<&LineSkeleton> {
+        let branches = self.branches_by_line.get(&line_code.trim().to_uppercase())?;
+        if branches.is_empty() {
+            return None;
+        }
+        if branches.len() == 1 {
+            return Some(&branches[0]);
+        }
+
+        let term_norm = terminus_hint.map(normalize_stop_name).unwrap_or_default();
+        let mut best_branch = &branches[0];
+        let mut best_score: i32 = i32::MIN;
+
+        for br in branches {
+            let mut prev_idx: Option<usize> = None;
+            let mut matched = 0i32;
+            let mut inversions = 0i32;
+            for (sid, sname) in stops {
+                if let Some(idx) = br.stop_index(sid, sname) {
+                    matched += 1;
+                    if let Some(p) = prev_idx {
+                        if idx < p {
+                            inversions += 1;
+                        }
+                    }
+                    prev_idx = Some(idx);
+                }
+            }
+            let mut score = matched * 10 - inversions * 50;
+            if !term_norm.is_empty() {
+                if let Some(last) = br.ordered_stops.last() {
+                    if last.normalized_name == term_norm {
+                        score += 25;
+                    } else if let Some(t_idx) = br.idx_by_name.get(&term_norm) {
+                        if prev_idx.map(|p| *t_idx >= p).unwrap_or(true) {
+                            score += 12;
+                        }
+                    }
+                }
+            }
+            if score > best_score {
+                best_score = score;
+                best_branch = br;
+            }
+        }
+        Some(best_branch)
     }
 
     pub fn stop_index_on_line(&self, line_code: &str, raw_id: &str, stop_name: &str) -> Option<usize> {
@@ -631,5 +835,55 @@ mod tests {
             assert!(mref.starts_with("STIF:StopPoint:Q:"));
             assert!(mref.ends_with(':'));
         }
+    }
+
+    #[test]
+    fn test_directional_branches_m13_m7_m10_m6_and_c_codes() {
+        let topo = idf_topology();
+        // Résolution C-code SIRI
+        assert_eq!(topo.lookup_line_by_ref("STIF:Line::C01742:"), Some(("A", "rer")));
+        assert_eq!(topo.lookup_line_by_ref("STIF:Line::C01371:"), Some(("1", "metro")));
+
+        // M13 branche Asnières-Gennevilliers -> Châtillon
+        let m13_stops = vec![
+            ("".to_string(), "Mairie de Clichy".to_string()),
+            ("".to_string(), "Porte de Clichy".to_string()),
+            ("".to_string(), "Place de Clichy".to_string()),
+            ("".to_string(), "Saint-Lazare".to_string()),
+        ];
+        let m13_br = topo
+            .best_matching_branch("13", &m13_stops, Some("Châtillon - Montrouge"))
+            .expect("M13 Asnières branch");
+        let i0 = m13_br.stop_index("", "Mairie de Clichy").unwrap();
+        let i1 = m13_br.stop_index("", "Place de Clichy").unwrap();
+        let i2 = m13_br.stop_index("", "Saint-Lazare").unwrap();
+        assert!(i0 < i1 && i1 < i2);
+
+        // M7 branche Villejuif
+        let m7_stops = vec![
+            ("".to_string(), "Maison Blanche".to_string()),
+            ("".to_string(), "Le Kremlin-Bicêtre".to_string()),
+            ("".to_string(), "Villejuif - Louis Aragon".to_string()),
+        ];
+        let m7_br = topo
+            .best_matching_branch("7", &m7_stops, Some("Villejuif - Louis Aragon"))
+            .expect("M7 Villejuif branch");
+        let j0 = m7_br.stop_index("", "Maison Blanche").unwrap();
+        let j1 = m7_br.stop_index("", "Le Kremlin-Bicêtre").unwrap();
+        assert_eq!(j1, j0 + 1); // Aucun arrêt d'Ivry intercalé !
+
+        // M6 Etoile -> Kléber -> Boissière -> Trocadéro -> Passy
+        let m6_stops = vec![
+            ("".to_string(), "Charles de Gaulle - Étoile".to_string()),
+            ("".to_string(), "Kléber".to_string()),
+            ("".to_string(), "Trocadéro".to_string()),
+            ("".to_string(), "Passy".to_string()),
+        ];
+        let m6_br = topo.best_matching_branch("6", &m6_stops, Some("Nation")).unwrap();
+        let k0 = m6_br.stop_index("", "Charles de Gaulle - Étoile").unwrap();
+        let k1 = m6_br.stop_index("", "Kléber").unwrap();
+        let k2 = m6_br.stop_index("", "Trocadéro").unwrap();
+        let k3 = m6_br.stop_index("", "Passy").unwrap();
+        assert!(k0 < k1 && k1 < k2 && k2 < k3);
     }
 }

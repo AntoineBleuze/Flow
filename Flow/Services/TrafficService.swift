@@ -11,6 +11,7 @@ class TrafficService: ObservableObject {
     private var cancellables = Set<AnyCancellable>()
     private var fetchCancellable: AnyCancellable?
     private var trafficProcessingTask: Task<Void, Never>?
+    private var regionalTrafficTask: Task<Void, Never>?
 
     init() {
         // Initialiser avec les lignes par défaut (statut normal)
@@ -39,6 +40,11 @@ class TrafficService: ObservableObject {
 
     func reloadForCity(_ city: FlowCityId) {
         trafficProcessingTask?.cancel()
+        trafficProcessingTask = nil
+        regionalTrafficTask?.cancel()
+        regionalTrafficTask = nil
+        fetchCancellable?.cancel()
+        fetchCancellable = nil
         self.lines = getAllLines()
         self.lastUpdateTime = nil
         self.isRefreshing = false
@@ -58,9 +64,10 @@ class TrafficService: ObservableObject {
         let activeCity = CityManager.shared.activeCity
         if activeCity != .paris {
             isRefreshing = true
-            Task { @MainActor [weak self] in
+            regionalTrafficTask?.cancel()
+            regionalTrafficTask = Task { @MainActor [weak self] in
                 let regionalLines = await RegionalTransitService.shared.fetchTrafficLines(for: activeCity)
-                guard let self, CityManager.shared.activeCity == activeCity else { return }
+                guard let self, !Task.isCancelled, CityManager.shared.activeCity == activeCity else { return }
                 if !regionalLines.isEmpty {
                     self.lines = regionalLines
                 }
@@ -313,7 +320,8 @@ class TrafficService: ObservableObject {
                         type: .bus,
                         lineId: finalLineCode,
                         navitiaId: object.ptObject?.line?.id,
-                        status: .normal
+                        status: .normal,
+                        cityId: .paris
                     )
                     newLine.colorHex = object.ptObject?.line?.color
                     newLine.textColorHex = object.ptObject?.line?.textColor

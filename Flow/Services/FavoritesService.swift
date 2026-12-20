@@ -131,28 +131,37 @@ class FavoritesService: ObservableObject {
         stationId: String? = nil,
         stationName: String? = nil,
         color: String? = nil,
-        textColor: String? = nil
+        textColor: String? = nil,
+        cityId: FlowCityId? = nil
     ) {
+        let targetCity = cityId ?? CityManager.shared.activeCity
+        let cityPrefix = "\(targetCity.rawValue):"
         let key: String
         if let stationId = stationId, let stationName = stationName {
             let col = color ?? ""
             let textCol = textColor ?? ""
-            key = "\(lineId)|\(type.rawValue)|\(stationId)|\(stationName)|\(col)|\(textCol)"
+            key = "\(cityPrefix)\(lineId)|\(type.rawValue)|\(stationId)|\(stationName)|\(col)|\(textCol)"
         } else {
-            key = "\(lineId)|\(type.rawValue)"
+            key = "\(cityPrefix)\(lineId)|\(type.rawValue)"
         }
         
         if let stationId = stationId {
-            let prefix = "\(lineId)|\(type.rawValue)|\(stationId)|"
-            if let existingKey = favoriteLinesList.first(where: { $0.hasPrefix(prefix) }) {
+            let prefix = "\(cityPrefix)\(lineId)|\(type.rawValue)|\(stationId)|"
+            let legacyPrefix = "\(lineId)|\(type.rawValue)|\(stationId)|"
+            if let existingKey = favoriteLinesList.first(where: {
+                $0.hasPrefix(prefix) || (targetCity == .paris && $0.hasPrefix(legacyPrefix))
+            }) {
                 favoriteLinesList.remove(existingKey)
             } else {
                 favoriteLinesList.insert(key)
             }
         } else {
-            let exactKey = "\(lineId)|\(type.rawValue)"
+            let exactKey = "\(cityPrefix)\(lineId)|\(type.rawValue)"
+            let legacyKey = "\(lineId)|\(type.rawValue)"
             if favoriteLinesList.contains(exactKey) {
                 favoriteLinesList.remove(exactKey)
+            } else if targetCity == .paris && favoriteLinesList.contains(legacyKey) {
+                favoriteLinesList.remove(legacyKey)
             } else {
                 favoriteLinesList.insert(exactKey)
             }
@@ -160,13 +169,34 @@ class FavoritesService: ObservableObject {
         saveFavoriteLines()
     }
 
-    func isFavoriteLine(lineId: String, type: TransportType, stationId: String? = nil) -> Bool {
+    func isFavoriteLine(
+        lineId: String,
+        type: TransportType,
+        stationId: String? = nil,
+        cityId: FlowCityId? = nil
+    ) -> Bool {
+        let targetCity = cityId ?? CityManager.shared.activeCity
+        let cityPrefix = "\(targetCity.rawValue):"
         if let stationId = stationId {
-            let prefix = "\(lineId)|\(type.rawValue)|\(stationId)|"
-            return favoriteLinesList.contains(where: { $0.hasPrefix(prefix) })
+            let prefix = "\(cityPrefix)\(lineId)|\(type.rawValue)|\(stationId)|"
+            if favoriteLinesList.contains(where: { $0.hasPrefix(prefix) }) {
+                return true
+            }
+            if targetCity == .paris {
+                let legacyPrefix = "\(lineId)|\(type.rawValue)|\(stationId)|"
+                return favoriteLinesList.contains(where: { $0.hasPrefix(legacyPrefix) })
+            }
+            return false
         } else {
-            let key = "\(lineId)|\(type.rawValue)"
-            return favoriteLinesList.contains(key)
+            let key = "\(cityPrefix)\(lineId)|\(type.rawValue)"
+            if favoriteLinesList.contains(key) {
+                return true
+            }
+            if targetCity == .paris {
+                let legacyKey = "\(lineId)|\(type.rawValue)"
+                return favoriteLinesList.contains(legacyKey)
+            }
+            return false
         }
     }
 
@@ -195,6 +225,7 @@ class FavoritesService: ObservableObject {
 struct FavoriteLineEntry: Identifiable, Hashable {
     var id: String { key }
     let key: String
+    let cityId: FlowCityId
     let lineId: String
     let type: TransportType
     let stationId: String?
@@ -203,9 +234,21 @@ struct FavoriteLineEntry: Identifiable, Hashable {
     let textColor: String?
 
     init?(key: String) {
-        let components = key.components(separatedBy: "|")
+        var remaining = key
+        var parsedCity: FlowCityId = .paris
+        if let colonIdx = key.firstIndex(of: ":"),
+           let pipeIdx = key.firstIndex(of: "|"),
+           colonIdx < pipeIdx {
+            let candidate = String(key[..<colonIdx])
+            if let matchedCity = FlowCityId(rawValue: candidate) {
+                parsedCity = matchedCity
+                remaining = String(key[key.index(after: colonIdx)...])
+            }
+        }
+        let components = remaining.components(separatedBy: "|")
         guard components.count >= 2 else { return nil }
         self.key = key
+        self.cityId = parsedCity
         self.lineId = components[0]
         guard let type = TransportType(rawValue: components[1]) else { return nil }
         self.type = type

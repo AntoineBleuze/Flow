@@ -8,6 +8,7 @@ ENV TZ=Europe/Paris
 WORKDIR /app
 COPY flow-server /app/flow-server
 COPY etat-des-ascenseurs.csv ./etat-des-ascenseurs.csv
+COPY data/ ./data/
 
 RUN mkdir -p /app/cache \
     && chmod +x /app/flow-server \

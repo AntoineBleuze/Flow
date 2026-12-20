@@ -152,3 +152,36 @@ float msl_random(float x) {
         alpha
     );
 }
+
+// 3. DATA REFRESH SWEEP: Subtle diagonal Liquid Glass specular highlight sweep
+[[ stitchable ]] half4 liquidSpecularSweep(float2 position, half4 sourceColor, float2 size, float progress, float intensity) {
+    if (progress <= 0.0 || progress >= 1.0 || intensity <= 0.0) {
+        return sourceColor;
+    }
+    float2 uv = position / max(size, float2(1.0));
+    // Diagonal sweep axis from top-leading to bottom-trailing
+    float diag = uv.x * 0.85 + uv.y * 0.15;
+    float center = mix(-0.25, 1.25, progress);
+    float dist = abs(diag - center);
+    float band = exp(-dist * dist * 42.0);
+    // Smooth fade-in/fade-out at sweep edges
+    float envelope = sin(clamp(progress, 0.0, 1.0) * 3.14159265);
+    half highlight = half(band * envelope * intensity);
+    // Preserve alpha of source pixels
+    half3 lit = sourceColor.rgb + half3(highlight) * sourceColor.a;
+    return half4(clamp(lit, half3(0.0h), half3(1.0h)), sourceColor.a);
+}
+
+// 4. BORDER SPECULAR SHIMMER: Soft luminous refraction traveling along a glass border
+[[ stitchable ]] half4 liquidBorderShimmer(float2 position, half4 sourceColor, float2 size, float time, float intensity) {
+    if (sourceColor.a <= 0.001h || intensity <= 0.0) {
+        return sourceColor;
+    }
+    float2 uv = (position / max(size, float2(1.0))) * 2.0 - 1.0;
+    float angle = atan2(uv.y, uv.x);
+    float sweep = sin(angle - time * 2.6) * 0.5 + 0.5;
+    float highlight = pow(sweep, 3.0) * intensity;
+    half alpha = clamp(sourceColor.a * half(0.35 + highlight), 0.0h, 1.0h);
+    half3 rgb = clamp(sourceColor.rgb + half3(highlight * 0.5), half3(0.0h), half3(1.0h));
+    return half4(rgb, alpha);
+}

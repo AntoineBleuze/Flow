@@ -147,21 +147,7 @@ struct MapModeBadge: View {
 }
 
 private func contrastTextColor(for backgroundColor: Color, darkColor: Color = .black) -> Color {
-    var r: CGFloat = 0
-    var g: CGFloat = 0
-    var b: CGFloat = 0
-    var a: CGFloat = 0
-
-    #if canImport(UIKit)
-    UIColor(backgroundColor).getRed(&r, green: &g, blue: &b, alpha: &a)
-    #elseif canImport(AppKit)
-    if let srgb = NSColor(backgroundColor).usingColorSpace(.sRGB) {
-        srgb.getRed(&r, green: &g, blue: &b, alpha: &a)
-    }
-    #endif
-
-    let luminance = (r * 299 + g * 587 + b * 114) / 1000
-    return luminance > 0.7 ? darkColor : .white
+    FlowTheme.contrastTextColor(forColor: backgroundColor) == .black ? darkColor : .white
 }
 
 /// Tuile de ligne officielle affichée dans le bandeau multi-logos lors de la sélection d'une station.

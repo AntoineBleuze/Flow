@@ -32,19 +32,26 @@ final class TrafficWatchlistService: ObservableObject {
     // MARK: - Key Helpers
 
     func key(for line: TransportLine) -> String {
-        key(type: line.type, lineId: line.lineId)
+        key(type: line.type, lineId: line.lineId, cityId: line.cityId)
     }
 
-    func key(type: TransportType, lineId: String) -> String {
-        "\(type.rawValue)|\(lineId)"
+    func key(type: TransportType, lineId: String, cityId: FlowCityId? = nil) -> String {
+        let resolvedCity = cityId ?? CityManager.shared.activeCity
+        return "\(resolvedCity.rawValue):\(type.rawValue)|\(lineId)"
     }
 
     func isWatched(_ line: TransportLine) -> Bool {
-        watchedLineKeys.contains(key(for: line))
+        let scoped = key(for: line)
+        if watchedLineKeys.contains(scoped) { return true }
+        // Rétrocompatibilité des anciennes clés sans préfixe ville (considérées comme Paris)
+        return line.cityId == .paris && watchedLineKeys.contains("\(line.type.rawValue)|\(line.lineId)")
     }
 
-    func isWatched(type: TransportType, lineId: String) -> Bool {
-        watchedLineKeys.contains(key(type: type, lineId: lineId))
+    func isWatched(type: TransportType, lineId: String, cityId: FlowCityId? = nil) -> Bool {
+        let resolvedCity = cityId ?? CityManager.shared.activeCity
+        let scoped = key(type: type, lineId: lineId, cityId: resolvedCity)
+        if watchedLineKeys.contains(scoped) { return true }
+        return resolvedCity == .paris && watchedLineKeys.contains("\(type.rawValue)|\(lineId)")
     }
 
     // MARK: - Watchlist Management
@@ -86,7 +93,7 @@ final class TrafficWatchlistService: ObservableObject {
 
         for line in updatedLines {
             let lineKey = key(for: line)
-            guard watchedLineKeys.contains(lineKey) else { continue }
+            guard isWatched(line) else { continue }
 
             let activeDisruptions = line.trafficInfos.filter {
                 $0.period == .active && $0.severity < .information
@@ -194,7 +201,9 @@ final class TrafficWatchlistService: ObservableObject {
         if let existing = line.trafficInfos.first(where: { $0.period == .active }) ?? line.trafficInfos.first {
             testInfo = existing
         } else {
-            let lineData = LocalDataService.shared.getLineData(type: line.type, lineId: line.lineId)
+            let lineData = line.cityId == .paris
+                ? LocalDataService.shared.getLineData(type: line.type, lineId: line.lineId)
+                : nil
             let stations = lineData?.allStations ?? []
             let sampleStops: [String]?
             let sampleSection: String?
@@ -232,7 +241,9 @@ final class TrafficWatchlistService: ObservableObject {
     // MARK: - Payload Builder
 
     private func buildPayload(for line: TransportLine, info: TrafficInfo) -> TrafficNotificationPayload {
-        let lineData = LocalDataService.shared.getLineData(type: line.type, lineId: line.lineId)
+        let lineData = line.cityId == .paris
+            ? LocalDataService.shared.getLineData(type: line.type, lineId: line.lineId)
+            : nil
         let affectedNames = resolveAffectedStationNames(lineData: lineData, info: info)
 
         var nodes: [TrafficNotificationPayload.StationNode] = []
@@ -378,7 +389,7 @@ final class TrafficWatchlistService: ObservableObject {
         if let hex = line.colorHex, !hex.isEmpty {
             return hex
         }
-        return resolveLineColor(line.lineId, type: line.type).toHex() ?? "007AFF"
+        return resolveLineColor(line.lineId, type: line.type, cityId: line.cityId).toHex() ?? "007AFF"
     }
 
     private func resolveTextColorHex(for line: TransportLine, backgroundHex: String) -> String {

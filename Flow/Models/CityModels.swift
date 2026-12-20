@@ -172,6 +172,25 @@ nonisolated enum FlowCityId: String, CaseIterable, Identifiable, Codable, Sendab
     }
 }
 
+/// Identifiant canonique d'une ligne strictement cloisonné par ville et par mode.
+nonisolated struct ScopedLineID: Hashable, Codable, Sendable, CustomStringConvertible {
+    let cityId: FlowCityId
+    let type: TransportType
+    let rawLineId: String
+
+    nonisolated var description: String {
+        "\(cityId.rawValue):\(type.rawValue):\(rawLineId.trimmingCharacters(in: .whitespacesAndNewlines).uppercased())"
+    }
+
+    nonisolated static func make(cityId: FlowCityId, type: TransportType, lineId: String) -> String {
+        ScopedLineID(cityId: cityId, type: type, rawLineId: lineId).description
+    }
+
+    nonisolated static func make(cityId: FlowCityId, key: String) -> String {
+        "\(cityId.rawValue):\(key.trimmingCharacters(in: .whitespacesAndNewlines).uppercased())"
+    }
+}
+
 nonisolated struct CityNetworkPayload: Codable, Sendable {
     let cityId: String
     let name: String

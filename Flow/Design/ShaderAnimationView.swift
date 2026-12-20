@@ -7,6 +7,8 @@ struct ShaderAnimationView: View {
     let showAmbientGradient: Bool
     
     @Environment(\.colorScheme) var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
     @State private var waveProgress: CGFloat
     @State private var relativeTimeOffset = Date().timeIntervalSinceReferenceDate - Double.random(in: 0...1000)
     
@@ -23,7 +25,7 @@ struct ShaderAnimationView: View {
     
     var body: some View {
         Group {
-            if isPreview || isLowPowerMode {
+            if isPreview || isLowPowerMode || reduceMotion {
                 staticBody
             } else {
                 animatedBody
@@ -69,7 +71,7 @@ struct ShaderAnimationView: View {
     }
     
     private var animatedBody: some View {
-        TimelineView(.periodic(from: .now, by: 1.0 / 30.0)) { timeline in
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: scenePhase != .active)) { timeline in
             let date = timeline.date
             let elapsed = date.timeIntervalSinceReferenceDate - relativeTimeOffset
             let timeVal = Float(elapsed)

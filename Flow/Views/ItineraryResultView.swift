@@ -72,6 +72,7 @@ struct ItineraryResultView: View {
 
     // Filter selection
     @State private var selectedFilter: ItineraryFilter = .fastest
+    @State private var swapTrigger: Int = 0
 
 
 
@@ -118,6 +119,7 @@ struct ItineraryResultView: View {
             customHeaderRow
             headerSection
             resultsSection
+                .animation(FlowMotion.fluid, value: viewModel.isLoading)
         }
     }
 
@@ -293,6 +295,8 @@ struct ItineraryResultView: View {
             LiquidGlassCircleButton(icon: "arrow.up.arrow.down", size: 36, iconSize: 14, iconWeight: .semibold, foregroundColor: .blue) {
                 swapStations()
             }
+            .symbolEffect(.bounce, value: swapTrigger)
+            .flowHaptic(.impactLight, trigger: swapTrigger)
         }
     }
 
@@ -303,6 +307,7 @@ struct ItineraryResultView: View {
             }
         }
         .pickerStyle(.segmented)
+        .flowHaptic(.selection, trigger: selectedFilter)
     }
 
     private func filterTitle(_ filter: ItineraryFilter) -> String {
@@ -315,12 +320,14 @@ struct ItineraryResultView: View {
 
     private var quickOptionsBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                departureArrivalCapsule
-                dateCapsule
-                timeCapsule
-                gpeCapsule
-                optionsCapsule
+            GlassEffectContainer(spacing: 8) {
+                HStack(spacing: 6) {
+                    departureArrivalCapsule
+                    dateCapsule
+                    timeCapsule
+                    gpeCapsule
+                    optionsCapsule
+                }
             }
             .padding(.vertical, 2)
         }
@@ -328,7 +335,7 @@ struct ItineraryResultView: View {
 
     private var departureArrivalCapsule: some View {
         Button(action: {
-            withAnimation(.spring(response: 0.25, dampingFraction: 0.8)) {
+            withAnimation(FlowMotion.snappy) {
                 isArrivalTime.toggle()
             }
         }) {
@@ -336,6 +343,7 @@ struct ItineraryResultView: View {
                 Image(systemName: isArrivalTime ? "flag.checkered" : "arrow.up.right")
                     .font(.system(size: 11, weight: .bold))
                     .foregroundColor(.blue)
+                    .contentTransition(.symbolEffect(.replace))
                 Text(isArrivalTime ? "Arrivée" : "Départ")
                     .font(.system(.caption, design: .rounded))
                     .fontWeight(.bold)
@@ -346,6 +354,7 @@ struct ItineraryResultView: View {
         }
         .buttonStyle(.plain)
         .glassEffect(.regular.interactive(), in: Capsule())
+        .flowHaptic(.selection, trigger: isArrivalTime)
     }
 
     private var dateCapsule: some View {
@@ -525,9 +534,8 @@ struct ItineraryResultView: View {
     @ViewBuilder
     private var resultsSection: some View {
         if viewModel.isLoading {
-            Spacer()
-            ProgressView("Recherche d'itinéraires...")
-            Spacer()
+            NarrativeRouteLoadingView()
+                .transition(.opacity)
         } else if let error = viewModel.errorMessage {
             Spacer()
             Text("Erreur : \(error)")
@@ -673,9 +681,12 @@ struct ItineraryResultView: View {
     }
 
     private func swapStations() {
-        let temp = startStation
-        startStation = endStation
-        endStation = temp
+        swapTrigger &+= 1
+        withAnimation(FlowMotion.snappy) {
+            let temp = startStation
+            startStation = endStation
+            endStation = temp
+        }
     }
 
     private func setCurrentLocationAsStart() {
@@ -1384,89 +1395,7 @@ struct SectionDetailView: View {
 }
 
 // MARK: - COMPONENTS POUR L'ANIMATION DE VAGUE TYPOGRAPHIQUE
-
-private struct SFProVariableWeightModifier: ViewModifier {
-    let weight: CGFloat
-    let size: CGFloat
-
-    func body(content: Content) -> some View {
-        content
-            .font(Font(createVariableFont()))
-    }
-
-    #if canImport(UIKit)
-    private func createVariableFont() -> UIFont {
-        let baseFont = UIFont.systemFont(ofSize: size)
-        let attributes: [UIFontDescriptor.AttributeName: Any] = [
-            .traits: [
-                kCTFontWeightTrait: weight
-            ]
-        ]
-        let descriptor = baseFont.fontDescriptor.addingAttributes(attributes)
-        return UIFont(descriptor: descriptor, size: size)
-    }
-    #else
-    private func createVariableFont() -> CTFont {
-        let baseFont = CTFontCreateUIFontForLanguage(.system, size, nil) ?? CTFontCreateWithName("HelveticaNeue" as CFString, size, nil)
-        let traits: [CFString: Any] = [kCTFontWeightTrait: weight]
-        let attributes: [CFString: Any] = [kCTFontTraitsAttribute: traits]
-        let descriptor = CTFontDescriptorCreateWithAttributes(attributes as CFDictionary)
-        return CTFontCreateCopyWithAttributes(baseFont, size, nil, descriptor)
-    }
-    #endif
-}
-
-extension View {
-    nonisolated fileprivate func sfProVariableWeight(weight: CGFloat, size: CGFloat) -> some View {
-        self.modifier(SFProVariableWeightModifier(weight: weight, size: size))
-    }
-}
-
-private struct VariableWaveProperties {
-    var weight: CGFloat = 0.40 // Base en Bold
-}
-
-private struct AnimatedStationWordView: View {
-    let text: String
-    let sequenceIndex: Int
-    let size: CGFloat
-    
-    @Environment(\.colorScheme) var colorScheme
-    @State private var startAnimation = false
-    
-    var body: some View {
-        let staggerDelay = 0.12 
-        let delay = Double(sequenceIndex) * staggerDelay
-        let animationDuration = 1.0
-        let totalLoopDuration = 1.6 
-        let restDuration = totalLoopDuration - animationDuration - delay
-        
-        Text(text)
-            .fixedSize(horizontal: true, vertical: true)
-            .foregroundColor(colorScheme == .dark ? .white : .primary)
-            .keyframeAnimator(
-                initialValue: VariableWaveProperties(),
-                trigger: startAnimation
-            ) { content, value in
-                content
-                    .sfProVariableWeight(weight: value.weight, size: size)
-            } keyframes: { _ in
-                KeyframeTrack(\.weight) {
-                    CubicKeyframe(0.40, duration: delay)
-                    
-                    CubicKeyframe(0.62, duration: 0.20)
-                    CubicKeyframe(0.40, duration: 0.20)
-                    CubicKeyframe(-0.60, duration: 0.30)
-                    CubicKeyframe(0.40, duration: 0.30)
-                    
-                    CubicKeyframe(0.40, duration: max(0, restDuration))
-                }
-            }
-            .onAppear {
-                startAnimation = true
-            }
-    }
-}
+// (AnimatedStationWordView & sfProVariableWeight centralisés dans FlowMotion.swift)
 
 struct JourneyPreviewView: View {
     @Environment(\.dismiss) var dismiss
@@ -1565,10 +1494,10 @@ struct JourneyPreviewView: View {
                                     Text("DURÉE TOTALE")
                                         .font(.system(.caption, design: .rounded))
                                         .fontWeight(.bold)
-                                        .foregroundColor(.secondary)
+                                        .foregroundColor(FlowTheme.secondaryText(for: colorScheme))
                                     Text(formatDuration(journey.duration ?? 0))
                                         .font(.system(size: 24, weight: .black, design: .rounded))
-                                        .foregroundColor(.green)
+                                        .foregroundColor(FlowTheme.liveGreen(for: colorScheme))
                                 }
                                 
                                 Spacer()
@@ -1577,10 +1506,10 @@ struct JourneyPreviewView: View {
                                     Text("MARCHE")
                                         .font(.system(.caption, design: .rounded))
                                         .fontWeight(.bold)
-                                        .foregroundColor(.secondary)
+                                        .foregroundColor(FlowTheme.secondaryText(for: colorScheme))
                                     Text("\(walkingTime / 60) min")
                                         .font(.system(size: 24, weight: .black, design: .rounded))
-                                        .foregroundColor(.yellow)
+                                        .foregroundColor(FlowTheme.warningMetricColor(for: colorScheme))
                                 }
                                 
                                 Spacer()
@@ -1589,10 +1518,10 @@ struct JourneyPreviewView: View {
                                     Text("CORRESPONDANCES")
                                         .font(.system(.caption, design: .rounded))
                                         .fontWeight(.bold)
-                                        .foregroundColor(.secondary)
+                                        .foregroundColor(FlowTheme.secondaryText(for: colorScheme))
                                     Text("\(journey.nb_transfers ?? 0)")
                                         .font(.system(size: 24, weight: .black, design: .rounded))
-                                        .foregroundColor(.red)
+                                        .foregroundColor(FlowTheme.readableColor(.red, for: colorScheme))
                                 }
 
                                 if let affluence = journey.overallAffluence {
@@ -1737,7 +1666,7 @@ struct JourneyPreviewView: View {
         case .high:
             return colorScheme == .dark ? Color(hex: "FF9F0A") : Color(hex: "D96B00")
         case .veryHigh:
-            return colorScheme == .dark ? Color(hex: "FF453A") : Color(hex: "D70015")
+            return colorScheme == .dark ? Color(hex: "FF6961") : Color(hex: "D70015")
         }
     }
 }

@@ -321,6 +321,12 @@ struct MiniLinePlanView: View {
     private func loadData() {
         isLoading = true
         
+        guard line.cityId == .paris else {
+            self.lineData = nil
+            self.isLoading = false
+            return
+        }
+        
         if let data = LocalDataService.shared.getLineData(type: line.type, lineId: line.lineId) {
             self.lineData = data
             
@@ -431,6 +437,7 @@ struct BranchedHorizontalTimelineView: View {
     let severityColor: Color
     let severityIcon: String
     let normalOpacity: Double
+    @Environment(\.colorScheme) private var colorScheme
     
     private let rowHeight: CGFloat = 140
     private let rowSpacing: CGFloat = 14
@@ -481,12 +488,13 @@ struct BranchedHorizontalTimelineView: View {
                         
                         HStack(alignment: .bottom, spacing: 0) {
                             // Branch direction badge
+                            let readableLine = FlowTheme.readableColor(lineColor, for: colorScheme)
                             Text(branch.name)
                                 .font(.system(size: 10, weight: .bold, design: .rounded))
-                                .foregroundColor(lineColor)
+                                .foregroundColor(readableLine)
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 3)
-                                .background(lineColor.opacity(0.14), in: Capsule())
+                                .background(readableLine.opacity(0.16), in: Capsule())
                                 .padding(.trailing, 8)
                                 .offset(y: -3)
                             
@@ -660,12 +668,13 @@ struct BranchedHorizontalTimelineView: View {
                             }
                             
                             // Branch direction badge at terminus
+                            let readableLine = FlowTheme.readableColor(lineColor, for: colorScheme)
                             Text(branch.name)
                                 .font(.system(size: 10, weight: .bold, design: .rounded))
-                                .foregroundColor(lineColor)
+                                .foregroundColor(readableLine)
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 3)
-                                .background(lineColor.opacity(0.14), in: Capsule())
+                                .background(readableLine.opacity(0.16), in: Capsule())
                                 .padding(.leading, 8)
                                 .offset(y: -3)
                         }

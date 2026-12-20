@@ -58,15 +58,9 @@ struct NearbyStationsView: View {
         } else if viewModel.nearbyStations.isEmpty {
             ScrollView {
                 if viewModel.isLoading {
-                    VStack(spacing: 14) {
-                        ProgressView()
-                            .tint(.primary)
-                        Text("Recherche des stations...")
-                            .font(.subheadline)
-                            .foregroundColor(.secondary)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.top, 56)
+                    NearbyStationsListSkeletonView()
+                        .frame(maxWidth: horizontalSizeClass == .regular ? 700 : .infinity)
+                        .frame(maxWidth: .infinity)
                 } else {
                     LiquidGlassEmptyState(
                         icon: "tram.fill",
@@ -215,6 +209,8 @@ struct NearbyStationRow: View {
                         Text(distance)
                             .font(.system(.caption, design: .rounded))
                             .fontWeight(.bold)
+                            .monospacedDigit()
+                            .contentTransition(.numericText(countsDown: true))
                     }
                     .foregroundColor(.secondary)
                     .padding(.horizontal, 10)
@@ -230,14 +226,8 @@ struct NearbyStationRow: View {
 
             // Departures Preview
             if isLoading {
-                HStack(spacing: 6) {
-                    ProgressView()
-                        .scaleEffect(0.75)
-                    Text("Recherche des horaires...")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                }
-                .padding(.top, 2)
+                InlineDeparturesSkeletonView()
+                    .padding(.top, 2)
             } else if groupedDepartures.isEmpty {
                 Text("Aucun départ immédiat")
                     .font(.caption)
@@ -272,9 +262,11 @@ struct NearbyStationRow: View {
                                                 Spacer()
 
                                                 HStack(spacing: 4) {
-                                                    Circle()
-                                                        .fill(LiquidGlassTheme.liveGreen(for: colorScheme))
-                                                        .frame(width: 5, height: 5)
+                                                    LivePulseIndicator(
+                                                        isLive: true,
+                                                        color: LiquidGlassTheme.liveGreen(for: colorScheme),
+                                                        size: 5
+                                                    )
                                                     
                                                     Text(
                                                         deps.prefix(2).map(formatDepartureTime)
@@ -282,6 +274,8 @@ struct NearbyStationRow: View {
                                                     )
                                                     .font(.system(.caption, design: .rounded))
                                                     .fontWeight(.bold)
+                                                    .monospacedDigit()
+                                                    .contentTransition(.numericText(countsDown: true))
                                                     .foregroundColor(LiquidGlassTheme.liveGreen(for: colorScheme))
                                                 }
                                             }

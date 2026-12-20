@@ -157,31 +157,46 @@ private struct AnimatedAIMeshGradient: View {
     var speedMultiplier: Double = 1.0
     var palette: [Color]? = nil
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+    @ObservedObject private var powerMonitor = FlowPowerStateMonitor.shared
+    @ObservedObject private var cityManager = CityManager.shared
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
-            let t = context.date.timeIntervalSinceReferenceDate * speedMultiplier
+        if reduceMotion || powerMonitor.isLowPowerMode {
             MeshGradient(
                 width: 3,
                 height: 3,
-                points: animatedPoints(at: t),
+                points: animatedPoints(at: 0),
                 colors: palette ?? defaultPalette,
                 smoothsColors: true
             )
+        } else {
+            TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: scenePhase != .active)) { context in
+                let t = context.date.timeIntervalSinceReferenceDate * speedMultiplier
+                MeshGradient(
+                    width: 3,
+                    height: 3,
+                    points: animatedPoints(at: t),
+                    colors: palette ?? defaultPalette,
+                    smoothsColors: true
+                )
+            }
         }
     }
 
     private var defaultPalette: [Color] {
+        let cityAccent = cityManager.activeCity.accentColor
         if colorScheme == .dark {
             return [
                 Color(hex: "0A2463"), Color(hex: "3E1F92"), Color(hex: "007AFF"),
-                Color(hex: "00B4D8"), Color(hex: "6C4BF4"), Color(hex: "AF52DE"),
+                Color(hex: "00B4D8"), cityAccent, Color(hex: "AF52DE"),
                 Color(hex: "14213D"), Color(hex: "2563EB"), Color(hex: "4CC9F0")
             ]
         } else {
             return [
                 Color(hex: "38BDF8"), Color(hex: "818CF8"), Color(hex: "C084FC"),
-                Color(hex: "007AFF"), Color(hex: "6366F1"), Color(hex: "EC4899"),
+                Color(hex: "007AFF"), cityAccent, Color(hex: "EC4899"),
                 Color(hex: "22D3EE"), Color(hex: "3B82F6"), Color(hex: "A855F7")
             ]
         }
