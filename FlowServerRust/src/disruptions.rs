@@ -17,6 +17,8 @@ pub struct BlockedSegment {
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct LineDisruptionState {
     pub line_code: String,
+    pub is_line_closed: bool,
+    pub closure_reason: Option<String>,
     pub closed_stops: HashSet<String>,
     pub blocked_segments: Vec<BlockedSegment>,
     pub provisional_termini: HashSet<String>,
@@ -47,6 +49,21 @@ fn extract_reason(d: &Value) -> String {
         }
     }
     "Perturbation en cours".to_string()
+}
+
+fn is_full_line_closure_message(reason: &str) -> bool {
+    let low = reason.to_lowercase();
+    let needles = [
+        "ensemble de la ligne",
+        "totalement interrompu",
+        "toute la ligne",
+        "ligne fermée",
+        "ligne fermee",
+        "aucun train",
+        "aucune circulation",
+        "interruption totale",
+    ];
+    needles.iter().any(|n| low.contains(n))
 }
 
 impl DisruptionOverlay {
@@ -126,6 +143,26 @@ impl DisruptionOverlay {
                         ..Default::default()
                     });
                 entry.updated_at_ms = now_ms;
+
+                let has_impacted_stops = obj
+                    .get("impacted_stops")
+                    .and_then(|v| v.as_array())
+                    .map(|a| !a.is_empty())
+                    .unwrap_or(false);
+                let has_impacted_section = obj
+                    .get("impacted_section")
+                    .filter(|v| v.is_object())
+                    .is_some();
+
+                if is_no_service
+                    && ((!has_impacted_section && !has_impacted_stops)
+                        || is_full_line_closure_message(&reason))
+                {
+                    entry.is_line_closed = true;
+                    if entry.closure_reason.is_none() {
+                        entry.closure_reason = Some(reason.clone());
+                    }
+                }
 
                 if let Some(stops) = obj.get("impacted_stops").and_then(|v| v.as_array()) {
                     for s in stops {
@@ -257,6 +294,17 @@ impl DisruptionOverlay {
             });
         entry.provisional_termini.insert(norm);
         entry.updated_at_ms = now_ms;
+    }
+
+    pub fn is_line_closed(&self, line_code: &str) -> bool {
+        let code = line_code.trim().to_uppercase();
+        if code.is_empty() {
+            return false;
+        }
+        self.lines
+            .get(&code)
+            .map(|st| st.is_line_closed)
+            .unwrap_or(false)
     }
 
     pub fn is_stop_closed(&self, line_code: &str, stop_name: &str) -> bool {
@@ -396,5 +444,53 @@ mod tests {
         let idx_chatelet = topo.stop_index_on_line("4", "", "Châtelet").unwrap();
         let idx_odeon = topo.stop_index_on_line("4", "", "Odéon").unwrap();
         assert!(overlay.all_stops_between_are_closed("4", idx_chatelet, idx_odeon, topo));
+        assert!(!overlay.is_line_closed("4"));
+    }
+
+    #[test]
+    fn test_full_line_closure_detection() {
+        let topo = idf_topology();
+        let mut overlay = DisruptionOverlay::default();
+
+        let disruptions = vec![
+            json!({
+                "id": "dis-full-1",
+                "status": "active",
+                "cause": "travaux",
+                "severity": { "effect": "NO_SERVICE" },
+                "messages": [{ "text": "Ligne fermée pour travaux de modernisation" }],
+                "impacted_objects": [{
+                    "pt_object": { "line": { "code": "14" } }
+                }]
+            }),
+            json!({
+                "id": "dis-full-msg",
+                "status": "active",
+                "cause": "travaux",
+                "severity": { "effect": "NO_SERVICE" },
+                "messages": [{ "text": "Trafic interrompu sur l'ensemble de la ligne" }],
+                "impacted_objects": [{
+                    "pt_object": { "line": { "code": "2" } },
+                    "impacted_stops": [{ "stop_point": { "name": "Pigalle" } }]
+                }]
+            }),
+            json!({
+                "id": "dis-single-stop",
+                "status": "active",
+                "cause": "travaux",
+                "severity": { "effect": "NO_SERVICE" },
+                "messages": [{ "text": "Station non desservie pour travaux" }],
+                "impacted_objects": [{
+                    "pt_object": { "line": { "code": "1" } },
+                    "impacted_stops": [{ "stop_point": { "name": "Bastille" } }]
+                }]
+            }),
+        ];
+
+        overlay.update_from_navitia_disruptions(&disruptions, topo, 1_700_000_000_000);
+        assert!(overlay.is_line_closed("14"));
+        assert!(overlay.is_line_closed("2"));
+        assert!(!overlay.is_line_closed("1"));
+        assert!(overlay.is_stop_closed("1", "Bastille"));
     }
 }

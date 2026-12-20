@@ -309,6 +309,12 @@ impl LiveTrainsRegistry {
             .iter()
             .filter(|(id, rec)| {
                 if source == TrainSource::Theoretical {
+                    let is_closed = overlay_ctx
+                        .map(|(_, ov)| ov.is_line_closed(&rec.line_code))
+                        .unwrap_or(false);
+                    if is_closed && rec.source == TrainSource::Theoretical {
+                        return true;
+                    }
                     // Ne pas supprimer un train théorique déjà calibré en temps réel
                     rec.source == TrainSource::Theoretical
                         && rec.data_source == DataSource::TheoreticalOnly

@@ -491,6 +491,9 @@ pub async fn refresh_siri_global(state: Arc<AppState>) {
     let mut rejected_invalid = 0usize;
 
     for cand in candidates {
+        if overlay.is_line_closed(&cand.line_code) {
+            continue;
+        }
         // Fusionner avec les arrêts déjà passés stockés sur disque pour conserver la fiche horaire complète
         let mut candidate_stops =
             if let Some(past_stops) = state.timetable_cache.get_stops(&cand.vj_id, now).await {
@@ -717,7 +720,10 @@ fn project_unitary_visit_to_train(
         .map(|(c, _)| c.to_string())
         .or_else(|| extract_siri_text(mvj.get("PublishedLineName")))
         .or_else(|| line_hint.map(|s| s.to_string()))?;
-    if line_code.is_empty() || matches!(line_code.as_str(), "15" | "16" | "17" | "18") {
+    if line_code.is_empty()
+        || matches!(line_code.as_str(), "15" | "16" | "17" | "18")
+        || overlay.is_line_closed(&line_code)
+    {
         return None;
     }
 
