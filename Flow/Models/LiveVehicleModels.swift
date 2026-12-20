@@ -29,7 +29,7 @@ nonisolated enum LiveVehicleDataSource: String, Sendable, Equatable, Codable {
 
     var badgeTitle: String {
         switch self {
-        case .scheduleEstimated: return "Position estimée"
+        case .scheduleEstimated: return "Horaire théorique"
         case .siriRealTimeCalibrated: return "Recalé temps réel"
         }
     }

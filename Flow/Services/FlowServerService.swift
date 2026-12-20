@@ -1071,6 +1071,7 @@ nonisolated struct ServerLiveTrainDTO: Decodable, Sendable, Identifiable {
     let arrivalTime: String?
     let theoreticalArrivalTime: String?
     let expiresAtMs: UInt64?
+    let dataSource: String?
     let stops: [VehicleJourneyStop]
 
     init(
@@ -1086,6 +1087,7 @@ nonisolated struct ServerLiveTrainDTO: Decodable, Sendable, Identifiable {
         arrivalTime: String? = nil,
         theoreticalArrivalTime: String? = nil,
         expiresAtMs: UInt64? = nil,
+        dataSource: String? = nil,
         stops: [VehicleJourneyStop]
     ) {
         self.id = id
@@ -1100,6 +1102,7 @@ nonisolated struct ServerLiveTrainDTO: Decodable, Sendable, Identifiable {
         self.arrivalTime = arrivalTime
         self.theoreticalArrivalTime = theoreticalArrivalTime
         self.expiresAtMs = expiresAtMs
+        self.dataSource = dataSource
         self.stops = stops
     }
 
@@ -1116,6 +1119,7 @@ nonisolated struct ServerLiveTrainDTO: Decodable, Sendable, Identifiable {
         case arrivalTime = "arrival_time"
         case theoreticalArrivalTime = "theoretical_arrival_time"
         case expiresAtMs = "expires_at_ms"
+        case dataSource = "data_source"
         case stops
     }
 }

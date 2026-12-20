@@ -596,7 +596,7 @@ struct LiveVehicleDetailSheet: View {
 
                                 let isRealTimeSource = activeVehicle.dataSource == .siriRealTimeCalibrated
                                 let badgeBg = isRealTimeSource ? liveGreenColor : lineColor
-                                Text(isRealTimeSource ? "TEMPS RÉEL" : "ESTIMÉ")
+                                Text(isRealTimeSource ? "TEMPS RÉEL" : "THÉORIQUE")
                                     .font(.system(size: 9, weight: .black))
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 2)

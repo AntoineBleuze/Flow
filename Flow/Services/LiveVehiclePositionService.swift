@@ -1852,7 +1852,7 @@ nonisolated final class LiveVehiclePositionService: @unchecked Sendable {
                     baseScheduledDate: baseDateForUI,
                     delayMinutes: delayMins,
                     isCancelled: isCancelled,
-                    isRealTime: true
+                    isRealTime: vehicle.dataSource == .siriRealTimeCalibrated
                 )
             )
         }
@@ -2601,6 +2601,9 @@ nonisolated final class LiveVehiclePositionService: @unchecked Sendable {
             ) : nil)
             let comp = Self.defaultComposition(for: tType, lineCode: normUpper, at: date, calendar: parisCalendar)
 
+            let isTheoretical = train.dataSource == "theoretical_only"
+                || train.id.hasPrefix("theo_")
+                || train.vehicleJourneyId.hasPrefix("theo_")
             vehicles.append(
                 LiveVehicle(
                     id: train.id,
@@ -2623,7 +2626,7 @@ nonisolated final class LiveVehiclePositionService: @unchecked Sendable {
                     departureSecondsRemaining: state.departureRemainingSeconds,
                     nextStopDwellSeconds: Self.expectedStationDwellSeconds(for: tType, lineCode: normCode, stationName: arrName),
                     composition: comp,
-                    dataSource: .siriRealTimeCalibrated,
+                    dataSource: isTheoretical ? .scheduleEstimated : .siriRealTimeCalibrated,
                     missionCode: resolvedMission,
                     rollingStockSummary: RollingStockCatalog.summary(forLineCode: normCode, type: tType),
                     vehicleJourneyId: train.vehicleJourneyId,
@@ -3567,7 +3570,9 @@ nonisolated final class LiveVehiclePositionService: @unchecked Sendable {
                 if let first = active.first?.name, !first.isEmpty { updated.originName = first }
                 if let last = active.last?.name, !last.isEmpty { updated.terminusName = last }
                 if let hs = resolvedVj.headsign, !hs.isEmpty { updated.missionCode = hs }
-                updated.dataSource = .siriRealTimeCalibrated
+                if !vjId.hasPrefix("theo_") && !vehicle.id.hasPrefix("theo_") {
+                    updated.dataSource = .siriRealTimeCalibrated
+                }
                 return updated
             }
         }
