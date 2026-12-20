@@ -3,6 +3,7 @@ mod elevators;
 mod gtfs_rt;
 mod itinerary;
 mod live_trains;
+mod lm_studio;
 mod passkey;
 mod quota;
 mod referentials;
@@ -70,6 +71,44 @@ const ELEVATORS_REFRESH_INTERVAL_SECS: u64 = 8 * 60 * 60;
 const CACHE_SAVE_INTERVAL_SECS: u64 = 10 * 60;
 const MAX_CONCURRENT_REQUESTS: usize = 6;
 const MAX_LOG_LINES: usize = 1000;
+
+fn env_usize(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(default)
+}
+
+fn max_departures_cache_entries() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| env_usize("MAX_DEPARTURES_CACHE_ENTRIES", MAX_DEPARTURES_CACHE_ENTRIES))
+}
+
+fn max_journeys_cache_entries() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| env_usize("MAX_JOURNEYS_CACHE_ENTRIES", MAX_JOURNEYS_CACHE_ENTRIES))
+}
+
+fn max_concurrent_requests() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| env_usize("MAX_CONCURRENT_REQUESTS", MAX_CONCURRENT_REQUESTS))
+}
+
+fn max_log_lines() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| env_usize("MAX_LOG_LINES", MAX_LOG_LINES))
+}
+
+fn ram_only_cache() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("RAM_ONLY_CACHE")
+            .ok()
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false)
+    })
+}
 
 pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
@@ -187,6 +226,7 @@ pub(crate) struct AppState {
     cache_file: PathBuf,
     elevators_cache_file: PathBuf,
     regional: Arc<regional::RegionalState>,
+    lm_studio: Arc<lm_studio::LmStudioState>,
 }
 
 impl AppState {
@@ -194,7 +234,7 @@ impl AppState {
         let line = format!("[{}] [{}] {}", paris_time_str(), level, msg);
         println!("{}", line);
         let mut logs = self.logs.lock().await;
-        if logs.len() >= MAX_LOG_LINES {
+        if logs.len() >= max_log_lines() {
             logs.pop_front();
         }
         logs.push_back(line);
@@ -839,7 +879,8 @@ async fn update_cache(state: &Arc<AppState>, stop_id: &str, departures: Vec<Arc<
 }
 
 fn enforce_departures_cap(cache: &mut HashMap<String, DepartureCacheEntry>, now: u64) {
-    if cache.len() <= MAX_DEPARTURES_CACHE_ENTRIES {
+    let cap = max_departures_cache_entries();
+    if cache.len() <= cap {
         return;
     }
     cache.retain(|_, v| {
@@ -850,13 +891,13 @@ fn enforce_departures_cap(cache: &mut HashMap<String, DepartureCacheEntry>, now:
         };
         now.saturating_sub(v.timestamp) < max_age
     });
-    if cache.len() > MAX_DEPARTURES_CACHE_ENTRIES {
+    if cache.len() > cap {
         let mut entries: Vec<(String, u64)> = cache
             .iter()
             .map(|(k, v)| (k.clone(), v.timestamp))
             .collect();
         entries.sort_by_key(|(_, ts)| *ts);
-        let to_remove = cache.len() - MAX_DEPARTURES_CACHE_ENTRIES;
+        let to_remove = cache.len() - cap;
         for (k, _) in entries.into_iter().take(to_remove) {
             cache.remove(&k);
         }
@@ -1060,6 +1101,9 @@ async fn load_persistent_cache(state: &Arc<AppState>) {
 }
 
 async fn save_persistent_cache(state: &Arc<AppState>) {
+    if ram_only_cache() {
+        return;
+    }
     let now = now_ms();
     let max_global_age_ms = 3 * 60 * 1000;
     let max_ondemand_age_ms = 15 * 60 * 1000;
@@ -2426,6 +2470,30 @@ async fn get_live_trains(
     Json(reg.build_response(query.since, query.epoch.as_deref(), now_ms()))
 }
 
+async fn get_llm_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(state.lm_studio.status_json().await)
+}
+
+async fn get_llm_traffic(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(state.lm_studio.traffic_json().await)
+}
+
+async fn get_llm_live_trains(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(state.lm_studio.trains_json().await)
+}
+
+async fn get_llm_compare(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(state.lm_studio.compare_json().await)
+}
+
+async fn post_llm_trigger(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    state.lm_studio.trigger_cycle();
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({ "status": "triggered", "model": state.lm_studio.config.model })),
+    )
+}
+
 async fn get_itinerary(
     Query(params): Query<Vec<(String, String)>>,
     State(state): State<Arc<AppState>>,
@@ -2501,10 +2569,11 @@ async fn get_itinerary(
             enrich_itinerary(&mut data, &disruptions, datetime.as_deref());
             {
                 let mut cache = state.journeys_cache.write().await;
-                if cache.len() >= MAX_JOURNEYS_CACHE_ENTRIES {
+                let cap = max_journeys_cache_entries();
+                if cache.len() >= cap {
                     cache.retain(|_, (ts, _)| now.saturating_sub(*ts) < 60_000);
                 }
-                while cache.len() >= MAX_JOURNEYS_CACHE_ENTRIES {
+                while cache.len() >= cap {
                     if let Some(oldest_key) = cache
                         .iter()
                         .min_by_key(|(_, (ts, _))| *ts)
@@ -2810,6 +2879,7 @@ async fn main() {
     let http_client = Client::new();
     let regional_keys = regional::RegionalKeys::from_env();
     let regional_state = Arc::new(regional::RegionalState::new(http_client.clone(), regional_keys));
+    let lm_studio_state = Arc::new(lm_studio::LmStudioState::new(http_client.clone()));
     let referentials_state = Arc::new(referentials::ReferentialsState::new(cache_dir.join("referentials")));
 
     let state = Arc::new(AppState {
@@ -2826,7 +2896,7 @@ async fn main() {
         config: RwLock::new(initial_config),
         config_notify: Notify::new(),
         config_file,
-        navitia_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
+        navitia_sem: Arc::new(Semaphore::new(max_concurrent_requests())),
         traffic: RwLock::new(TrafficCache::default()),
         screen_messages: RwLock::new(ScreenMessagesCache::default()),
         is_refreshing_traffic: AtomicBool::new(false),
@@ -2847,10 +2917,11 @@ async fn main() {
         stop_update_tx,
         shutdown_tx,
         connected_clients: AtomicUsize::new(0),
-        logs: Mutex::new(VecDeque::with_capacity(MAX_LOG_LINES)),
+        logs: Mutex::new(VecDeque::with_capacity(max_log_lines().min(4096))),
         cache_file,
         elevators_cache_file,
         regional: regional_state,
+        lm_studio: lm_studio_state,
     });
 
     load_persistent_cache(&state).await;
@@ -3133,9 +3204,94 @@ async fn main() {
         .route("/api/sncf/traffic", get(get_sncf_traffic))
         .route("/api/sncf/elevators/:uic", get(get_sncf_elevators))
         .route("/api/sncf/live-trains", get(get_sncf_live_trains))
+        .route("/api/llm/status", get(get_llm_status))
+        .route("/api/llm/traffic", get(get_llm_traffic))
+        .route("/api/llm/live-trains", get(get_llm_live_trains))
+        .route("/api/llm/compare", get(get_llm_compare))
+        .route("/api/llm/trigger", post(post_llm_trigger))
         .fallback(|| async { (StatusCode::NOT_FOUND, Json(json!({ "error": "Not Found" }))) })
         .layer(cors_layer)
         .with_state(Arc::clone(&state));
+
+    // Tâche de fond LM Studio (batching IDF par ligne + régions par lots de 5)
+    {
+        let st = Arc::clone(&state);
+        let mut shutdown_rx = st.shutdown_tx.subscribe();
+        tokio::spawn(async move {
+            // Petit délai pour laisser le premier refresh SIRI/trafic remplir le cache RAM
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            loop {
+                if st.lm_studio.config.enabled {
+                    let idf_trains: Vec<Value> = {
+                        let reg = st.live_trains.read().await;
+                        let val = reg.build_response(None, None, now_ms());
+                        val.get("trains")
+                            .and_then(|v| v.as_array())
+                            .cloned()
+                            .unwrap_or_default()
+                    };
+                    let idf_traffic: Vec<Value> = {
+                        let tr = st.traffic.read().await;
+                        tr.disruptions.iter().map(|d| (**d).clone()).collect()
+                    };
+                    // Croisement temps réel multi-stations & toutes directions depuis state.departures
+                    let station_rt_by_line: HashMap<String, Vec<Value>> = {
+                        let deps = st.departures.read().await;
+                        let mut by_line: HashMap<String, Vec<Value>> = HashMap::new();
+                        for (stop_id, entry) in deps.iter() {
+                            for d in entry.data.iter().take(6) {
+                                let line_opt = d
+                                    .get("lineCode")
+                                    .or_else(|| d.get("line_code"))
+                                    .or_else(|| d.get("line"))
+                                    .and_then(|v| v.as_str())
+                                    .map(|s| s.trim().to_string());
+                                if let Some(line) = line_opt {
+                                    if !line.is_empty() {
+                                        by_line.entry(line).or_default().push(json!({
+                                            "stop_id": stop_id,
+                                            "direction": d.get("direction").or_else(|| d.get("destination")),
+                                            "mission": d.get("mission").or_else(|| d.get("headsign")),
+                                            "expected": d.get("expectedDepartureTime").or_else(|| d.get("time")),
+                                            "aimed": d.get("aimedDepartureTime"),
+                                            "status": d.get("status")
+                                        }));
+                                    }
+                                }
+                            }
+                        }
+                        by_line
+                    };
+                    let jobs = lm_studio::LmStudioState::build_jobs(
+                        &idf_trains,
+                        &idf_traffic,
+                        &station_rt_by_line,
+                        Vec::new(),
+                    );
+                    if !jobs.is_empty() {
+                        st.log(
+                            "INFO",
+                            &format!(
+                                "🧠 [LM Studio] Cycle lancé : {} lots vers {} ({})",
+                                jobs.len(),
+                                st.lm_studio.config.model,
+                                st.lm_studio.config.base_url
+                            ),
+                        )
+                        .await;
+                        let lm = Arc::clone(&st.lm_studio);
+                        lm.run_cycle(jobs).await;
+                    }
+                }
+                let wait_secs = st.lm_studio.config.interval_secs;
+                tokio::select! {
+                    _ = shutdown_rx.recv() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(wait_secs)) => {}
+                    _ = st.lm_studio.trigger_notify.notified() => {}
+                }
+            }
+        });
+    }
 
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port))
         .await

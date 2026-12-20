@@ -1,0 +1,13 @@
+{
+  "version": 2,
+  "dgSpecHash": "6H1MBd2e8bI=",
+  "success": true,
+  "projectFilePath": "C:\\Users\\PC-Maison\\Documents\\GitHub\\Flow\\FlowPCC\\FlowPCC.csproj",
+  "expectedPackageFiles": [
+    "C:\\Users\\PC-Maison\\.nuget\\packages\\microsoft.web.webview2\\1.0.2651.64\\microsoft.web.webview2.1.0.2651.64.nupkg.sha512",
+    "C:\\Users\\PC-Maison\\.nuget\\packages\\microsoft.windows.sdk.buildtools\\10.0.26100.1742\\microsoft.windows.sdk.buildtools.10.0.26100.1742.nupkg.sha512",
+    "C:\\Users\\PC-Maison\\.nuget\\packages\\microsoft.windowsappsdk\\1.6.250108002\\microsoft.windowsappsdk.1.6.250108002.nupkg.sha512",
+    "C:\\Users\\PC-Maison\\.nuget\\packages\\microsoft.windows.sdk.net.ref\\10.0.19041.56\\microsoft.windows.sdk.net.ref.10.0.19041.56.nupkg.sha512"
+  ],
+  "logs": []
+}
