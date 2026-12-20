@@ -5,6 +5,7 @@ mod itinerary;
 mod live_trains;
 mod lm_studio;
 mod passkey;
+mod prediction;
 mod quota;
 mod referentials;
 mod regional;
@@ -2586,6 +2587,19 @@ async fn post_llm_trigger(State(state): State<Arc<AppState>>) -> impl IntoRespon
     )
 }
 
+#[derive(Deserialize, Default)]
+struct DelayPredictionQuery {
+    line: Option<String>,
+}
+
+async fn get_delay_predictions(
+    Query(query): Query<DelayPredictionQuery>,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    let records = state.live_trains.read().await.active_records(now_ms());
+    Json(prediction::build_delay_predictions(&records, query.line.as_deref()))
+}
+
 async fn get_itinerary(
     Query(params): Query<Vec<(String, String)>>,
     State(state): State<Arc<AppState>>,
@@ -3420,6 +3434,7 @@ async fn main() {
         .route("/api/llm/live-trains", get(get_llm_live_trains))
         .route("/api/llm/compare", get(get_llm_compare))
         .route("/api/llm/trigger", post(post_llm_trigger))
+        .route("/api/predictions/delays", get(get_delay_predictions))
         .fallback(|| async { (StatusCode::NOT_FOUND, Json(json!({ "error": "Not Found" }))) })
         .layer(cors_layer)
         .with_state(Arc::clone(&state));

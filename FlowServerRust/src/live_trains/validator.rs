@@ -761,46 +761,10 @@ pub fn merge_past_and_future_stops(
     merged
 }
 
-/// Réduit une fiche horaire complète à une fenêtre glissante compacte (<= 5 arrêts)
-/// pour économiser la RAM du registre et alléger les payloads carte :
-/// 1 arrêt précédent + jusqu'à 3 prochains arrêts + le terminus.
-pub fn compact_window_stops(full_stops: &[LiveStop], now_epoch_ms: u64) -> Vec<LiveStop> {
-    if full_stops.len() <= 5 {
-        return full_stops.to_vec();
-    }
-    let Some(first_raw) = stop_raw_secs(&full_stops[0]) else {
-        return full_stops.to_vec();
-    };
-    let now_s = paris_secs_from_epoch_ms(now_epoch_ms);
-    let eval_now_s = if now_s < 6 * 3600 && first_raw >= 18 * 3600 {
-        now_s + 86_400
-    } else {
-        now_s
-    };
-
-    let mut last_passed_idx = 0usize;
-    let mut prev_s = first_raw;
-    for (i, st) in full_stops.iter().enumerate() {
-        let mut s = stop_raw_secs(st).unwrap_or(prev_s);
-        if i > 0 && s < prev_s && (prev_s - s) > 6 * 3600 {
-            s += 86_400;
-        }
-        prev_s = s;
-        if s <= eval_now_s {
-            last_passed_idx = i;
-        } else {
-            break;
-        }
-    }
-
-    let start = last_passed_idx;
-    let end = (start + 4).min(full_stops.len());
-    let mut window: Vec<LiveStop> = full_stops[start..end].to_vec();
-    let last_idx = full_stops.len() - 1;
-    if end <= last_idx {
-        window.push(full_stops[last_idx].clone());
-    }
-    window
+/// Sur le PC (32 Go RAM), conserve l'intégralité des arrêts de la fiche horaire
+/// (au lieu de tronquer à 5 arrêts comme sur l'ancienne VM 1 Go).
+pub fn compact_window_stops(full_stops: &[LiveStop], _now_epoch_ms: u64) -> Vec<LiveStop> {
+    full_stops.to_vec()
 }
 
 pub fn compute_schedule_bounds(stops: &[LiveStop], now_epoch_ms: u64) -> Option<ScheduleBounds> {

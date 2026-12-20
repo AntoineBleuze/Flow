@@ -54,6 +54,17 @@ impl LiveTrainsRegistry {
             .count()
     }
 
+    pub fn active_records(&self, now_epoch_ms: u64) -> Vec<LiveTrainRecord> {
+        self.trains
+            .values()
+            .filter(|rec| {
+                now_epoch_ms < rec.expires_at_ms
+                    && now_epoch_ms.saturating_sub(rec.last_seen_ms) <= MAX_STALE_MS
+            })
+            .cloned()
+            .collect()
+    }
+
     pub fn prune_expired(&mut self, now_epoch_ms: u64) -> Option<LiveTrainsDelta> {
         self.recently_expired
             .retain(|_, ts| now_epoch_ms.saturating_sub(*ts) <= RECENTLY_EXPIRED_TTL_MS);
