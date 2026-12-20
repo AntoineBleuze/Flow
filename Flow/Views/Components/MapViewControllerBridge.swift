@@ -1670,10 +1670,12 @@ struct MapViewControllerBridge: UIViewRepresentable {
                     }
                 } else if coloredPolyline.isCasing {
                     let widths = Self.railLineWidths(for: mapView.region.span.latitudeDelta)
+                    coloredPolyline.stripeBaseWidthPts = widths.fill
                     renderer.strokeColor = UIColor.black.withAlphaComponent(0.22)
                     renderer.lineWidth = widths.casing
                 } else {
                     let widths = Self.railLineWidths(for: mapView.region.span.latitudeDelta)
+                    coloredPolyline.stripeBaseWidthPts = widths.fill
                     renderer.strokeColor = coloredPolyline.color
                     if coloredPolyline.isDashed || (isParisActive && coloredPolyline.type == .metro && ["15", "16", "17", "18"].contains(coloredPolyline.lineName)) {
                         renderer.lineDashPattern = [8, 6] as [NSNumber]
@@ -1801,8 +1803,14 @@ struct MapViewControllerBridge: UIViewRepresentable {
                 } else {
                     targetWidth = widths.fill
                 }
-                if abs(renderer.lineWidth - targetWidth) > 0.05 {
+                let widthChanged = abs(renderer.lineWidth - targetWidth) > 0.05
+                let baseChanged = abs(colored.stripeBaseWidthPts - widths.fill) > 0.05
+                if widthChanged || baseChanged {
+                    colored.stripeBaseWidthPts = widths.fill
                     renderer.lineWidth = targetWidth
+                    if !colored.laneOffsets.isEmpty {
+                        renderer.setNeedsDisplay()
+                    }
                 }
             }
         }
@@ -2180,28 +2188,13 @@ struct MapViewControllerBridge: UIViewRepresentable {
                     continue
                 }
 
-                var placedCoords: [CLLocationCoordinate2D] = []
+                let railLines = activeLines.filter { $0.type != .bus }
+                let busLines = activeLines.filter { $0.type == .bus }
                 var namedCoords: [CLLocationCoordinate2D] = []
 
-                for line in activeLines {
-                    var coord = snappedLineCoordinate(for: station, line: line)
-
-                    // Les lignes ferrées sont déjà dissociées le long de leur propre polyline dans snapStationsToPolylines ;
-                    // ne jamais décaler horizontalement un point ferré hors de sa polyline.
-                    if line.type == .bus {
-                        let collisionCount = placedCoords.filter {
-                            approxMetersDistance($0, coord) < 6.0
-                        }.count
-                        if collisionCount > 0 {
-                            coord = CLLocationCoordinate2D(
-                                latitude: coord.latitude,
-                                longitude: coord.longitude + 0.00008 * Double(collisionCount)
-                            )
-                        }
-                    }
-                    placedCoords.append(coord)
-
-                    // Afficher le nom sur le premier quai et sur tout autre quai éloigné (>= 55 m)
+                // 1. Lignes ferrées : un marqueur par quai/ligne ferrée (jamais décalé hors de sa polyline)
+                for line in railLines {
+                    let coord = snappedLineCoordinate(for: station, line: line)
                     let hasCloseNamedMarker = namedCoords.contains {
                         approxMetersDistance($0, coord) < 55.0
                     }
@@ -2219,6 +2212,60 @@ struct MapViewControllerBridge: UIViewRepresentable {
                             zoomLevel: zoomLevel
                         )
                     )
+                }
+
+                // 2. Arrêts de bus : regrouper en un seul marqueur unifié quand les quais du même arrêt
+                //    sont proches (<= 140 m) pour éviter 20+ points empilés (ex. Liberté, Strasbourg).
+                if !busLines.isEmpty {
+                    let busPoints = busLines.map { (line: $0, coord: snappedLineCoordinate(for: station, line: $0)) }
+                    var busClusters: [[(line: StationLine, coord: CLLocationCoordinate2D)]] = []
+                    for item in busPoints {
+                        if let idx = busClusters.firstIndex(where: { cluster in
+                            approxMetersDistance(cluster[0].coord, item.coord) <= 140.0
+                        }) {
+                            busClusters[idx].append(item)
+                        } else {
+                            busClusters.append([item])
+                        }
+                    }
+
+                    for (clusterIdx, cluster) in busClusters.enumerated() {
+                        let avgLat = cluster.reduce(0.0) { $0 + $1.coord.latitude } / Double(cluster.count)
+                        let avgLon = cluster.reduce(0.0) { $0 + $1.coord.longitude } / Double(cluster.count)
+                        let centerCoord = CLLocationCoordinate2D(latitude: avgLat, longitude: avgLon)
+                        let hasCloseNamedMarker = namedCoords.contains {
+                            approxMetersDistance($0, centerCoord) < 85.0
+                        }
+                        let shouldShowName = namedCoords.isEmpty || !hasCloseNamedMarker
+                        if shouldShowName {
+                            namedCoords.append(centerCoord)
+                        }
+
+                        if cluster.count == 1 && railLines.isEmpty {
+                            result.append(
+                                StationAnnotation(
+                                    station: station,
+                                    coordinate: centerCoord,
+                                    focusedLine: cluster[0].line,
+                                    showStationName: shouldShowName,
+                                    zoomLevel: zoomLevel
+                                )
+                            )
+                        } else {
+                            result.append(
+                                StationAnnotation(
+                                    station: station,
+                                    coordinate: centerCoord,
+                                    focusedLine: nil,
+                                    showStationName: shouldShowName,
+                                    zoomLevel: zoomLevel,
+                                    isUnifiedHub: true,
+                                    isMajorHub: cluster.count >= 4,
+                                    annotationIdOverride: "unified_bus__\(station.id)__\(clusterIdx)"
+                                )
+                            )
+                        }
+                    }
                 }
             }
 

@@ -21,6 +21,11 @@ nonisolated public class ColoredPolyline: MKPolyline, @unchecked Sendable {
     var isCasing: Bool = false
     var status: LineStatus = .normal
     var type: TransportType = .metro
+    /// Décalage par sommet en unités de largeur de trait (ex. -1.5, -0.5, +0.5, +1.5).
+    /// Utilisé par `BorderedPolylineRenderer` pour coller parfaitement les lignes parallèles à tous les zooms.
+    var laneOffsets: [Float] = []
+    /// Largeur de bande de référence (pour que la bordure/casing suive exactement le pas de la couleur).
+    var stripeBaseWidthPts: CGFloat = 0
 }
 
 // Note: TransportType est déjà défini dans TransportModels.swift
@@ -35,8 +40,19 @@ nonisolated struct LineTrace: Identifiable, @unchecked Sendable {
     let type: TransportType
     let isDashed: Bool
     let openingDate: String?
+    /// Décalages de voie en espace écran (un tableau `[Float]` par polyline) pour le rendu en ruban multi-couleurs.
+    let laneOffsets: [[Float]]
 
-    nonisolated init(id: String, name: String, color: Color, polylines: [MKPolyline], type: TransportType, isDashed: Bool = false, openingDate: String? = nil) {
+    nonisolated init(
+        id: String,
+        name: String,
+        color: Color,
+        polylines: [MKPolyline],
+        type: TransportType,
+        isDashed: Bool = false,
+        openingDate: String? = nil,
+        laneOffsets: [[Float]] = []
+    ) {
         self.id = id
         self.name = name
         self.color = color
@@ -44,6 +60,7 @@ nonisolated struct LineTrace: Identifiable, @unchecked Sendable {
         self.type = type
         self.isDashed = isDashed
         self.openingDate = openingDate
+        self.laneOffsets = laneOffsets
     }
 }
 
@@ -1358,7 +1375,11 @@ class MapDataService: ObservableObject {
             rawTraces.append(contentsOf: railTraces)
 
             let sortedTraces = rawTraces.sorted { $0.type.priority < $1.type.priority }
-            let offsetLines = MapDataService.applyParallelCorridorOffsets(to: sortedTraces)
+            let offsetLines = MapDataService.applyParallelCorridorOffsets(
+                to: sortedTraces,
+                snapToCorridorCenter: true,
+                useScreenSpaceLanes: true
+            )
             let overlays = MapDataService.buildOverlays(from: offsetLines, isParis: false)
 
             var rawBuiltStations: [MapStation] = []
@@ -1412,8 +1433,12 @@ class MapDataService: ObservableObject {
                     )
                 )
             }
-            let builtStations = MapDataService.snapStationsToPolylines(
+            let mergedRegionalStations = MapDataService.mergeNearbySameNameBusStations(
                 rawBuiltStations,
+                maxDistanceMeters: 160.0
+            )
+            let builtStations = MapDataService.snapStationsToPolylines(
+                mergedRegionalStations,
                 lines: offsetLines,
                 platformLookup: [:],
                 includeBusLines: true
@@ -3559,7 +3584,8 @@ class MapDataService: ObservableObject {
             let isDashedLine = line.isDashed || (isParis && line.type == .metro && ["15", "16", "17", "18"].contains(line.name))
             let platformColor = MapPlatformColor(line.color)
 
-            for polyline in line.polylines {
+            for (polyIdx, polyline) in line.polylines.enumerated() {
+                let offsets = polyIdx < line.laneOffsets.count ? line.laneOffsets[polyIdx] : []
                 if !isDashedLine {
                     let casing = ColoredPolyline(
                         points: polyline.points(), count: polyline.pointCount)
@@ -3568,6 +3594,7 @@ class MapDataService: ObservableObject {
                     casing.type = line.type
                     casing.isDashed = false
                     casing.isCasing = true
+                    casing.laneOffsets = offsets
                     casingOverlays.append(casing)
                 }
 
@@ -3578,6 +3605,7 @@ class MapDataService: ObservableObject {
                 colored.type = line.type
                 colored.isDashed = isDashedLine
                 colored.isCasing = false
+                colored.laneOffsets = offsets
                 fillOverlays.append(colored)
             }
         }
@@ -3768,12 +3796,189 @@ class MapDataService: ObservableObject {
         return out
     }
 
+    /// Fusionne les polylignes redondantes d'une même ligne (typiquement aller + retour sur la même route) :
+    /// un seul tracé est conservé sur les tronçons communs et les branches divergentes (sens uniques, boucles)
+    /// se détachent et se rattachent proprement sur le tracé principal.
+    nonisolated private static func mergeRedundantSameLineChains(
+        _ chains: [[CLLocationCoordinate2D]],
+        mergeRadiusMeters: Double = 28.0,
+        parallelCosThreshold: Double = 0.65
+    ) -> [[CLLocationCoordinate2D]] {
+        guard chains.count > 1 else { return chains }
+
+        // Utiliser le tracé le plus long comme colonne vertébrale de la ligne
+        let sorted = chains.filter { $0.count >= 2 }.sorted { $0.count > $1.count }
+        guard let primary = sorted.first else { return [] }
+
+        var keptChains: [[CLLocationCoordinate2D]] = [primary]
+
+        let cellSize = 0.0005
+        struct LocalSeg {
+            let lat1, lon1, lat2, lon2: Double
+            let tx, ty: Double
+        }
+        var localGrid: [GridKey: [LocalSeg]] = [:]
+
+        func indexChain(_ chain: [CLLocationCoordinate2D]) {
+            guard chain.count >= 2 else { return }
+            for i in 0..<(chain.count - 1) {
+                let a = chain[i]
+                let b = chain[i + 1]
+                let latMid = (a.latitude + b.latitude) * 0.5
+                let latScale = max(0.01, cos(latMid * .pi / 180.0))
+                let dx = (b.longitude - a.longitude) * latScale
+                let dy = b.latitude - a.latitude
+                let len = hypot(dx, dy)
+                guard len > 1e-9 else { continue }
+                let seg = LocalSeg(
+                    lat1: a.latitude, lon1: a.longitude,
+                    lat2: b.latitude, lon2: b.longitude,
+                    tx: dx / len, ty: dy / len
+                )
+                let minIx = Int(floor(min(a.longitude, b.longitude) / cellSize))
+                let maxIx = Int(floor(max(a.longitude, b.longitude) / cellSize))
+                let minIy = Int(floor(min(a.latitude, b.latitude) / cellSize))
+                let maxIy = Int(floor(max(a.latitude, b.latitude) / cellSize))
+                for ix in minIx...maxIx {
+                    for iy in minIy...maxIy {
+                        localGrid[GridKey(ix: ix, iy: iy), default: []].append(seg)
+                    }
+                }
+            }
+        }
+
+        indexChain(primary)
+
+        for candidate in sorted.dropFirst() {
+            let n = candidate.count
+            var isShared = [Bool](repeating: false, count: n)
+            var nearestProj = [CLLocationCoordinate2D](repeating: candidate[0], count: n)
+
+            for i in 0..<n {
+                let pt = candidate[i]
+                let prevPt = candidate[max(0, i - 1)]
+                let nextPt = candidate[min(n - 1, i + 1)]
+                let latScale = max(0.01, cos(pt.latitude * .pi / 180.0))
+                let vx = (nextPt.longitude - prevPt.longitude) * latScale
+                let vy = nextPt.latitude - prevPt.latitude
+                let vLen = hypot(vx, vy)
+                guard vLen > 1e-9 else {
+                    nearestProj[i] = pt
+                    continue
+                }
+                let tx = vx / vLen
+                let ty = vy / vLen
+
+                let cx = Int(floor(pt.longitude / cellSize))
+                let cy = Int(floor(pt.latitude / cellSize))
+                var bestDist = Double.greatestFiniteMagnitude
+                var bestCoord = pt
+
+                for ix in (cx - 1)...(cx + 1) {
+                    for iy in (cy - 1)...(cy + 1) {
+                        guard let cellSegs = localGrid[GridKey(ix: ix, iy: iy)] else { continue }
+                        for seg in cellSegs {
+                            let dot = tx * seg.tx + ty * seg.ty
+                            guard abs(dot) >= parallelCosThreshold else { continue }
+                            let segDx = (seg.lon2 - seg.lon1) * latScale
+                            let segDy = seg.lat2 - seg.lat1
+                            let segPx = (pt.longitude - seg.lon1) * latScale
+                            let segPy = pt.latitude - seg.lat1
+                            let segLenSq = segDx * segDx + segDy * segDy
+                            let t = segLenSq > 0 ? max(0.0, min(1.0, (segPx * segDx + segPy * segDy) / segLenSq)) : 0.0
+                            let projLon = seg.lon1 + t * (seg.lon2 - seg.lon1)
+                            let projLat = seg.lat1 + t * (seg.lat2 - seg.lat1)
+                            let d = hypot((projLon - pt.longitude) * latScale * 111319.5, (projLat - pt.latitude) * 111319.5)
+                            if d < bestDist {
+                                bestDist = d
+                                bestCoord = CLLocationCoordinate2D(latitude: projLat, longitude: projLon)
+                            }
+                        }
+                    }
+                }
+
+                if bestDist <= mergeRadiusMeters {
+                    isShared[i] = true
+                    nearestProj[i] = bestCoord
+                } else {
+                    nearestProj[i] = pt
+                }
+            }
+
+            // Extraire uniquement les sous-tronçons réellement divergents, ancrés sur le tracé principal
+            var i = 0
+            while i < n {
+                if isShared[i] {
+                    i += 1
+                    continue
+                }
+                let start = i
+                while i < n && !isShared[i] {
+                    i += 1
+                }
+                let end = i // exclusif
+                let runLength = end - start
+                guard runLength >= 2 else { continue }
+
+                var branch: [CLLocationCoordinate2D] = []
+                branch.reserveCapacity(runLength + 2)
+                if start > 0 && isShared[start - 1] {
+                    branch.append(nearestProj[start - 1])
+                }
+                for j in start..<end {
+                    branch.append(candidate[j])
+                }
+                if end < n && isShared[end] {
+                    branch.append(nearestProj[end])
+                }
+
+                if branch.count >= 2 {
+                    keptChains.append(branch)
+                    indexChain(branch)
+                }
+            }
+        }
+
+        return keptChains
+    }
+
+    /// Clé de tri naturel pour ordonner les lignes parallèles de façon stable (1, 2, 3, 10, 11…).
+    nonisolated private static func naturalCorridorSortKey(_ key: String) -> (Int, Int, String) {
+        let parts = key.split(separator: "_", maxSplits: 1).map(String.init)
+        let code = parts.count > 1 ? parts[1] : key
+        var num = Int.max
+        var digits = ""
+        for ch in code {
+            if ch.isNumber {
+                digits.append(ch)
+            } else if !digits.isEmpty {
+                break
+            }
+        }
+        if let parsed = Int(digits) {
+            num = parsed
+        }
+        let typeRank: Int
+        switch parts.first?.lowercased() {
+        case "metro": typeRank = 0
+        case "rer": typeRank = 1
+        case "train": typeRank = 2
+        case "transilien": typeRank = 3
+        case "tram": typeRank = 4
+        case "cable": typeRank = 5
+        default: typeRank = 6
+        }
+        return (typeRank, num, key)
+    }
+
     /// Applique un décalage parallèle propre et lissé aux tronçons partagés par plusieurs lignes,
-    /// en orientant la normale de manière cohérente même si les tracés sont en sens opposé.
+    /// en fusionnant les doublons aller/retour sur la même route et en orientant la normale de façon
+    /// continue pour éviter tout croisement ou retournement brutal en sortie de couloir.
     nonisolated static func applyParallelCorridorOffsets(
         to lines: [LineTrace],
-        laneSpacingMeters: Double = 8.0,
-        snapToCorridorCenter: Bool = false
+        laneSpacingMeters: Double = 3.5,
+        snapToCorridorCenter: Bool = false,
+        useScreenSpaceLanes: Bool = false
     ) -> [LineTrace] {
         guard !lines.isEmpty else { return lines }
 
@@ -3785,7 +3990,9 @@ class MapDataService: ObservableObject {
 
         for line in lines {
             let lineKey = "\(line.type.rawValue)_\(normalizeLineKeyName(line.name, type: line.type))"
-            let chains = line.polylines.map { subdivideLongSegments(extractCoordinates(from: $0), maxStepMeters: 40.0) }
+            let rawChains = line.polylines.map { subdivideLongSegments(extractCoordinates(from: $0), maxStepMeters: 40.0) }
+            // Fusionner les tronçons aller/retour superposés d'une même ligne sur la même route
+            let chains = mergeRedundantSameLineChains(rawChains)
             preparedLines.append((line: line, key: lineKey, chains: chains))
 
             for chain in chains where chain.count >= 2 {
@@ -3823,26 +4030,31 @@ class MapDataService: ObservableObject {
         }
 
         let parallelCosThreshold = 0.72
-        let corridorRadiusMeters = 20.0
+        let corridorRadiusMeters = 32.0
 
         return Array<LineTrace>(unsafeUninitializedCapacity: preparedLines.count) { buffer, initializedCount in
             DispatchQueue.concurrentPerform(iterations: preparedLines.count) { lineIdx in
                 let entry = preparedLines[lineIdx]
                 var newPolylines: [MKPolyline] = []
                 newPolylines.reserveCapacity(entry.chains.count)
+                var newLaneOffsets: [[Float]] = []
+                newLaneOffsets.reserveCapacity(entry.chains.count)
 
                 for (chainIdx, chain) in entry.chains.enumerated() {
                     guard chain.count >= 2 else { continue }
 
                     var dxMeters = [Double](repeating: 0.0, count: chain.count)
                     var dyMeters = [Double](repeating: 0.0, count: chain.count)
+                    var laneScalars = [Double](repeating: 0.0, count: chain.count)
                     var hasAnyOffset = false
+                    var prevRefTx: Double?
+                    var prevRefTy: Double?
 
                     for i in 0..<chain.count {
                         let pt = chain[i]
                         let prevPt = chain[max(0, i - 1)]
                         let nextPt = chain[min(chain.count - 1, i + 1)]
-                        let latScale = cos(pt.latitude * .pi / 180.0)
+                        let latScale = max(0.01, cos(pt.latitude * .pi / 180.0))
 
                         let vx = (nextPt.longitude - prevPt.longitude) * latScale
                         let vy = nextPt.latitude - prevPt.latitude
@@ -3888,34 +4100,46 @@ class MapDataService: ObservableObject {
                             }
                         }
 
-                        guard !matchingLeaders.isEmpty else { continue }
+                        guard !matchingLeaders.isEmpty else {
+                            prevRefTx = nil
+                            prevRefTy = nil
+                            continue
+                        }
 
                         var sharedKeys = [entry.key]
                         sharedKeys.append(contentsOf: matchingLeaders.keys)
-                        sharedKeys.sort()
+                        sharedKeys.sort { naturalCorridorSortKey($0) < naturalCorridorSortKey($1) }
 
-                        guard let myRank = sharedKeys.firstIndex(of: entry.key),
-                              let leaderKey = sharedKeys.first else { continue }
+                        guard let myRank = sharedKeys.firstIndex(of: entry.key) else { continue }
 
-                        // Tangente de référence déterminée par le leader (sharedKeys[0]) pour orienter la normale de façon identique
-                        var refTx = tx
-                        var refTy = ty
-                        if leaderKey != entry.key, let leaderTangent = matchingLeaders[leaderKey] {
-                            refTx = leaderTangent.tx
-                            refTy = leaderTangent.ty
+                        // Orientation canonique + continuité : on aligne toutes les tangentes dans le même
+                        // demi-plan pour empêcher tout retournement brutal à 180° quand une ligne entre/sort.
+                        func canonical(_ x: Double, _ y: Double) -> (Double, Double) {
+                            if x < -1e-6 || (abs(x) <= 1e-6 && y < 0) {
+                                return (-x, -y)
+                            }
+                            return (x, y)
                         }
-
-                        // Si le leader est un autre tracé et pointe en sens inverse, inverser notre tangente locale
-                        var orientedTx = tx
-                        var orientedTy = ty
-                        if orientedTx * refTx + orientedTy * refTy < 0 {
-                            orientedTx = -orientedTx
-                            orientedTy = -orientedTy
+                        var (sumTx, sumTy) = canonical(tx, ty)
+                        for leader in matchingLeaders.values {
+                            let (lx, ly) = canonical(leader.tx, leader.ty)
+                            sumTx += lx
+                            sumTy += ly
                         }
+                        let sumLen = hypot(sumTx, sumTy)
+                        var refTx = sumLen > 1e-9 ? sumTx / sumLen : tx
+                        var refTy = sumLen > 1e-9 ? sumTy / sumLen : ty
 
-                        // Normale perpendiculaire à la tangente orientée
-                        let nx = -orientedTy
-                        let ny = orientedTx
+                        if let ptx = prevRefTx, let pty = prevRefTy, (refTx * ptx + refTy * pty) < 0 {
+                            refTx = -refTx
+                            refTy = -refTy
+                        }
+                        prevRefTx = refTx
+                        prevRefTy = refTy
+
+                        // Normale perpendiculaire à la tangente continue du corridor
+                        let nx = -refTy
+                        let ny = refTx
 
                         var centerShift = 0.0
                         if snapToCorridorCenter {
@@ -3926,24 +4150,40 @@ class MapDataService: ObservableObject {
                             centerShift = sumSigned / Double(matchingLeaders.count + 1)
                         }
 
-                        let rankOffset = (Double(myRank) - Double(sharedKeys.count - 1) / 2.0) * laneSpacingMeters
-                        let totalOffset = centerShift + rankOffset
-                        dxMeters[i] = nx * totalOffset
-                        dyMeters[i] = ny * totalOffset
+                        let count = sharedKeys.count
+                        let scalarRank = Double(myRank) - Double(count - 1) / 2.0
+                        if useScreenSpaceLanes {
+                            // En espace écran, les coordonnées restent collées sur la ligne médiane commune
+                            // et le rendu trace chaque bande exactement côte à côte (0 espace, 0 chevauchement).
+                            dxMeters[i] = nx * centerShift
+                            dyMeters[i] = ny * centerShift
+                            laneScalars[i] = scalarRank
+                        } else {
+                            let effectiveSpacing = count <= 4
+                                ? laneSpacingMeters
+                                : min(laneSpacingMeters, max(1.8, 18.0 / Double(count - 1)))
+                            let rankOffset = scalarRank * effectiveSpacing
+                            let totalOffset = centerShift + rankOffset
+                            dxMeters[i] = nx * totalOffset
+                            dyMeters[i] = ny * totalOffset
+                        }
                         hasAnyOffset = true
                     }
 
                     if hasAnyOffset {
-                        // Lissage en 4 passes des vecteurs de décalage pour une transition fluide entrée/sortie de couloir
-                        for _ in 0..<4 {
+                        // Lissage en 6 passes des vecteurs de décalage pour une transition fluide entrée/sortie de couloir
+                        for _ in 0..<6 {
                             var smoothDx = dxMeters
                             var smoothDy = dyMeters
+                            var smoothLane = laneScalars
                             for i in 1..<(chain.count - 1) {
                                 smoothDx[i] = 0.25 * dxMeters[i - 1] + 0.50 * dxMeters[i] + 0.25 * dxMeters[i + 1]
                                 smoothDy[i] = 0.25 * dyMeters[i - 1] + 0.50 * dyMeters[i] + 0.25 * dyMeters[i + 1]
+                                smoothLane[i] = 0.25 * laneScalars[i - 1] + 0.50 * laneScalars[i] + 0.25 * laneScalars[i + 1]
                             }
                             dxMeters = smoothDx
                             dyMeters = smoothDy
+                            laneScalars = smoothLane
                         }
 
                         var shiftedCoords: [CLLocationCoordinate2D] = []
@@ -3960,15 +4200,26 @@ class MapDataService: ObservableObject {
                             }
                         }
 
-                        let finalCoords = gaussianSmoothArcLength(shiftedCoords, sigmaMeters: 22.0, stepMeters: 12.0, simplifyToleranceMeters: 0.25)
-                        if finalCoords.count >= 2 {
-                            newPolylines.append(MKPolyline(coordinates: finalCoords, count: finalCoords.count))
+                        if useScreenSpaceLanes {
+                            // Conserver exactement le même nombre de sommets entre coordonnées et laneOffsets
+                            if shiftedCoords.count >= 2 {
+                                newPolylines.append(MKPolyline(coordinates: shiftedCoords, count: shiftedCoords.count))
+                                newLaneOffsets.append(laneScalars.map { Float($0) })
+                            }
+                        } else {
+                            let finalCoords = gaussianSmoothArcLength(shiftedCoords, sigmaMeters: 22.0, stepMeters: 12.0, simplifyToleranceMeters: 0.25)
+                            if finalCoords.count >= 2 {
+                                newPolylines.append(MKPolyline(coordinates: finalCoords, count: finalCoords.count))
+                                newLaneOffsets.append([])
+                            }
                         }
                     } else if chainIdx < entry.line.polylines.count {
                         newPolylines.append(entry.line.polylines[chainIdx])
+                        newLaneOffsets.append([])
                     } else {
                         let simplified = simplifyCollinearPoints(chain, toleranceMeters: 0.25)
                         newPolylines.append(MKPolyline(coordinates: simplified, count: simplified.count))
+                        newLaneOffsets.append([])
                     }
                 }
 
@@ -3978,7 +4229,8 @@ class MapDataService: ObservableObject {
                     color: entry.line.color,
                     polylines: newPolylines.isEmpty ? entry.line.polylines : newPolylines,
                     type: entry.line.type,
-                    isDashed: entry.line.isDashed
+                    isDashed: entry.line.isDashed,
+                    laneOffsets: newPolylines.isEmpty ? [] : newLaneOffsets
                 )
                 buffer.initializeElement(at: lineIdx, to: trace)
             }
@@ -4629,6 +4881,108 @@ class MapDataService: ObservableObject {
     }
 
     /// Projette chaque quai ferré sur le tracé de sa propre ligne (enrichi par les coordonnées réelles de quais CSV).
+    /// Fusionne les arrêts de bus régionaux portant le même nom lorsqu'ils sont proches (ex. aller/retour
+    /// de part et d'autre d'un boulevard) en un seul marqueur centré sur la moyenne des positions.
+    nonisolated static func mergeNearbySameNameBusStations(
+        _ stations: [MapStation],
+        maxDistanceMeters: Double = 160.0
+    ) -> [MapStation] {
+        guard stations.count > 1 else { return stations }
+
+        func normalizeStopName(_ raw: String) -> String {
+            raw.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        // Ne fusionner que les arrêts dont le nom normalisé est identique et qui sont dans le rayon
+        var bucketsByName: [String: [[MapStation]]] = [:]
+        var orderedKeys: [String] = []
+
+        for station in stations {
+            let key = normalizeStopName(station.name)
+            if bucketsByName[key] == nil {
+                orderedKeys.append(key)
+                bucketsByName[key] = [[station]]
+                continue
+            }
+            var clusters = bucketsByName[key]!
+            if let matchIdx = clusters.firstIndex(where: { cluster in
+                let ref = cluster[0].coordinate
+                let latScale = max(0.01, cos(ref.latitude * .pi / 180.0))
+                let dLon = (station.coordinate.longitude - ref.longitude) * latScale * 111319.5
+                let dLat = (station.coordinate.latitude - ref.latitude) * 111319.5
+                return hypot(dLon, dLat) <= maxDistanceMeters
+            }) {
+                clusters[matchIdx].append(station)
+            } else {
+                clusters.append([station])
+            }
+            bucketsByName[key] = clusters
+        }
+
+        var merged: [MapStation] = []
+        merged.reserveCapacity(stations.count)
+
+        for key in orderedKeys {
+            guard let clusters = bucketsByName[key] else { continue }
+            for cluster in clusters {
+                if cluster.count == 1 {
+                    merged.append(cluster[0])
+                    continue
+                }
+
+                let first = cluster[0]
+                let avgLat = cluster.reduce(0.0) { $0 + $1.coordinate.latitude } / Double(cluster.count)
+                let avgLon = cluster.reduce(0.0) { $0 + $1.coordinate.longitude } / Double(cluster.count)
+                let centerCoord = CLLocationCoordinate2D(latitude: avgLat, longitude: avgLon)
+
+                var seenLineKeys = Set<String>()
+                var mergedLines: [StationLine] = []
+                var seenPlatformIds = Set<String>()
+                var mergedPlatforms: [StopPoint] = []
+                var uicCode: String? = first.uicCode
+
+                for st in cluster {
+                    if (uicCode == nil || uicCode?.isEmpty == true),
+                       let code = st.uicCode, !code.isEmpty {
+                        uicCode = code
+                    }
+                    for line in st.lines {
+                        let lk = "\(line.type.rawValue)_\(line.name.uppercased())"
+                        if seenLineKeys.insert(lk).inserted {
+                            mergedLines.append(line)
+                        }
+                    }
+                    for p in st.platforms {
+                        if seenPlatformIds.insert(p.id).inserted {
+                            mergedPlatforms.append(p)
+                        }
+                    }
+                }
+
+                let mainType = mergedLines.max(by: { $0.type.priority < $1.type.priority })?.type ?? first.mainType
+                let isHub = mergedLines.count >= 2 || (uicCode != nil && !uicCode!.isEmpty)
+
+                merged.append(
+                    MapStation(
+                        id: first.id,
+                        name: first.name,
+                        coordinate: centerCoord,
+                        platforms: mergedPlatforms,
+                        isHub: isHub,
+                        mainType: mainType,
+                        lines: mergedLines,
+                        city: first.city,
+                        uicCode: uicCode,
+                        cityId: first.cityId
+                    )
+                )
+            }
+        }
+
+        return merged
+    }
+
     nonisolated static func snapStationsToPolylines(
         _ stations: [MapStation],
         lines: [LineTrace],
