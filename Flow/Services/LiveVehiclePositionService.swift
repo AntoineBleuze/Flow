@@ -2117,6 +2117,10 @@ nonisolated final class LiveVehiclePositionService: @unchecked Sendable {
                 since: syncParams.since,
                 epoch: syncParams.epoch
             ) else {
+                // Backoff de 10s en cas d'échec réseau/HTTP 502 pour éviter de spammer le serveur
+                self.withLock {
+                    self.lastServerLiveTrainsFetchAt = Date().addingTimeInterval(-10.0)
+                }
                 return
             }
             let now = Date()
@@ -2202,6 +2206,10 @@ nonisolated final class LiveVehiclePositionService: @unchecked Sendable {
             }
             guard let resp = await FlowServerService.shared.fetchSNCFLiveTrains(),
                   let rawTrains = resp.trains else {
+                // Backoff de 10s en cas d'échec réseau/HTTP 502 pour éviter de spammer le serveur
+                self.withLock {
+                    self.lastSNCFFetchAt = Date().addingTimeInterval(-15.0)
+                }
                 return
             }
 
