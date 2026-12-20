@@ -608,23 +608,26 @@ impl IdfTopology {
             .collect();
         line_codes.sort();
 
-        let mut result = Vec::with_capacity(60);
+        let mut result = Vec::with_capacity(530);
         let mut seen_refs = HashSet::new();
 
         for code in line_codes {
-            if result.len() >= 60 {
+            if result.len() >= 530 {
                 break;
             }
             let skel = &self.skeletons[code];
             let len = skel.ordered_stops.len();
-            // Sélectionner 2 stations espacées par ligne (1/3 et 2/3), ou 1 si courte
-            let indices: Vec<usize> = if len >= 6 {
-                vec![len / 3, (2 * len) / 3]
+            // Couverture maximale (530 stations / 60s = ~763k req/j, ~237k marge sur 1M/j)
+            let desired = if skel.mode == "metro" { 18 } else { 10 };
+            let indices: Vec<usize> = if len >= desired + 2 {
+                (1..=desired)
+                    .map(|k| (k * len) / (desired + 1))
+                    .collect()
             } else {
-                vec![len / 2]
+                (0..len).collect()
             };
             for idx in indices {
-                if result.len() >= 60 {
+                if result.len() >= 530 {
                     break;
                 }
                 let stop = &skel.ordered_stops[idx];

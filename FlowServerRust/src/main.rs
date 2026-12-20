@@ -61,7 +61,7 @@ pub(crate) const SIRI_ESTIMATED_TIMETABLE_URL: &str =
 pub(crate) const SIRI_STOP_MONITORING_URL: &str =
     "https://prim.iledefrance-mobilites.fr/marketplace/stop-monitoring";
 const SIRI_GLOBAL_INTERVAL_SECS: u64 = 62; // ~1393 req/jour (marge sous 1400/1500)
-const SIRI_UNITARY_KEY_INTERVAL_SECS: u64 = 45; // < 25% du plafond 1M/j
+const SIRI_UNITARY_KEY_INTERVAL_SECS: u64 = 60; // 530 stations/60s = ~763k/j (~237k marge sur 1M/j)
 const REFERENTIALS_SYNC_INTERVAL_SECS: u64 = 3600; // 1h
 const MAX_DEPARTURES_CACHE_ENTRIES: usize = 5000;
 const MAX_JOURNEYS_CACHE_ENTRIES: usize = 200;
@@ -3299,9 +3299,19 @@ async fn main() {
             }
             loop {
                 live_trains::siri::refresh_siri_unitary_key_stops(Arc::clone(&st)).await;
+                let adaptive_secs = {
+                    let h = Utc::now().with_timezone(&Paris).hour();
+                    if h < 5 {
+                        180 // Heure creuse nuit
+                    } else if (7..=10).contains(&h) || (17..=20).contains(&h) {
+                        45 // Heure de pointe
+                    } else {
+                        SIRI_UNITARY_KEY_INTERVAL_SECS
+                    }
+                };
                 tokio::select! {
                     _ = shutdown_rx.recv() => break,
-                    _ = tokio::time::sleep(Duration::from_secs(SIRI_UNITARY_KEY_INTERVAL_SECS)) => {}
+                    _ = tokio::time::sleep(Duration::from_secs(adaptive_secs)) => {}
                 }
             }
         });
