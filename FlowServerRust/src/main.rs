@@ -8,9 +8,12 @@ mod passkey;
 mod quota;
 mod referentials;
 mod regional;
+mod theoretical;
 mod topology;
 
+use live_trains::model::LiveStop;
 use live_trains::registry::LiveTrainsRegistry;
+use live_trains::timetable_cache::{StoredTimetable, TimetableDiskCache};
 use quota::PrimBucket;
 
 #[global_allocator]
@@ -148,13 +151,6 @@ struct ScreenMessagesCache {
     last_update: Option<String>,
 }
 
-#[allow(dead_code)]
-#[derive(Clone)]
-struct VehicleJourneyCacheEntry {
-    timestamp: u64,
-    data: Value,
-}
-
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 struct RuntimeConfig {
@@ -208,9 +204,9 @@ pub(crate) struct AppState {
     is_refreshing_screens: AtomicBool,
     is_refreshing_elevators: AtomicBool,
     pub(crate) departures: RwLock<HashMap<String, DepartureCacheEntry>>,
-    vehicle_journeys: RwLock<HashMap<String, VehicleJourneyCacheEntry>>,
     journeys_cache: RwLock<HashMap<String, (u64, Value)>>,
     pub(crate) live_trains: RwLock<LiveTrainsRegistry>,
+    pub(crate) timetable_cache: Arc<TimetableDiskCache>,
     pub(crate) live_trains_tx: broadcast::Sender<String>,
     live_trains_notify: Arc<Notify>,
     pub(crate) disruptions: RwLock<disruptions::DisruptionOverlay>,
@@ -547,13 +543,14 @@ async fn auto_refresh(state: Arc<AppState>) {
         let full_bytes = Bytes::from(
             serde_json::to_vec(&json!({ "disruptions": &all_disruptions })).unwrap_or_default(),
         );
-        let arc_disruptions: Vec<Arc<Value>> = all_disruptions.into_iter().map(Arc::new).collect();
+        // En RAM, ne conserver que la version allégée pour enrich_itinerary (la version REST complète est déjà dans full_bytes)
         let push_payload = json!({
             "type": "traffic_update",
             "timestamp": now_iso_clone,
-            "data": { "disruptions": slim },
+            "data": { "disruptions": &slim },
         })
         .to_string();
+        let arc_disruptions: Vec<Arc<Value>> = slim.into_iter().map(Arc::new).collect();
         (arc_disruptions, full_bytes, push_payload)
     })
     .await
@@ -605,6 +602,14 @@ async fn refresh_screen_messages(state: Arc<AppState>) {
         return;
     }
 
+    let qb = quota::bucket(PrimBucket::SiriGeneralMessage);
+    let req_ms = now_ms();
+    if let Err(err) = qb.try_acquire(req_ms) {
+        state.log("WARN", &format!("⚠️ [Écrans] {}", err)).await;
+        state.is_refreshing_screens.store(false, Ordering::SeqCst);
+        return;
+    }
+
     let res = state
         .http
         .get(SCREEN_MESSAGES_URL)
@@ -614,73 +619,80 @@ async fn refresh_screen_messages(state: Arc<AppState>) {
         .await;
 
     match res {
-        Ok(resp) if resp.status().is_success() => {
-            if let Ok(json_val) = resp.json::<Value>().await {
-                let mut parsed = Vec::new();
-                if let Some(deliveries) = json_val
-                    .pointer("/Siri/ServiceDelivery/GeneralMessageDelivery")
-                    .and_then(|v| v.as_array())
-                {
-                    for del in deliveries {
-                        if let Some(infos) = del.get("InfoMessage").and_then(|v| v.as_array()) {
-                            for item in infos {
-                                let id = item
-                                    .pointer("/InfoMessageIdentifier/value")
-                                    .or_else(|| item.get("ItemIdentifier"))
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or_default();
-                                let channel = item
-                                    .pointer("/InfoChannelRef/value")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("Information");
-                                let text = item
-                                    .pointer("/Content/Message/0/MessageText/value")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or_default();
-                                if text.is_empty() {
-                                    continue;
+        Ok(resp) => {
+            let resp_ms = now_ms();
+            qb.record_headers(resp.headers(), resp_ms);
+            let status = resp.status();
+            if status.is_success() {
+                if let Ok(json_val) = resp.json::<Value>().await {
+                    qb.record_success();
+                    let mut parsed = Vec::new();
+                    if let Some(deliveries) = json_val
+                        .pointer("/Siri/ServiceDelivery/GeneralMessageDelivery")
+                        .and_then(|v| v.as_array())
+                    {
+                        for del in deliveries {
+                            if let Some(infos) = del.get("InfoMessage").and_then(|v| v.as_array()) {
+                                for item in infos {
+                                    let id = item
+                                        .pointer("/InfoMessageIdentifier/value")
+                                        .or_else(|| item.get("ItemIdentifier"))
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or_default();
+                                    let channel = item
+                                        .pointer("/InfoChannelRef/value")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("Information");
+                                    let text = item
+                                        .pointer("/Content/Message/0/MessageText/value")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or_default();
+                                    if text.is_empty() {
+                                        continue;
+                                    }
+                                    let line_id = extract_line_code_from_gm(item);
+                                    parsed.push(json!({
+                                        "id": id,
+                                        "lineId": line_id,
+                                        "channel": channel,
+                                        "recordedAt": item.get("RecordedAtTime"),
+                                        "validUntil": item.get("ValidUntilTime"),
+                                        "text": text,
+                                    }));
                                 }
-                                let line_id = extract_line_code_from_gm(item);
-                                parsed.push(json!({
-                                    "id": id,
-                                    "lineId": line_id,
-                                    "channel": channel,
-                                    "recordedAt": item.get("RecordedAtTime"),
-                                    "validUntil": item.get("ValidUntilTime"),
-                                    "text": text,
-                                }));
                             }
                         }
                     }
+                    let count = parsed.len();
+                    let now_iso = Utc::now().to_rfc3339();
+                    let bytes = Bytes::from(
+                        serde_json::to_vec(&json!({
+                            "timestamp": now_iso,
+                            "count": count,
+                            "messages": &parsed,
+                        }))
+                        .unwrap_or_default(),
+                    );
+                    {
+                        let mut sc = state.screen_messages.write().await;
+                        sc.messages = parsed;
+                        sc.serialized_rest = Some(bytes);
+                        sc.timestamp = now_ms();
+                        sc.last_update = Some(now_iso);
+                    }
+                    state
+                        .log("INFO", &format!("📺 [Écrans] {} messages récupérés", count))
+                        .await;
                 }
-                let count = parsed.len();
-                let now_iso = Utc::now().to_rfc3339();
-                let bytes = Bytes::from(
-                    serde_json::to_vec(&json!({
-                        "timestamp": now_iso,
-                        "count": count,
-                        "messages": &parsed,
-                    }))
-                    .unwrap_or_default(),
-                );
-                {
-                    let mut sc = state.screen_messages.write().await;
-                    sc.messages = parsed;
-                    sc.serialized_rest = Some(bytes);
-                    sc.timestamp = now_ms();
-                    sc.last_update = Some(now_iso);
-                }
+            } else {
+                qb.record_failure(status.as_u16(), resp_ms);
                 state
-                    .log("INFO", &format!("📺 [Écrans] {} messages récupérés", count))
+                    .log("WARN", &format!("⚠️ [Écrans] HTTP {}", status))
                     .await;
             }
         }
-        Ok(resp) => {
-            state
-                .log("WARN", &format!("⚠️ [Écrans] HTTP {}", resp.status()))
-                .await;
-        }
         Err(e) => {
+            qb.record_failure(0, now_ms());
             state
                 .log("WARN", &format!("⚠️ [Écrans] Erreur réseau: {}", e))
                 .await;
@@ -925,19 +937,82 @@ async fn refresh_stop(state: &Arc<AppState>, stop_id: &str) {
         return;
     }
 
-    match live_trains::siri::fetch_siri_unitary_stop(state, stop_id).await {
-        Ok(deps) => {
-            let arc_deps: Vec<Arc<Value>> = deps.into_iter().map(Arc::new).collect();
-            update_cache(state, stop_id, arc_deps).await;
+    let Some(monitoring_ref) = live_trains::siri::to_siri_monitoring_ref(stop_id) else {
+        return;
+    };
+
+    let now = now_ms();
+    let topo = topology::idf_topology();
+    let mut deps: Vec<Value> = Vec::new();
+    let mut siri_ok = false;
+
+    match live_trains::siri::fetch_siri_unitary_stop(state, &monitoring_ref).await {
+        Ok(visits) => {
+            siri_ok = true;
+            deps = live_trains::siri::siri_visits_to_navitia_departures(&visits, stop_id, topo);
+
+            // Alimenter aussi le registre LiveTrains + cache disque fiches horaires sans requête supplémentaire
+            let st_clone = Arc::clone(state);
+            let visits_for_trains: Vec<(Option<String>, Value)> =
+                visits.into_iter().map(|v| (None, v)).collect();
+            tokio::spawn(async move {
+                live_trains::siri::ingest_unitary_visits_into_live_trains(
+                    &st_clone,
+                    visits_for_trains,
+                    now,
+                )
+                .await;
+            });
         }
         Err(err) => {
             state
                 .log("WARN", &format!("⚠️ [SIRI Unitary] {}: {}", stop_id, err))
                 .await;
-            let has_existing = state.departures.read().await.contains_key(stop_id);
-            if !has_existing {
-                update_cache(state, stop_id, Vec::new()).await;
+        }
+    }
+
+    // Fallback horaires théoriques pour toute ligne/direction absente du temps réel
+    if let Some(sched) = theoretical::theoretical_schedule() {
+        let mut covered: HashSet<(String, String)> = HashSet::new();
+        let mut resolved_stop_name: Option<String> = topo.stop_name_by_id(stop_id).map(|s| s.to_string());
+        for d in &deps {
+            let line = d
+                .pointer("/display_informations/label")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_uppercase();
+            let dir = d
+                .pointer("/display_informations/direction")
+                .and_then(|v| v.as_str())
+                .map(topology::normalize_stop_name)
+                .unwrap_or_default();
+            if !line.is_empty() && !dir.is_empty() {
+                covered.insert((line, dir));
             }
+            if resolved_stop_name.is_none() {
+                if let Some(sn) = d.pointer("/stop_point/name").and_then(|v| v.as_str()) {
+                    if !sn.trim().is_empty() {
+                        resolved_stop_name = Some(sn.to_string());
+                    }
+                }
+            }
+        }
+        if let Some(stop_name) = resolved_stop_name {
+            let theo_deps = sched.lookup_departures(&stop_name, now, &covered, 24);
+            if !theo_deps.is_empty() {
+                deps.extend(theo_deps);
+            }
+        }
+    }
+
+    if siri_ok || !deps.is_empty() {
+        let arc_deps: Vec<Arc<Value>> = deps.into_iter().map(Arc::new).collect();
+        update_cache(state, stop_id, arc_deps).await;
+    } else {
+        let has_existing = state.departures.read().await.contains_key(stop_id);
+        if !has_existing {
+            update_cache(state, stop_id, Vec::new()).await;
         }
     }
 
@@ -1125,6 +1200,12 @@ async fn save_persistent_cache(state: &Arc<AppState>) {
         purged = before.saturating_sub(cache.len());
         snapshot = cache.clone();
     }
+
+    {
+        let mut jc = state.journeys_cache.write().await;
+        jc.retain(|_, (ts, _)| now.saturating_sub(*ts) < 60_000);
+    }
+    let _expired_tt = state.timetable_cache.remove_expired(now).await;
 
     let snapshot_len = snapshot.len();
     let json_res = tokio::task::spawn_blocking(move || serde_json::to_vec(&snapshot)).await;
@@ -1627,18 +1708,22 @@ async fn get_health(State(state): State<Arc<AppState>>) -> Json<Value> {
         "empty".to_string()
     };
     let live_trains_count = state.live_trains.read().await.active_count(now_ms());
+    let timetables_cached = state.timetable_cache.count().await;
+    let now = now_ms();
     Json(json!({
         "status": "ok",
         "engine": "rust",
         "timestamp": Utc::now().to_rfc3339(),
         "connectedClients": state.connected_clients.load(Ordering::SeqCst),
         "live_trains_count": live_trains_count,
+        "timetables_cached_on_disk": timetables_cached,
         "lastUpdate": tc.last_full_update.clone().unwrap_or_else(|| "pas encore".to_string()),
         "cacheAge": cache_age,
         "trafficInterval": format!("{}s", cfg.traffic_refresh_secs),
         "globalRailInterval": format!("{}s", cfg.global_rail_interval_secs),
         "activeRefreshInterval": format!("{}s", cfg.active_refresh_secs),
-        "quotas": quota::all_quotas_snapshot(now_ms()),
+        "quotas": quota::all_quotas_snapshot(now),
+        "regional_quotas": state.regional.quotas_snapshot(now),
         "referentials": state.referentials.status_snapshot(),
     }))
 }
@@ -1799,6 +1884,7 @@ async fn get_admin_status(
     let active_subscriptions = state.active_stop_counts.lock().await.len();
     let elevators_total = state.elevators.read().await.total_lifts;
     let live_trains_count = state.live_trains.read().await.active_count(now_ms());
+    let timetables_cached_on_disk = state.timetable_cache.count().await;
     let logs: Vec<String> = state.logs.lock().await.iter().cloned().collect();
     let passkeys: Vec<Value> = state
         .passkeys
@@ -1807,11 +1893,13 @@ async fn get_admin_status(
         .iter()
         .map(|p| json!({ "id": p.id, "label": p.label, "created_at": p.created_at }))
         .collect();
+    let now = now_ms();
 
     Ok(Json(json!({
         "config": cfg,
         "passkeys": passkeys,
-        "quotas": quota::all_quotas_snapshot(now_ms()),
+        "quotas": quota::all_quotas_snapshot(now),
+        "regional_quotas": state.regional.quotas_snapshot(now),
         "referentials": state.referentials.status_snapshot(),
         "stats": {
             "connected_clients": state.connected_clients.load(Ordering::SeqCst),
@@ -1821,6 +1909,7 @@ async fn get_admin_status(
             "active_subscriptions": active_subscriptions,
             "elevators_total": elevators_total,
             "live_trains_count": live_trains_count,
+            "timetables_cached_on_disk": timetables_cached_on_disk,
             "cache_age": cache_age,
         },
         "logs": logs,
@@ -2396,8 +2485,11 @@ fn parse_navitia_vehicle_journey(raw: &Value, fallback_vj_id: &str) -> Value {
 }
 
 pub(crate) async fn fetch_or_get_vehicle_journey(state: &Arc<AppState>, vj_id: &str, _force: bool) -> Option<Value> {
-    let cache = state.vehicle_journeys.read().await;
-    cache.get(vj_id).map(|entry| entry.data.clone())
+    state
+        .timetable_cache
+        .get_json(vj_id, now_ms())
+        .await
+        .map(|arc| (*arc).clone())
 }
 
 #[derive(Deserialize, Default)]
@@ -2816,12 +2908,63 @@ async fn get_sncf_elevators(
     Json(state.regional.fetch_sncf_elevators(&uic).await)
 }
 
+fn regional_payload_to_timetables(payload: &regional::ServerLiveTrainsPayload, now: u64) -> Vec<StoredTimetable> {
+    payload
+        .trains
+        .iter()
+        .filter(|t| t.stops.len() >= 2)
+        .map(|t| {
+            let stops: Vec<LiveStop> = t
+                .stops
+                .iter()
+                .map(|s| LiveStop {
+                    id: s.id.clone(),
+                    stop_area_id: s.stop_area_id.clone(),
+                    name: s.name.clone(),
+                    lat: s.lat,
+                    lon: s.lon,
+                    arrival_time: s.arrival_time.clone(),
+                    departure_time: s.departure_time.clone(),
+                    base_arrival_time: s.base_arrival_time.clone(),
+                    base_departure_time: s.base_departure_time.clone(),
+                    skipped_stop: s.skipped_stop.unwrap_or(false),
+                    deleted_stop: s.deleted_stop.unwrap_or(false),
+                })
+                .collect();
+            let fp = live_trains::validator::compute_train_fingerprint(t.mission_code.as_deref(), &stops);
+            StoredTimetable {
+                id: t.vehicle_journey_id.clone(),
+                live_id: t.id.clone(),
+                line_code: t.line_code.clone(),
+                transport_type: t.transport_type.clone(),
+                name: Some(t.line_code.clone()),
+                headsign: t.mission_code.clone().or_else(|| Some(t.terminus_name.clone())),
+                origin_name: t.origin_name.clone(),
+                terminus_name: t.terminus_name.clone(),
+                expires_at_ms: t.expires_at_ms.unwrap_or(now + 120_000),
+                updated_at_ms: now,
+                fingerprint: fp,
+                stops,
+            }
+        })
+        .collect()
+}
+
 async fn get_regional_live_trains(
     State(state): State<Arc<AppState>>,
     AxumPath(city): AxumPath<String>,
 ) -> impl IntoResponse {
     match state.regional.fetch_city_live_trains(&city).await {
-        Ok(payload) => (StatusCode::OK, Json(json!(payload))).into_response(),
+        Ok(payload) => {
+            let timetables = regional_payload_to_timetables(&payload, now_ms());
+            if !timetables.is_empty() {
+                let tc = Arc::clone(&state.timetable_cache);
+                tokio::spawn(async move {
+                    tc.put_batch(timetables).await;
+                });
+            }
+            (StatusCode::OK, Json(json!(payload))).into_response()
+        }
         Err(err) => (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": err })),
@@ -2831,7 +2974,51 @@ async fn get_regional_live_trains(
 }
 
 async fn get_sncf_live_trains(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    Json(state.regional.fetch_sncf_live_trains().await)
+    let payload = state.regional.fetch_sncf_live_trains().await;
+    let timetables = regional_payload_to_timetables(&payload, now_ms());
+    if !timetables.is_empty() {
+        let tc = Arc::clone(&state.timetable_cache);
+        tokio::spawn(async move {
+            tc.put_batch(timetables).await;
+        });
+    }
+    Json(payload)
+}
+
+async fn refresh_theoretical_live_trains(state: &Arc<AppState>) {
+    let Some(sched) = theoretical::theoretical_schedule() else {
+        return;
+    };
+    let now = now_ms();
+    let overlay = state.disruptions.read().await.clone();
+    let pairs = sched.active_trains(now, &overlay);
+    if pairs.is_empty() {
+        return;
+    }
+
+    let mut recs = Vec::with_capacity(pairs.len());
+    let mut timetables = Vec::with_capacity(pairs.len());
+    for (r, tt) in pairs {
+        recs.push(r);
+        timetables.push(tt);
+    }
+
+    let _ = state.timetable_cache.put_batch(timetables).await;
+
+    let topo = topology::idf_topology();
+    let delta = {
+        let mut reg = state.live_trains.write().await;
+        reg.reconcile_source_with_overlay(
+            live_trains::model::TrainSource::Theoretical,
+            recs,
+            now,
+            topo,
+            &overlay,
+        )
+    };
+    if !delta.is_empty() {
+        let _ = state.live_trains_tx.send(delta.to_ws_payload());
+    }
 }
 
 #[tokio::main]
@@ -2881,6 +3068,8 @@ async fn main() {
     let regional_state = Arc::new(regional::RegionalState::new(http_client.clone(), regional_keys));
     let lm_studio_state = Arc::new(lm_studio::LmStudioState::new(http_client.clone()));
     let referentials_state = Arc::new(referentials::ReferentialsState::new(cache_dir.join("referentials")));
+    let timetable_cache = Arc::new(TimetableDiskCache::new(cache_dir.join("timetables")));
+    let restored_tt = timetable_cache.init_from_disk(now_ms()).await;
 
     let state = Arc::new(AppState {
         http: http_client,
@@ -2903,9 +3092,9 @@ async fn main() {
         is_refreshing_screens: AtomicBool::new(false),
         is_refreshing_elevators: AtomicBool::new(false),
         departures: RwLock::new(HashMap::new()),
-        vehicle_journeys: RwLock::new(HashMap::new()),
         journeys_cache: RwLock::new(HashMap::new()),
         live_trains: RwLock::new(LiveTrainsRegistry::new(now_ms())),
+        timetable_cache,
         live_trains_tx,
         live_trains_notify,
         disruptions: RwLock::new(disruptions::DisruptionOverlay::default()),
@@ -2930,8 +3119,8 @@ async fn main() {
         .log(
             "INFO",
             &format!(
-                "🚀 FlowServer (Rust) démarré sur 0.0.0.0:{} ({} ascenseurs chargés)",
-                port, total_lifts
+                "🚀 FlowServer (Rust) démarré sur 0.0.0.0:{} ({} ascenseurs, {} fiches horaires disque)",
+                port, total_lifts, restored_tt
             ),
         )
         .await;
@@ -3045,18 +3234,24 @@ async fn main() {
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(5));
             interval.tick().await;
+            let mut tick_count = 0u64;
             loop {
                 tokio::select! {
                     _ = shutdown_rx.recv() => break,
                     _ = interval.tick() => {
+                        let now = now_ms();
                         let maybe_delta = {
                             let mut reg = st.live_trains.write().await;
-                            reg.prune_expired(now_ms())
+                            reg.prune_expired(now)
                         };
                         if let Some(delta) = maybe_delta {
                             if !delta.is_empty() {
                                 let _ = st.live_trains_tx.send(delta.to_ws_payload());
                             }
+                        }
+                        tick_count += 1;
+                        if tick_count % 12 == 0 {
+                            let _ = st.timetable_cache.remove_expired(now).await;
                         }
                     }
                 }
@@ -3072,10 +3267,15 @@ async fn main() {
                 live_trains::siri::refresh_siri_global(Arc::clone(&st)).await;
             }
             loop {
-                let enabled = st.config.read().await.siri_global_enabled;
+                let (enabled, configured_secs) = {
+                    let c = st.config.read().await;
+                    (c.siri_global_enabled, c.siri_global_interval_secs)
+                };
                 let paris_hour = Utc::now().with_timezone(&Paris).hour();
                 let jitter_secs = rand::random::<u64>() % 5;
-                let secs = quota::siri_global_interval_secs_for_paris_hour(paris_hour) + jitter_secs;
+                let secs =
+                    quota::effective_siri_global_interval_secs(configured_secs, paris_hour)
+                        + jitter_secs;
                 tokio::select! {
                     _ = shutdown_rx.recv() => break,
                     _ = tokio::time::sleep(Duration::from_secs(secs)) => {
@@ -3124,7 +3324,7 @@ async fn main() {
             }
         });
     }
-    // Tâche de maintien du registre des trains en circulation (0 appel HTTP Navitia)
+    // Tâche de maintien de la flotte théorique + fiches horaires sur disque (0 appel API)
     {
         let st = Arc::clone(&state);
         let mut shutdown_rx = st.shutdown_tx.subscribe();
@@ -3134,13 +3334,14 @@ async fn main() {
                 _ = tokio::time::sleep(Duration::from_secs(2)) => {}
             }
             live_trains::navitia::refresh_navitia_live_trains(Arc::clone(&st)).await;
+            refresh_theoretical_live_trains(&st).await;
             loop {
                 tokio::select! {
                     _ = shutdown_rx.recv() => break,
                     _ = tokio::time::sleep(Duration::from_secs(30)) => {}
                     _ = st.live_trains_notify.notified() => {}
                 }
-                live_trains::navitia::refresh_navitia_live_trains(Arc::clone(&st)).await;
+                refresh_theoretical_live_trains(&st).await;
             }
         });
     }

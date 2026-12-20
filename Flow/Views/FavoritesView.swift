@@ -191,14 +191,7 @@ struct FavoriteLineRow: View {
                     .opacity(0.6)
                 
                 if isLoading && departures.isEmpty {
-                    HStack(spacing: 8) {
-                        ProgressView()
-                            .scaleEffect(0.8)
-                        Text("Chargement des prochains départs...")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-                    .padding(.vertical, 2)
+                    InlineDeparturesSkeletonView()
                 } else if departures.isEmpty {
                     HStack(spacing: 6) {
                         Image(systemName: "clock")
@@ -214,33 +207,40 @@ struct FavoriteLineRow: View {
                     VStack(alignment: .leading, spacing: 8) {
                         ForEach(grouped) { group in
                             HStack(alignment: .firstTextBaseline) {
-                                Text(group.direction)
-                                    .font(.subheadline)
-                                    .foregroundColor(.primary)
-                                    .lineLimit(1)
+                                ElasticMarqueeText(
+                                    text: group.direction,
+                                    font: .subheadline,
+                                    color: .primary
+                                )
                                 
                                 Spacer()
                                 
                                 HStack(spacing: 6) {
                                     // Live pulsing indicator
-                                    Circle()
-                                        .fill(LiquidGlassTheme.liveGreen(for: colorScheme))
-                                        .frame(width: 6, height: 6)
+                                    LivePulseIndicator(
+                                        isLive: true,
+                                        color: LiquidGlassTheme.liveGreen(for: colorScheme),
+                                        size: 6
+                                    )
                                     
                                     HStack(spacing: 4) {
                                         ForEach(Array(group.times.enumerated()), id: \.offset) { tIndex, minuteValue in
+                                            let isImminent = minuteValue <= 0
+                                            let displayText = isImminent ? "À l'approche" : "\(minuteValue) min"
                                             HStack(spacing: 0) {
-                                                Text("\(minuteValue)")
-                                                    .contentTransition(.numericText())
-                                                    .animation(.spring(duration: 0.2), value: minuteValue)
-                                                Text(" min")
+                                                FlowCountdownText(
+                                                    text: displayText,
+                                                    isImminent: isImminent,
+                                                    font: .system(.subheadline, design: .rounded).bold(),
+                                                    color: LiquidGlassTheme.liveGreen(for: colorScheme)
+                                                )
                                                 if tIndex < group.times.count - 1 {
                                                     Text(", ")
+                                                        .font(.system(.subheadline, design: .rounded))
+                                                        .fontWeight(.bold)
+                                                        .foregroundColor(LiquidGlassTheme.liveGreen(for: colorScheme))
                                                 }
                                             }
-                                            .font(.system(.subheadline, design: .rounded))
-                                            .fontWeight(.bold)
-                                            .foregroundColor(LiquidGlassTheme.liveGreen(for: colorScheme))
                                         }
                                     }
                                 }

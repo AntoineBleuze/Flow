@@ -293,7 +293,9 @@ nonisolated struct TrafficInfo: Identifiable, Sendable {
     /// Libellé lisible de l'heure et date de reprise estimée
     var resumptionDescription: String? {
         guard let endTime else { return nil }
-        let calendar = Calendar.current
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.locale = Locale(identifier: "fr_FR")
+        calendar.timeZone = TimeZone(identifier: "Europe/Paris") ?? .current
         let timeStr = DateFormat.shortTime.string(from: endTime)
         if calendar.isDateInToday(endTime) {
             return "Reprise estimée aujourd'hui à \(timeStr)"
@@ -302,7 +304,7 @@ nonisolated struct TrafficInfo: Identifiable, Sendable {
         } else {
             let dateFormatter = DateFormatter()
             dateFormatter.locale = Locale(identifier: "fr_FR")
-            dateFormatter.timeZone = TimeZone(identifier: "Europe/Paris")
+            dateFormatter.timeZone = calendar.timeZone
             dateFormatter.dateFormat = "d MMM"
             let dateStr = dateFormatter.string(from: endTime)
             return "Reprise estimée le \(dateStr) à \(timeStr)"

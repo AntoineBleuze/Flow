@@ -15,6 +15,7 @@ pub enum PrimBucket {
     Iboo,           //        10/j, local_limit=      8, reserve=     1
     Icar,           //       100/j, local_limit=     80, reserve=     5
     Ilico,          //        10/j, local_limit=      8, reserve=     1
+    SiriGeneralMessage, // 20_000/j, local_limit= 16_000, reserve= 1_000
 }
 
 impl PrimBucket {
@@ -28,6 +29,7 @@ impl PrimBucket {
             Self::Iboo => "IBOO",
             Self::Icar => "ICAR",
             Self::Ilico => "ILICO",
+            Self::SiriGeneralMessage => "SIRI GeneralMessage",
         }
     }
 
@@ -41,6 +43,7 @@ impl PrimBucket {
             Self::Iboo => 10,
             Self::Icar => 100,
             Self::Ilico => 10,
+            Self::SiriGeneralMessage => 20_000,
         }
     }
 
@@ -54,6 +57,7 @@ impl PrimBucket {
             Self::Iboo => 8,
             Self::Icar => 80,
             Self::Ilico => 8,
+            Self::SiriGeneralMessage => 16_000,
         }
     }
 
@@ -67,6 +71,7 @@ impl PrimBucket {
             Self::Iboo => 1,
             Self::Icar => 5,
             Self::Ilico => 1,
+            Self::SiriGeneralMessage => 1_000,
         }
     }
 }
@@ -250,6 +255,7 @@ static BUCKET_SIRI_LINE: QuotaBucket = QuotaBucket::new(PrimBucket::SiriLine);
 static BUCKET_IBOO: QuotaBucket = QuotaBucket::new(PrimBucket::Iboo);
 static BUCKET_ICAR: QuotaBucket = QuotaBucket::new(PrimBucket::Icar);
 static BUCKET_ILICO: QuotaBucket = QuotaBucket::new(PrimBucket::Ilico);
+static BUCKET_SIRI_GENERAL_MESSAGE: QuotaBucket = QuotaBucket::new(PrimBucket::SiriGeneralMessage);
 
 pub fn bucket(kind: PrimBucket) -> &'static QuotaBucket {
     match kind {
@@ -261,6 +267,7 @@ pub fn bucket(kind: PrimBucket) -> &'static QuotaBucket {
         PrimBucket::Iboo => &BUCKET_IBOO,
         PrimBucket::Icar => &BUCKET_ICAR,
         PrimBucket::Ilico => &BUCKET_ILICO,
+        PrimBucket::SiriGeneralMessage => &BUCKET_SIRI_GENERAL_MESSAGE,
     }
 }
 
@@ -276,6 +283,7 @@ pub fn all_quotas_snapshot(now_ms: u64) -> Value {
         "iboo": bucket(PrimBucket::Iboo).snapshot(now_ms),
         "icar": bucket(PrimBucket::Icar).snapshot(now_ms),
         "ilico": bucket(PrimBucket::Ilico).snapshot(now_ms),
+        "siriGeneralMessage": bucket(PrimBucket::SiriGeneralMessage).snapshot(now_ms),
         // Alias rétrocompatibles
         "navitiaTraffic": info_trafic_v2,
         "navitiaGeneral": navitia_generic,
@@ -289,6 +297,15 @@ pub fn siri_global_interval_secs_for_paris_hour(hour: u32) -> u64 {
         180
     } else {
         62
+    }
+}
+
+/// Applique la config admin tout en garantissant le respect strict du plafond SIRI Global (1320/1500 req/j).
+pub fn effective_siri_global_interval_secs(configured_secs: u64, paris_hour: u32) -> u64 {
+    if (1..5).contains(&paris_hour) {
+        configured_secs.max(180)
+    } else {
+        configured_secs.max(60)
     }
 }
 
@@ -391,10 +408,19 @@ mod tests {
             "iboo",
             "icar",
             "ilico",
+            "siriGeneralMessage",
             "navitiaTraffic",
             "navitiaGeneral",
         ] {
             assert!(snap.get(key).is_some(), "missing key {}", key);
         }
+    }
+
+    #[test]
+    fn test_effective_siri_global_interval_enforces_safe_floor() {
+        assert_eq!(effective_siri_global_interval_secs(15, 12), 60);
+        assert_eq!(effective_siri_global_interval_secs(90, 12), 90);
+        assert_eq!(effective_siri_global_interval_secs(60, 2), 180);
+        assert_eq!(effective_siri_global_interval_secs(240, 3), 240);
     }
 }

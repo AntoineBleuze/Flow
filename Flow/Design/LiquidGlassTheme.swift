@@ -23,20 +23,38 @@ public struct LiquidGlassInteractiveButtonStyle: ButtonStyle {
     }
     
     public func makeBody(configuration: Configuration) -> some View {
-        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        
-        configuration.label
-            .contentShape(shape)
-            .background {
-                if let tint = tintColor {
-                    shape.fill(tint.opacity(isProminent ? 0.32 : 0.14))
-                } else if isProminent {
-                    shape.fill(Color.accentColor.opacity(0.22))
+        InteractiveButtonBody(
+            configuration: configuration,
+            cornerRadius: cornerRadius,
+            isProminent: isProminent,
+            tintColor: tintColor
+        )
+    }
+
+    private struct InteractiveButtonBody: View {
+        let configuration: Configuration
+        let cornerRadius: CGFloat
+        let isProminent: Bool
+        let tintColor: Color?
+
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+        var body: some View {
+            let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+
+            configuration.label
+                .contentShape(shape)
+                .background {
+                    if let tint = tintColor {
+                        shape.fill(tint.opacity(isProminent ? 0.32 : 0.14))
+                    } else if isProminent {
+                        shape.fill(Color.accentColor.opacity(0.22))
+                    }
                 }
-            }
-            .glassEffect(.regular.interactive(), in: shape)
-            .scaleEffect(configuration.isPressed ? 0.96 : 1.0)
-            .animation(.spring(response: 0.25, dampingFraction: 0.72), value: configuration.isPressed)
+                .glassEffect(.regular.interactive(), in: shape)
+                .scaleEffect(reduceMotion ? 1.0 : (configuration.isPressed ? 0.96 : 1.0))
+                .animation(FlowMotion.resolved(FlowMotion.snappy, reduceMotion: reduceMotion), value: configuration.isPressed)
+        }
     }
 }
 
@@ -49,18 +67,29 @@ public struct LiquidGlassPillButtonStyle: ButtonStyle {
     }
     
     public func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
-            .background {
-                if let bg = backgroundColor {
-                    Capsule().fill(bg)
+        PillButtonBody(configuration: configuration, backgroundColor: backgroundColor)
+    }
+
+    private struct PillButtonBody: View {
+        let configuration: Configuration
+        let backgroundColor: Color?
+
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+        var body: some View {
+            configuration.label
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background {
+                    if let bg = backgroundColor {
+                        Capsule().fill(bg)
+                    }
                 }
-            }
-            .glassEffect(.regular.interactive(), in: Capsule())
-            .scaleEffect(configuration.isPressed ? 0.96 : 1.0)
-            .animation(.spring(response: 0.22, dampingFraction: 0.7), value: configuration.isPressed)
-            .sensoryFeedback(.impact(weight: .medium), trigger: configuration.isPressed)
+                .glassEffect(.regular.interactive(), in: Capsule())
+                .scaleEffect(reduceMotion ? 1.0 : (configuration.isPressed ? 0.96 : 1.0))
+                .animation(FlowMotion.resolved(FlowMotion.snappy, reduceMotion: reduceMotion), value: configuration.isPressed)
+                .flowHaptic(.impactMedium, trigger: configuration.isPressed)
+        }
     }
 }
 

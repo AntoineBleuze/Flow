@@ -256,6 +256,11 @@ struct LineSchematicPlanView: View {
     }
     
     private func loadLocalData() {
+        guard line.cityId == .paris else {
+            self.lineData = nil
+            self.isLoading = false
+            return
+        }
         self.lineData = LocalDataService.shared.getLineData(type: line.type, lineId: line.lineId)
         self.isLoading = false
     }
@@ -307,6 +312,7 @@ struct SchematicTrackSegment: View {
     var externalTopUnderConstruction: Bool = false
     var externalBottomUnderConstruction: Bool = false
     var idPrefix: String? = nil
+    @Environment(\.colorScheme) private var colorScheme
     
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -372,12 +378,13 @@ struct SchematicTrackSegment: View {
                                 .fixedSize(horizontal: true, vertical: false)
                             
                             if isUnderConstruction {
+                                let readableLine = FlowTheme.readableColor(lineColor, for: colorScheme)
                                 Text("En travaux")
                                     .font(.system(size: 10, weight: .semibold, design: .rounded))
-                                    .foregroundColor(lineColor)
+                                    .foregroundColor(readableLine)
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 2)
-                                    .background(lineColor.opacity(0.12), in: Capsule())
+                                    .background(readableLine.opacity(0.14), in: Capsule())
                             }
                             
                             if isAffected {
@@ -479,6 +486,7 @@ struct SchematicMergeView: View {
     var severityIcon: String = "exclamationmark.triangle.fill"
     var normalOpacity: Double = 1.0
     var trunkFirstAffected: Bool = false
+    @Environment(\.colorScheme) private var colorScheme
     
     var body: some View {
         let branchesSpan = CGFloat(branches.count) * branchWidth
@@ -491,12 +499,13 @@ struct SchematicMergeView: View {
                 ForEach(Array(branches.enumerated()), id: \.offset) { bIndex, branch in
                     VStack(alignment: .leading, spacing: 0) {
                         // Branch Direction Badge
+                        let readableLine = FlowTheme.readableColor(lineColor, for: colorScheme)
                         Text(branch.name)
                             .font(.system(size: 11, weight: .bold, design: .rounded))
-                            .foregroundColor(lineColor)
+                            .foregroundColor(readableLine)
                             .padding(.horizontal, 9)
                             .padding(.vertical, 4)
-                            .background(lineColor.opacity(0.14), in: Capsule())
+                            .background(readableLine.opacity(0.16), in: Capsule())
                             .padding(.bottom, 8)
                         
                         ForEach(Array(branch.stations.enumerated()), id: \.offset) { sIndex, station in
@@ -618,6 +627,7 @@ struct SchematicForkView: View {
     var severityIcon: String = "exclamationmark.triangle.fill"
     var normalOpacity: Double = 1.0
     var trunkLastAffected: Bool = false
+    @Environment(\.colorScheme) private var colorScheme
     
     var body: some View {
         let branchesSpan = CGFloat(branches.count) * branchWidth
@@ -729,12 +739,13 @@ struct SchematicForkView: View {
                         }
                         
                         // Branch Direction Badge at terminus
+                        let readableLine = FlowTheme.readableColor(lineColor, for: colorScheme)
                         Text(branch.name)
                             .font(.system(size: 11, weight: .bold, design: .rounded))
-                            .foregroundColor(lineColor)
+                            .foregroundColor(readableLine)
                             .padding(.horizontal, 9)
                             .padding(.vertical, 4)
-                            .background(lineColor.opacity(0.14), in: Capsule())
+                            .background(readableLine.opacity(0.16), in: Capsule())
                             .padding(.top, 8)
                     }
                     .frame(width: branchWidth, alignment: .leading)

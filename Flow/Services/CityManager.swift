@@ -135,6 +135,7 @@ final class CityManager: ObservableObject {
             coordinator.focusCityRegion(city)
         }
 
+        LiveVehiclePositionService.shared.resetForCitySwitch(to: city)
         MapDataService.shared.reloadForCity(city)
         TrafficService.shared.reloadForCity(city)
     }

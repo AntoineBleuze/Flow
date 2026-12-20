@@ -40,6 +40,7 @@ struct StationDetailSheet: View {
     @State private var departureBuffer: [String: Departure] = [:]
     @State private var bufferTask: Task<Void, Never>?
     @State private var wsTimeoutTask: Task<Void, Never>?
+    @State private var refreshSweepTrigger: Int = 0
 
     // SNCF TER / TGV / Intercités + Plans des quais
     @State private var sncfStation: SNCFStationInfo? = nil
@@ -52,7 +53,7 @@ struct StationDetailSheet: View {
     @Environment(\.duoPosture) var duoPosture
 
     private var primaryGreen: Color {
-        colorScheme == .dark ? Color(hex: "30D158") : Color(hex: "008543")
+        FlowTheme.liveGreen(for: colorScheme)
     }
 
 
@@ -109,9 +110,29 @@ struct StationDetailSheet: View {
         }
     }
 
+    private var ambientLineColor: Color? {
+        guard let line = currentStation.prioritizedLine ?? currentStation.lines.first else { return nil }
+        return CityCharter.resolveColors(name: line.name, type: line.type, city: currentStation.cityId).bg
+    }
+
     var body: some View {
         NavigationStack {
-            ZStack {
+            ZStack(alignment: .top) {
+                if let ambientColor = ambientLineColor {
+                    LinearGradient(
+                        colors: [
+                            ambientColor.opacity(colorScheme == .dark ? 0.08 : 0.06),
+                            .clear
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .frame(height: 220)
+                    .ignoresSafeArea(edges: .top)
+                    .allowsHitTesting(false)
+                    .animation(FlowMotion.fluid, value: currentStation.id)
+                }
+
                 // Sheet content constrained within safe area boundaries
                 sheetContent
             }
@@ -189,6 +210,7 @@ struct StationDetailSheet: View {
                             self.isLoading = false
                             self.wsTimeoutTask?.cancel()
                             self.recomputeDepartureGroups()
+                            self.refreshSweepTrigger &+= 1
                         }
                         departureBuffer.removeAll()
                     }
@@ -255,18 +277,19 @@ struct StationDetailSheet: View {
 
     @ViewBuilder
     private func metricCell(title: String, value: String, symbol: String? = nil, color: Color) -> some View {
+        let readableColor = FlowTheme.readableColor(color, for: colorScheme)
         VStack(alignment: .leading, spacing: 4) {
             Text(title)
                 .font(.system(.caption, design: .rounded))
                 .fontWeight(.bold)
-                .foregroundColor(.secondary)
+                .foregroundColor(FlowTheme.secondaryText(for: colorScheme))
             HStack(spacing: 6) {
                 if let symbol = symbol {
                     Image(systemName: symbol)
                         .font(.system(size: 20, weight: .bold))
-                        .foregroundColor(color)
+                        .foregroundColor(readableColor)
                 }
-                MetricValueView(value: value, color: color)
+                MetricValueView(value: value, color: readableColor)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -444,6 +467,7 @@ struct StationDetailSheet: View {
                             }
                         }
                         .pickerStyle(SegmentedPickerStyle())
+                        .flowHaptic(.selection, trigger: selectedMode)
                         .padding(.horizontal)
                         .padding(.top, duoPosture == .unfoldedDualScreen ? 6 : 16)
                     }
@@ -510,7 +534,7 @@ struct StationDetailSheet: View {
                                         .padding(.horizontal)
                                         .padding(.top, 12)
                                     
-                                    ForEach(activeLines) { line in
+                                    ForEach(Array(activeLines.enumerated()), id: \.element.id) { idx, line in
                                         HStack(spacing: 12) {
                                             LineBadge(line: line)
                                                 .scaleEffect(1.2)
@@ -529,6 +553,7 @@ struct StationDetailSheet: View {
                                         }
                                         .padding(.vertical, 12)
                                         .padding(.horizontal)
+                                        .flowStaggeredEntrance(index: idx)
                                         
                                         Divider()
                                             .padding(.horizontal)
@@ -565,13 +590,14 @@ struct StationDetailSheet: View {
                                             .padding(.horizontal, 20)
                                             .padding(.top, 14)
                                         
-                                        ForEach(categoryGroups) { group in
+                                        ForEach(Array(categoryGroups.enumerated()), id: \.element.id) { idx, group in
                                             LineGroupRowSheet(
                                                 group: group,
                                                 station: currentStation,
                                                 liveActivityManager: liveActivityManager,
                                                 departures: departures,
                                                 selectedDetent: selectedDetent,
+                                                refreshTrigger: refreshSweepTrigger,
                                                 onLiveActivity: { lineName, direction, times, color, textColor in
                                                     startLiveActivity(
                                                         lineName: lineName,
@@ -582,6 +608,8 @@ struct StationDetailSheet: View {
                                                     )
                                                 }
                                             )
+                                            .flowStaggeredEntrance(index: idx)
+                                            .transition(.opacity.combined(with: .offset(y: 6)))
                                         }
                                     }
                                 }
@@ -859,13 +887,7 @@ struct StationDetailSheet: View {
             }
 
             if isLoadingSNCF && sncfDepartures.isEmpty {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text("Chargement des TGV & TER...")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                }
-                .padding(.horizontal, 20)
+                SNCFDeparturesSkeletonView()
             } else if sncfDepartures.isEmpty {
                 LiquidGlassCard(cornerRadius: 16, padding: 14) {
                     Text("Aucun départ TGV / TER imminent sur les 3 prochaines heures.")
@@ -906,10 +928,13 @@ struct StationDetailSheet: View {
                                     HStack(spacing: 6) {
                                         Text(timeStr)
                                             .font(.caption.weight(.bold))
+                                            .monospacedDigit()
                                             .foregroundColor(.primary)
                                         if !remStr.isEmpty {
                                             Text("• \(remStr)")
                                                 .font(.caption)
+                                                .monospacedDigit()
+                                                .contentTransition(.numericText(countsDown: true))
                                                 .foregroundColor(.secondary)
                                         }
                                         if sdt.isCancelled == true {
@@ -1849,6 +1874,7 @@ private struct LineGroupRowSheet: View {
     let liveActivityManager: LiveActivityManager
     let departures: [Departure]
     var selectedDetent: Binding<PresentationDetent>? = nil
+    var refreshTrigger: Int = 0
     let onLiveActivity: (String, String, [String], String, String) -> Void
     @Environment(\.colorScheme) var colorScheme
     @ObservedObject var favoritesService = FavoritesService.shared
@@ -1856,7 +1882,7 @@ private struct LineGroupRowSheet: View {
 
 
     private var timeColor: Color {
-        colorScheme == .dark ? Color(hex: "30D158") : Color(hex: "008543")
+        FlowTheme.liveGreen(for: colorScheme)
     }
 
     var body: some View {
@@ -1873,6 +1899,7 @@ private struct LineGroupRowSheet: View {
                 }
             }
         }
+        .dataRefreshSweep(trigger: refreshTrigger, cornerRadius: 18)
         .padding(.horizontal)
         .padding(.vertical, 4)
     }
@@ -1969,10 +1996,13 @@ private struct LineGroupRowSheet: View {
                     Image(systemName: isFav ? "star.fill" : "star")
                         .foregroundColor(isFav ? .yellow : .primary)
                         .font(.system(size: 14, weight: .bold))
+                        .contentTransition(.symbolEffect(.replace))
+                        .symbolEffect(.bounce, value: isFav)
                         .frame(width: 32, height: 32)
                         .background(colorScheme == .dark ? Color.white.opacity(0.12) : Color.black.opacity(0.06), in: Circle())
                 }
                 .buttonStyle(.liquidGlassInteractive)
+                .flowHaptic(.impactLight, trigger: isFav)
             }
         }
     }
@@ -2060,10 +2090,11 @@ private struct LineGroupRowSheet: View {
         VStack(spacing: 0) {
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(direction.direction)
-                        .font(.subheadline)
-                        .foregroundColor(.primary)
-                        .lineLimit(2)
+                    ElasticMarqueeText(
+                        text: direction.direction,
+                        font: .subheadline,
+                        color: .primary
+                    )
                     HStack(spacing: 4) {
                         let allLongWait = direction.times.allSatisfy { time in
                             let parts = time.split(separator: " ", maxSplits: 1)
@@ -2076,7 +2107,10 @@ private struct LineGroupRowSheet: View {
                             let minuteValue = Int(String(parts.first ?? "0")) ?? 0
                             let suffix = parts.count > 1 ? " \(parts.last!)" : ""
                             let isLongWait = minuteValue > 59
-                            let displayStr = isLongWait ? (minuteValue % 60 == 0 ? "dans \(minuteValue / 60)h" : "dans \(minuteValue / 60)h\(String(format: "%02d", minuteValue % 60))") : "\(minuteValue)\(suffix)"
+                            let isImminent = !isLongWait && minuteValue <= 0
+                            let displayStr = isLongWait
+                                ? (minuteValue % 60 == 0 ? "dans \(minuteValue / 60)h" : "dans \(minuteValue / 60)h\(String(format: "%02d", minuteValue % 60))")
+                                : (isImminent ? "À l'approche" : "\(minuteValue)\(suffix)")
                             let currentColor = isLongWait ? Color.secondary : timeColor
                             
                             HStack(spacing: 4) {
@@ -2087,12 +2121,19 @@ private struct LineGroupRowSheet: View {
                                         .padding(.horizontal, 5)
                                         .padding(.vertical, 1.5)
                                         .background(Color.primary.opacity(0.09), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                                        .id(mission)
+                                        .transition(.asymmetric(
+                                            insertion: .move(edge: .top).combined(with: .opacity),
+                                            removal: .move(edge: .bottom).combined(with: .opacity)
+                                        ))
+                                        .animation(FlowMotion.snappy, value: mission)
                                 }
-                                Text(displayStr)
-                                    .contentTransition(.numericText())
-                                    .animation(.spring(duration: 0.2), value: minuteValue)
-                                    .font(.subheadline).bold()
-                                    .foregroundColor(currentColor)
+                                FlowCountdownText(
+                                    text: displayStr,
+                                    isImminent: isImminent,
+                                    font: .subheadline.bold(),
+                                    color: currentColor
+                                )
                                 if tIndex < direction.slots.count - 1 {
                                     Text("·")
                                         .font(.subheadline).bold()
@@ -2100,10 +2141,12 @@ private struct LineGroupRowSheet: View {
                                 }
                             }
                         }
-                        Image(systemName: "wifi")
-                            .font(.caption2)
-                            .foregroundColor(allLongWait ? Color.secondary.opacity(0.6) : timeColor)
-                            .padding(.leading, 4)
+                        LivePulseIndicator(
+                            isLive: !allLongWait,
+                            color: allLongWait ? Color.secondary : timeColor,
+                            size: 6
+                        )
+                        .padding(.leading, 2)
                     }
                 }
                 Spacer()
@@ -2199,88 +2242,7 @@ private struct LineGroupRowSheet: View {
 }
 
 // MARK: - COMPONENTS POUR L'ANIMATION DE VAGUE TYPOGRAPHIQUE
-
-private struct SFProVariableWeightModifier: ViewModifier {
-    let weight: CGFloat
-    let size: CGFloat
-
-    func body(content: Content) -> some View {
-        content
-            .font(Font(createVariableFont()))
-    }
-
-    #if canImport(UIKit)
-    private func createVariableFont() -> UIFont {
-        let baseFont = UIFont.systemFont(ofSize: size)
-        let attributes: [UIFontDescriptor.AttributeName: Any] = [
-            .traits: [
-                kCTFontWeightTrait: weight
-            ]
-        ]
-        let descriptor = baseFont.fontDescriptor.addingAttributes(attributes)
-        return UIFont(descriptor: descriptor, size: size)
-    }
-    #else
-    private func createVariableFont() -> CTFont {
-        let baseFont = CTFontCreateUIFontForLanguage(.system, size, nil) ?? CTFontCreateWithName("HelveticaNeue" as CFString, size, nil)
-        let traits: [CFString: Any] = [kCTFontWeightTrait: weight]
-        let attributes: [CFString: Any] = [kCTFontTraitsAttribute: traits]
-        let descriptor = CTFontDescriptorCreateWithAttributes(attributes as CFDictionary)
-        return CTFontCreateCopyWithAttributes(baseFont, size, nil, descriptor)
-    }
-    #endif
-}
-
-extension View {
-    nonisolated fileprivate func sfProVariableWeight(weight: CGFloat, size: CGFloat) -> some View {
-        self.modifier(SFProVariableWeightModifier(weight: weight, size: size))
-    }
-}
-
-private struct VariableWaveProperties {
-    var weight: CGFloat = 0.40 // Base en Bold
-}
-
-private struct AnimatedStationWordView: View {
-    let text: String
-    let sequenceIndex: Int
-    let size: CGFloat
-    
-    @State private var startAnimation = false
-    
-    var body: some View {
-        let staggerDelay = 0.12 
-        let delay = Double(sequenceIndex) * staggerDelay
-        let animationDuration = 1.0
-        let totalLoopDuration = 1.6 
-        let restDuration = totalLoopDuration - animationDuration - delay
-        
-        Text(text)
-            .fixedSize(horizontal: true, vertical: true)
-            .foregroundColor(.primary) // S'adapte au mode sombre/clair automatiquement
-            .keyframeAnimator(
-                initialValue: VariableWaveProperties(),
-                trigger: startAnimation
-            ) { content, value in
-                content
-                    .sfProVariableWeight(weight: value.weight, size: size)
-            } keyframes: { _ in
-                KeyframeTrack(\.weight) {
-                    CubicKeyframe(0.40, duration: delay)
-                    
-                    CubicKeyframe(0.62, duration: 0.20)
-                    CubicKeyframe(0.40, duration: 0.20)
-                    CubicKeyframe(-0.60, duration: 0.30)
-                    CubicKeyframe(0.40, duration: 0.30)
-                    
-                    CubicKeyframe(0.40, duration: max(0, restDuration))
-                }
-            }
-            .onAppear {
-                startAnimation = true
-            }
-    }
-}
+// (AnimatedStationWordView & sfProVariableWeight centralisés dans FlowMotion.swift)
 
 private struct MetricValueView: View {
     let value: String
@@ -2292,6 +2254,8 @@ private struct MetricValueView: View {
             HStack(alignment: .firstTextBaseline, spacing: 2) {
                 Text(parts[0])
                     .font(.system(size: 26, weight: .black, design: .rounded))
+                    .monospacedDigit()
+                    .contentTransition(.numericText(countsDown: true))
                     .foregroundColor(color)
                 Text(parts[1])
                     .font(.system(.footnote, design: .rounded))
@@ -2306,103 +2270,6 @@ private struct MetricValueView: View {
     }
 }
 
-private struct ShimmerEffect: ViewModifier {
-    @Environment(\.colorScheme) private var colorScheme
-    @State private var phase: CGFloat = -0.6
-
-    func body(content: Content) -> some View {
-        content
-            .overlay {
-                LinearGradient(
-                    stops: [
-                        .init(color: .clear, location: 0.0),
-                        .init(color: Color.white.opacity(colorScheme == .dark ? 0.18 : 0.65), location: 0.5),
-                        .init(color: .clear, location: 1.0)
-                    ],
-                    startPoint: UnitPoint(x: phase - 0.45, y: 0.5),
-                    endPoint: UnitPoint(x: phase + 0.45, y: 0.5)
-                )
-                .mask(content)
-                .allowsHitTesting(false)
-            }
-            .onAppear {
-                withAnimation(.linear(duration: 1.35).repeatForever(autoreverses: false)) {
-                    phase = 1.6
-                }
-            }
-    }
-}
-
-private extension View {
-    func shimmer() -> some View {
-        modifier(ShimmerEffect())
-    }
-}
-
-private struct DeparturesSkeletonView: View {
-    let cardCount: Int
-    @Environment(\.colorScheme) private var colorScheme
-
-    private var placeholderColor: Color {
-        Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.08)
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                .fill(placeholderColor)
-                .frame(width: 72, height: 12)
-                .padding(.horizontal, 20)
-                .padding(.top, 14)
-
-            ForEach(0..<cardCount, id: \.self) { _ in
-                LiquidGlassCard(cornerRadius: 18, padding: 14) {
-                    VStack(alignment: .leading, spacing: 14) {
-                        HStack(spacing: 10) {
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(placeholderColor)
-                                .frame(width: 36, height: 32)
-
-                            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                .fill(placeholderColor)
-                                .frame(width: 64, height: 14)
-
-                            Spacer()
-
-                            Capsule()
-                                .fill(placeholderColor)
-                                .frame(width: 96, height: 26)
-
-                            Circle()
-                                .fill(placeholderColor)
-                                .frame(width: 28, height: 28)
-                        }
-
-                        ForEach(0..<2, id: \.self) { _ in
-                            HStack(spacing: 12) {
-                                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                    .fill(placeholderColor)
-                                    .frame(width: 140, height: 14)
-
-                                Spacer()
-
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .fill(placeholderColor)
-                                    .frame(width: 46, height: 24)
-
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .fill(placeholderColor)
-                                    .frame(width: 46, height: 24)
-                            }
-                        }
-                    }
-                }
-                .padding(.horizontal)
-                .padding(.vertical, 4)
-            }
-        }
-        .shimmer()
-    }
-}
+// (ShimmerEffect & DeparturesSkeletonView centralisés dans FlowLoadingViews.swift)
 
 

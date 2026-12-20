@@ -11,6 +11,7 @@ class TrafficService: ObservableObject {
     private var cancellables = Set<AnyCancellable>()
     private var fetchCancellable: AnyCancellable?
     private var trafficProcessingTask: Task<Void, Never>?
+    private var regionalTrafficTask: Task<Void, Never>?
 
     init() {
         // Initialiser avec les lignes par défaut (statut normal)
@@ -39,6 +40,11 @@ class TrafficService: ObservableObject {
 
     func reloadForCity(_ city: FlowCityId) {
         trafficProcessingTask?.cancel()
+        trafficProcessingTask = nil
+        regionalTrafficTask?.cancel()
+        regionalTrafficTask = nil
+        fetchCancellable?.cancel()
+        fetchCancellable = nil
         self.lines = getAllLines()
         self.lastUpdateTime = nil
         self.isRefreshing = false
@@ -58,9 +64,10 @@ class TrafficService: ObservableObject {
         let activeCity = CityManager.shared.activeCity
         if activeCity != .paris {
             isRefreshing = true
-            Task { @MainActor [weak self] in
+            regionalTrafficTask?.cancel()
+            regionalTrafficTask = Task { @MainActor [weak self] in
                 let regionalLines = await RegionalTransitService.shared.fetchTrafficLines(for: activeCity)
-                guard let self, CityManager.shared.activeCity == activeCity else { return }
+                guard let self, !Task.isCancelled, CityManager.shared.activeCity == activeCity else { return }
                 if !regionalLines.isEmpty {
                     self.lines = regionalLines
                 }
@@ -313,7 +320,8 @@ class TrafficService: ObservableObject {
                         type: .bus,
                         lineId: finalLineCode,
                         navitiaId: object.ptObject?.line?.id,
-                        status: .normal
+                        status: .normal,
+                        cityId: .paris
                     )
                     newLine.colorHex = object.ptObject?.line?.color
                     newLine.textColorHex = object.ptObject?.line?.textColor
@@ -390,7 +398,9 @@ class TrafficService: ObservableObject {
                         impactedSection = "De \(fromName) à \(toName)"
                     }
 
-                    let (startTime, endTime) = extractPeriodDates(from: disruption, at: now)
+                    let (startTime, _) = extractPeriodDates(from: disruption, at: now)
+                    let messageTexts = disruption.messages?.compactMap(\.text) ?? []
+                    let resumptionTime = extractResumptionDate(from: messageTexts, referenceDate: now)
                     let info = TrafficInfo(
                         id: disruption.id,
                         title: disruption.cause ?? "Info Trafic",
@@ -398,7 +408,7 @@ class TrafficService: ObservableObject {
                         period: period,
                         severity: newStatus,
                         startTime: startTime,
-                        endTime: endTime,
+                        endTime: resumptionTime,
                         impactedStops: impactedStops,
                         impactedSection: impactedSection
                     )
@@ -410,7 +420,7 @@ class TrafficService: ObservableObject {
         return updatedLines
     }
 
-    /// Extrait les dates de début et de fin (reprise) depuis `applicationPeriods`
+    /// Extrait les dates de début et de fin depuis `applicationPeriods`
     nonisolated private static func extractPeriodDates(from disruption: Disruption, at now: Date) -> (Date?, Date?) {
         guard let periods = disruption.applicationPeriods, !periods.isEmpty else {
             return (nil, nil)
@@ -431,6 +441,142 @@ class TrafficService: ObservableObject {
             return (first.begin, first.end)
         }
         return (nil, nil)
+    }
+
+    /// Extrait l'heure de reprise estimée **uniquement** lorsqu'elle est explicitement écrite dans le message.
+    /// Retourne `nil` si aucun horaire de reprise n'est indiqué (ne se fie jamais à `applicationPeriods.end`).
+    nonisolated static func extractResumptionDate(from messages: [String], referenceDate now: Date) -> Date? {
+        var parisCalendar = Calendar(identifier: .gregorian)
+        parisCalendar.locale = Locale(identifier: "fr_FR")
+        parisCalendar.timeZone = TimeZone(identifier: "Europe/Paris") ?? .current
+
+        let months: [String: Int] = [
+            "janvier": 1, "janv": 1,
+            "fevrier": 2, "fev": 2,
+            "mars": 3,
+            "avril": 4, "avr": 4,
+            "mai": 5,
+            "juin": 6,
+            "juillet": 7, "juil": 7,
+            "aout": 8,
+            "septembre": 9, "sept": 9,
+            "octobre": 10, "oct": 10,
+            "novembre": 11, "nov": 11,
+            "decembre": 12, "dec": 12
+        ]
+
+        // Normalisation légère du HTML et des accents pour simplifier les regex
+        for raw in messages {
+            let stripped = raw
+                .replacingOccurrences(of: "<[^>]+>", with: " ", options: .regularExpression)
+                .replacingOccurrences(of: "&nbsp;", with: " ")
+                .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            let normalized = stripped
+                .folding(options: .diacriticInsensitive, locale: Locale(identifier: "fr_FR"))
+                .lowercased()
+
+            guard let keywordRange = normalized.range(
+                of: #"(?:reprise(?:\s+du\s+trafic)?|retour\s+a\s+la\s+normale)(?:\s+(?:estimee|prevue|estime|prevu))?\s*[:\-]?"#,
+                options: .regularExpression
+            ) else {
+                continue
+            }
+
+            let tailStart = keywordRange.upperBound
+            let tail = String(normalized[tailStart...].prefix(90))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+
+            // 1) Date complète + heure : "(vendredi) 5 fevrier (2027), (a partir de|a|vers) 08h05 / 08:05"
+            if let fullRegex = try? NSRegularExpression(
+                pattern: #"^(?:le\s+)?(?:(?:lundi|mardi|mercredi|jeudi|vendredi|samedi|dimanche)\s+)?(\d{1,2})\s+([a-z]+)(?:\s+(\d{4}))?[,\s]*(?:a\s+partir\s+de|vers|a)?\s*(\d{1,2})\s*[:h]\s*(\d{2})?"#
+            ),
+            let match = fullRegex.firstMatch(in: tail, range: NSRange(tail.startIndex..., in: tail)),
+            let dayRange = Range(match.range(at: 1), in: tail),
+            let monthRange = Range(match.range(at: 2), in: tail),
+            let hourRange = Range(match.range(at: 4), in: tail),
+            let day = Int(tail[dayRange]),
+            let month = months[String(tail[monthRange])],
+            let hour = Int(tail[hourRange]), (0...23).contains(hour) {
+                let minute: Int
+                if let minRange = Range(match.range(at: 5), in: tail), let m = Int(tail[minRange]), (0...59).contains(m) {
+                    minute = m
+                } else {
+                    minute = 0
+                }
+                let year: Int
+                if let yearRange = Range(match.range(at: 3), in: tail), let y = Int(tail[yearRange]) {
+                    year = y
+                } else {
+                    let currentYear = parisCalendar.component(.year, from: now)
+                    var candidate = DateComponents(year: currentYear, month: month, day: day, hour: hour, minute: minute)
+                    candidate.timeZone = parisCalendar.timeZone
+                    if let d = parisCalendar.date(from: candidate), d < now.addingTimeInterval(-86400) {
+                        year = currentYear + 1
+                    } else {
+                        year = currentYear
+                    }
+                }
+                var comps = DateComponents(year: year, month: month, day: day, hour: hour, minute: minute, second: 0)
+                comps.timeZone = parisCalendar.timeZone
+                if let date = parisCalendar.date(from: comps) {
+                    return date
+                }
+            }
+
+            // 2) "demain (a partir de|vers|a) 05h30 / 05:30"
+            if let tomorrowRegex = try? NSRegularExpression(
+                pattern: #"^demain[,\s]*(?:a\s+partir\s+de|vers|a)?\s*(\d{1,2})\s*[:h]\s*(\d{2})?"#
+            ),
+            let match = tomorrowRegex.firstMatch(in: tail, range: NSRange(tail.startIndex..., in: tail)),
+            let hourRange = Range(match.range(at: 1), in: tail),
+            let hour = Int(tail[hourRange]), (0...23).contains(hour),
+            let tomorrow = parisCalendar.date(byAdding: .day, value: 1, to: now) {
+                let minute: Int
+                if let minRange = Range(match.range(at: 2), in: tail), let m = Int(tail[minRange]), (0...59).contains(m) {
+                    minute = m
+                } else {
+                    minute = 0
+                }
+                var comps = parisCalendar.dateComponents([.year, .month, .day], from: tomorrow)
+                comps.hour = hour
+                comps.minute = minute
+                comps.second = 0
+                comps.timeZone = parisCalendar.timeZone
+                if let date = parisCalendar.date(from: comps) {
+                    return date
+                }
+            }
+
+            // 3) Heure seule : "(a partir de|vers|a) 23:35 / 03h00 / 9h"
+            if let timeRegex = try? NSRegularExpression(
+                pattern: #"^(?:a\s+partir\s+de|vers|a|aux\s+alentours\s+de|d[' ]ici)?\s*(\d{1,2})\s*[:h]\s*(\d{2})?(?!\d)"#
+            ),
+            let match = timeRegex.firstMatch(in: tail, range: NSRange(tail.startIndex..., in: tail)),
+            let hourRange = Range(match.range(at: 1), in: tail),
+            let hour = Int(tail[hourRange]), (0...23).contains(hour) {
+                let minute: Int
+                if let minRange = Range(match.range(at: 2), in: tail), let m = Int(tail[minRange]), (0...59).contains(m) {
+                    minute = m
+                } else {
+                    minute = 0
+                }
+                var comps = parisCalendar.dateComponents([.year, .month, .day], from: now)
+                comps.hour = hour
+                comps.minute = minute
+                comps.second = 0
+                comps.timeZone = parisCalendar.timeZone
+                if var date = parisCalendar.date(from: comps) {
+                    // Si l'heure est déjà passée de plus de 2h (ex: "03h00" alors qu'il est 23h25), c'est demain
+                    if date < now.addingTimeInterval(-2 * 3600),
+                       let nextDay = parisCalendar.date(byAdding: .day, value: 1, to: date) {
+                        date = nextDay
+                    }
+                    return date
+                }
+            }
+        }
+
+        return nil
     }
 
     /// Vérifie si une perturbation est active à un moment donné

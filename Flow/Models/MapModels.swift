@@ -314,7 +314,9 @@ struct MapStation: Identifiable, Equatable, Codable, Sendable {
     }
 
     static func == (lhs: MapStation, rhs: MapStation) -> Bool {
-        return lhs.id == rhs.id && lhs.prioritizedLine == rhs.prioritizedLine
+        return lhs.id == rhs.id
+            && lhs.cityId == rhs.cityId
+            && lhs.prioritizedLine == rhs.prioritizedLine
     }
 }
 
@@ -3000,7 +3002,8 @@ class MapDataService: ObservableObject {
     }
 
     private func fetchOfficialBusPolylines(lineName: String, stops: [MapStation]) async -> [MKPolyline] {
-        let cacheKey = Self.lineLookupKey(lineName, type: .bus)
+        guard activeCityLoaded == .paris else { return [] }
+        let cacheKey = ScopedLineID.make(cityId: .paris, key: Self.lineLookupKey(lineName, type: .bus))
         if let cached = remoteLinePolylinesCache[cacheKey], !cached.isEmpty {
             return cached
         }
@@ -3077,11 +3080,12 @@ class MapDataService: ObservableObject {
         near center: CLLocationCoordinate2D,
         laneSpacingMeters: Double = 1.0
     ) async -> [ColoredPolyline] {
+        guard activeCityLoaded == .paris else { return [] }
         var orderedNames: [String] = []
         var seen = Set<String>()
         for raw in lineNames {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            let key = trimmed.uppercased()
+            let key = ScopedLineID.make(cityId: .paris, key: trimmed)
             guard !trimmed.isEmpty, seen.insert(key).inserted else { continue }
             orderedNames.append(trimmed)
             if orderedNames.count >= 16 { break }
@@ -3089,7 +3093,7 @@ class MapDataService: ObservableObject {
         guard !orderedNames.isEmpty else { return [] }
 
         let uncached = orderedNames.filter { name in
-            let key = name.uppercased()
+            let key = ScopedLineID.make(cityId: .paris, key: name)
             return busOverlayTraceCache[key] == nil && !missingBusOverlayKeys.contains(key)
         }
 
@@ -3125,8 +3129,9 @@ class MapDataService: ObservableObject {
                         }
 
                         for name in uncached {
-                            let key = name.uppercased()
-                            guard let candidates = recordsByName[key], !candidates.isEmpty else {
+                            let key = ScopedLineID.make(cityId: .paris, key: name)
+                            let shortKey = name.uppercased()
+                            guard let candidates = recordsByName[shortKey], !candidates.isEmpty else {
                                 missingBusOverlayKeys.insert(key)
                                 continue
                             }
@@ -3175,7 +3180,7 @@ class MapDataService: ObservableObject {
         }
 
         let rawBusTraces: [LineTrace] = orderedNames.compactMap { name in
-            let key = name.uppercased()
+            let key = ScopedLineID.make(cityId: .paris, key: name)
             guard let entry = busOverlayTraceCache[key] else { return nil }
             return LineTrace(
                 id: "BUS_OVERLAY_\(key)",
@@ -3225,6 +3230,7 @@ class MapDataService: ObservableObject {
         type: TransportType,
         preferredColor: Color? = nil
     ) async -> FocusedLinePreview? {
+        let activeCity = self.activeCityLoaded
         let targetKey = Self.lineLookupKey(lineName, type: type)
 
         let matchingTrace = self.lines.first { trace in
@@ -3235,9 +3241,10 @@ class MapDataService: ObservableObject {
         }
 
         var stops: [MapStation] = []
-        if type != .bus {
+        if activeCity != .paris || type != .bus {
             stops = self.allStations.filter { station in
-                station.lines.contains { line in
+                guard station.cityId == activeCity else { return false }
+                return station.lines.contains { line in
                     let typeMatches = line.type == type
                         || (type == .transilien && line.type == .train)
                         || (type == .train && line.type == .transilien)
@@ -3246,7 +3253,7 @@ class MapDataService: ObservableObject {
             }
         }
 
-        if stops.isEmpty {
+        if stops.isEmpty && activeCity == .paris {
             let container = SwiftDataStack.shared.container
             let importer = TransportDataImporter(modelContainer: container)
             do {
@@ -3308,7 +3315,7 @@ class MapDataService: ObservableObject {
         if let tracePolylines = matchingTrace?.polylines, !tracePolylines.isEmpty {
             polylines = tracePolylines
             showDirectionArrows = false
-        } else if type == .bus {
+        } else if type == .bus && activeCity == .paris {
             let officialBusPolylines = await fetchOfficialBusPolylines(lineName: lineName, stops: stops)
             if !officialBusPolylines.isEmpty {
                 polylines = officialBusPolylines
@@ -3385,22 +3392,23 @@ class MapDataService: ObservableObject {
                         lines: station.lines,
                         city: station.city,
                         prioritizedLine: station.prioritizedLine,
-                        uicCode: station.uicCode
+                        uicCode: station.uicCode,
+                        cityId: station.cityId
                     )
                 }
             }.value
         }
 
-        let resolvedColor = preferredColor ?? matchingTrace?.color ?? resolveLineColor(lineName, type: type, cityId: activeCityLoaded)
+        let resolvedColor = preferredColor ?? matchingTrace?.color ?? resolveLineColor(lineName, type: type, cityId: activeCity)
         return FocusedLinePreview(
-            id: "\(type.rawValue)__\(lineName)",
+            id: "\(activeCity.rawValue):\(type.rawValue)__\(lineName)",
             lineName: lineName,
             type: type,
             color: resolvedColor,
             polylines: polylines,
             stops: stops,
             showDirectionArrows: showDirectionArrows,
-            cityId: activeCityLoaded
+            cityId: activeCity
         )
     }
 

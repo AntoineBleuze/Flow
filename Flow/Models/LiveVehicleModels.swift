@@ -233,6 +233,7 @@ nonisolated struct LiveVehicle: Identifiable, Sendable, Equatable {
             && lhs.rollingStockSummary == rhs.rollingStockSummary
             && lhs.busLineHintId == rhs.busLineHintId
             && lhs.vehicleJourneyId == rhs.vehicleJourneyId
+            && lhs.cityId == rhs.cityId
     }
 
     /// Formate un statut précis pour le départ à quai, l'approche, la circulation ou le stationnement.

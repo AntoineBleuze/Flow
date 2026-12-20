@@ -32,13 +32,17 @@ struct ActiveRouteResumePill: View {
                             .lineLimit(1)
 
                         HStack(spacing: 4) {
-                            Circle()
-                                .fill(Color.green)
-                                .frame(width: 6, height: 6)
+                            LivePulseIndicator(
+                                isLive: true,
+                                color: LiquidGlassTheme.liveGreen(for: colorScheme),
+                                size: 6
+                            )
 
                             Text(routeManager.pillSubheadline)
                                 .font(.system(.caption, design: .rounded))
                                 .fontWeight(.medium)
+                                .monospacedDigit()
+                                .contentTransition(.numericText(countsDown: true))
                                 .foregroundColor(.secondary)
                                 .lineLimit(1)
                         }
@@ -162,9 +166,11 @@ struct StationActiveRouteBanner: View {
 
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 5) {
-                    Circle()
-                        .fill(Color.green)
-                        .frame(width: 6, height: 6)
+                    LivePulseIndicator(
+                        isLive: true,
+                        color: LiquidGlassTheme.liveGreen(for: colorScheme),
+                        size: 6
+                    )
                     Text("ITINÉRAIRE EN COURS")
                         .font(.system(size: 10, weight: .bold, design: .rounded))
                         .foregroundColor(.secondary)

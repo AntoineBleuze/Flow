@@ -28,7 +28,7 @@ fi
 echo "=========================================================="
 echo "🦀 1. Compilation Rust (aarch64-unknown-linux-musl)"
 echo "=========================================================="
-export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
+export PATH="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin:$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
 cargo zigbuild --release --target aarch64-unknown-linux-musl
 
 BIN_PATH="target/aarch64-unknown-linux-musl/release/flow-server"
@@ -43,7 +43,7 @@ echo "=========================================================="
 echo "📦 2. Préparation et transfert des fichiers vers $SSH_TARGET"
 echo "=========================================================="
 tar --exclude="target" --exclude="cache" --exclude="src" --exclude="node_modules" --exclude=".git" --exclude="*.tar.gz" -czf /tmp/flow-server.tar.gz \
-    flow-server Dockerfile docker-compose.yml Caddyfile .env etat-des-ascenseurs.csv
+    flow-server Dockerfile docker-compose.yml Caddyfile .env etat-des-ascenseurs.csv data
 
 ssh "$SSH_TARGET" "mkdir -p $REMOTE_DIR/cache && chmod 777 $REMOTE_DIR/cache && (chmod -R a+rwX $REMOTE_DIR/cache 2>/dev/null || docker run --rm -v \$HOME/flow-server/cache:/c alpine:3.20 chmod -R a+rwX /c)"
 scp /tmp/flow-server.tar.gz "$SSH_TARGET:$REMOTE_DIR/"

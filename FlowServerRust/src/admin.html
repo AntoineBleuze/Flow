@@ -337,6 +337,14 @@
             <div class="stat-label">Messages écrans</div>
             <div class="stat-value" id="st-screens">—</div>
           </div>
+          <div class="stat">
+            <div class="stat-label">LiveTrains actifs</div>
+            <div class="stat-value" id="st-live-trains">—</div>
+          </div>
+          <div class="stat">
+            <div class="stat-label">Fiches horaires (disque)</div>
+            <div class="stat-value" id="st-timetables">—</div>
+          </div>
         </div>
       </section>
 
@@ -552,6 +560,8 @@
       document.getElementById('st-stops').textContent = data.stats.cached_stops;
       document.getElementById('st-age').textContent = data.stats.cache_age;
       document.getElementById('st-screens').textContent = data.stats.screen_messages_count ?? '—';
+      document.getElementById('st-live-trains').textContent = data.stats.live_trains_count ?? '—';
+      document.getElementById('st-timetables').textContent = data.stats.timetables_cached_on_disk ?? '—';
 
       cfgTraffic.value = data.config.traffic_refresh_secs;
       cfgGlobal.value = data.config.global_rail_interval_secs;
@@ -586,6 +596,7 @@
         { keys: ['infoTraficV2', 'info_trafic_v2'], label: 'Info Trafic v2' },
         { keys: ['navitiaGeneric', 'navitia_generic'], label: 'Navitia Générique' },
         { keys: ['siriLine', 'siri_line'], label: 'SIRI Line' },
+        { keys: ['siriGeneralMessage', 'siri_general_message'], label: 'SIRI Écrans' },
         { keys: ['iboo', 'Iboo'], label: 'IBOO' },
         { keys: ['icar', 'Icar'], label: 'ICAR' },
         { keys: ['ilico', 'Ilico'], label: 'ILICO' },
@@ -613,8 +624,9 @@
           val.textContent = entry.toLocaleString('fr-FR');
           stat.appendChild(val);
         } else if (typeof entry === 'object') {
-          const used = entry.used ?? entry.count ?? entry.consumed ?? 0;
-          const limit = entry.local_limit ?? entry.daily_limit ?? entry.limit ?? null;
+          const used = entry.localUsed ?? entry.used ?? entry.count ?? entry.consumed ?? 0;
+          const limit = entry.localLimit ?? entry.local_limit ?? entry.daily_limit ?? entry.limit ?? null;
+          const isOpen = Boolean(entry.circuitOpen ?? entry.circuit_open);
           val.textContent = limit != null
             ? `${Number(used).toLocaleString('fr-FR')} / ${Number(limit).toLocaleString('fr-FR')}`
             : Number(used).toLocaleString('fr-FR');
@@ -625,13 +637,13 @@
             const wrap = document.createElement('div');
             wrap.className = 'quota-bar-wrap';
             const bar = document.createElement('div');
-            bar.className = 'quota-bar' + (entry.circuit_open || pct > 95 ? ' err' : pct > 85 ? ' warn' : '');
+            bar.className = 'quota-bar' + (isOpen || pct > 95 ? ' err' : pct > 85 ? ' warn' : '');
             bar.style.width = pct + '%';
             wrap.appendChild(bar);
             stat.appendChild(wrap);
           }
 
-          if (entry.circuit_open) {
+          if (isOpen) {
             const hint = document.createElement('div');
             hint.className = 'hint';
             hint.style.color = 'var(--err)';

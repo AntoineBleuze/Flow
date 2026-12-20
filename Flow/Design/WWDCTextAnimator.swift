@@ -17,7 +17,12 @@ struct WWDCTextAnimator: View {
         case pulse       // Continuous wave ripple over visible text
     }
     
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+    @ObservedObject private var powerMonitor = FlowPowerStateMonitor.shared
+
     @State private var entryProgress: CGFloat = 0.0
+    @State private var reducedMotionOpacity: Double = 0.0
     
     // Split the text into words
     private var words: [String] {
@@ -36,86 +41,29 @@ struct WWDCTextAnimator: View {
     private var totalChars: Int {
         text.replacingOccurrences(of: " ", with: "").count
     }
+
+    private var shouldReduceEffects: Bool {
+        reduceMotion || powerMonitor.isLowPowerMode
+    }
     
     var body: some View {
         Group {
-            switch animationType {
-            case .reveal:
-                HStack(spacing: fontSize * 0.24) {
-                    ForEach(Array(words.enumerated()), id: \.offset) { wordIndex, word in
-                        Text(word)
-                            .font(.system(size: fontSize))
-                            .fontWeight(.bold)
-                            .fontWidth(.standard)
-                            .opacity(0.0)
-                            .overlay(
-                                HStack(spacing: 0) {
-                                    ForEach(Array(word.enumerated()), id: \.offset) { charIndex, char in
-                                        let absoluteIndex = getCharOffsetStart(for: wordIndex) + charIndex
-                                        WWDCTextCharacterView(
-                                            char: char,
-                                            index: absoluteIndex,
-                                            totalChars: totalChars,
-                                            progress: entryProgress,
-                                            baseFontSize: fontSize,
-                                            animationType: .reveal
-                                        )
-                                    }
-                                },
-                                alignment: .center
-                            )
+            if shouldReduceEffects {
+                Text(text)
+                    .font(.system(size: fontSize, weight: .bold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.5)
+                    .opacity(animationType == .reveal ? reducedMotionOpacity : 1.0)
+                    .onAppear {
+                        if animationType == .reveal {
+                            withAnimation(.easeInOut(duration: 0.2).delay(delay)) {
+                                reducedMotionOpacity = 1.0
+                            }
+                        }
                     }
-                }
-                .lineLimit(1)
-                .minimumScaleFactor(0.5)
-                .onAppear {
-                    // Start reveal animation
-                    withAnimation(.spring(response: 1.0 * speed, dampingFraction: 0.82).delay(delay)) {
-                        entryProgress = 1.0
-                    }
-                }
-                
-            case .pulseOnce:
-                HStack(spacing: fontSize * 0.24) {
-                    ForEach(Array(words.enumerated()), id: \.offset) { wordIndex, word in
-                        Text(word)
-                            .font(.system(size: fontSize))
-                            .fontWeight(.bold)
-                            .fontWidth(.standard)
-                            .opacity(0.0)
-                            .overlay(
-                                HStack(spacing: 0) {
-                                    ForEach(Array(word.enumerated()), id: \.offset) { charIndex, char in
-                                        let absoluteIndex = getCharOffsetStart(for: wordIndex) + charIndex
-                                        WWDCTextCharacterView(
-                                            char: char,
-                                            index: absoluteIndex,
-                                            totalChars: totalChars,
-                                            progress: entryProgress,
-                                            baseFontSize: fontSize,
-                                            animationType: .pulseOnce
-                                        )
-                                    }
-                                },
-                                alignment: .center
-                            )
-                    }
-                }
-                .lineLimit(1)
-                .minimumScaleFactor(0.5)
-                .onAppear {
-                    // Start pulseOnce animation (runs once)
-                    withAnimation(.spring(response: 1.0 * speed, dampingFraction: 0.82).delay(delay)) {
-                        entryProgress = 1.0
-                    }
-                }
-                
-            case .pulse:
-                // Continuous wave animated via TimelineView (very high performance)
-                TimelineView(.animation) { timelineContext in
-                    let time = timelineContext.date.timeIntervalSinceReferenceDate * speed
-                    // Continuous wave progress looping from 0 to 1
-                    let waveProgress = CGFloat((time.truncatingRemainder(dividingBy: 2.0)) / 2.0)
+            } else {
+                switch animationType {
+                case .reveal:
                     HStack(spacing: fontSize * 0.24) {
                         ForEach(Array(words.enumerated()), id: \.offset) { wordIndex, word in
                             Text(word)
@@ -131,9 +79,9 @@ struct WWDCTextAnimator: View {
                                                 char: char,
                                                 index: absoluteIndex,
                                                 totalChars: totalChars,
-                                                progress: waveProgress,
+                                                progress: entryProgress,
                                                 baseFontSize: fontSize,
-                                                animationType: .pulse
+                                                animationType: .reveal
                                             )
                                         }
                                     },
@@ -143,6 +91,82 @@ struct WWDCTextAnimator: View {
                     }
                     .lineLimit(1)
                     .minimumScaleFactor(0.5)
+                    .onAppear {
+                        // Start reveal animation
+                        withAnimation(.spring(response: 1.0 * speed, dampingFraction: 0.82).delay(delay)) {
+                            entryProgress = 1.0
+                        }
+                    }
+                    
+                case .pulseOnce:
+                    HStack(spacing: fontSize * 0.24) {
+                        ForEach(Array(words.enumerated()), id: \.offset) { wordIndex, word in
+                            Text(word)
+                                .font(.system(size: fontSize))
+                                .fontWeight(.bold)
+                                .fontWidth(.standard)
+                                .opacity(0.0)
+                                .overlay(
+                                    HStack(spacing: 0) {
+                                        ForEach(Array(word.enumerated()), id: \.offset) { charIndex, char in
+                                            let absoluteIndex = getCharOffsetStart(for: wordIndex) + charIndex
+                                            WWDCTextCharacterView(
+                                                char: char,
+                                                index: absoluteIndex,
+                                                totalChars: totalChars,
+                                                progress: entryProgress,
+                                                baseFontSize: fontSize,
+                                                animationType: .pulseOnce
+                                            )
+                                        }
+                                    },
+                                    alignment: .center
+                                )
+                        }
+                    }
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.5)
+                    .onAppear {
+                        // Start pulseOnce animation (runs once)
+                        withAnimation(.spring(response: 1.0 * speed, dampingFraction: 0.82).delay(delay)) {
+                            entryProgress = 1.0
+                        }
+                    }
+                    
+                case .pulse:
+                    // Continuous wave animated via TimelineView (pauses when scene is inactive)
+                    TimelineView(.animation(paused: scenePhase != .active)) { timelineContext in
+                        let time = timelineContext.date.timeIntervalSinceReferenceDate * speed
+                        // Continuous wave progress looping from 0 to 1
+                        let waveProgress = CGFloat((time.truncatingRemainder(dividingBy: 2.0)) / 2.0)
+                        HStack(spacing: fontSize * 0.24) {
+                            ForEach(Array(words.enumerated()), id: \.offset) { wordIndex, word in
+                                Text(word)
+                                    .font(.system(size: fontSize))
+                                    .fontWeight(.bold)
+                                    .fontWidth(.standard)
+                                    .opacity(0.0)
+                                    .overlay(
+                                        HStack(spacing: 0) {
+                                            ForEach(Array(word.enumerated()), id: \.offset) { charIndex, char in
+                                                let absoluteIndex = getCharOffsetStart(for: wordIndex) + charIndex
+                                                WWDCTextCharacterView(
+                                                    char: char,
+                                                    index: absoluteIndex,
+                                                    totalChars: totalChars,
+                                                    progress: waveProgress,
+                                                    baseFontSize: fontSize,
+                                                    animationType: .pulse
+                                                )
+                                            }
+                                        },
+                                        alignment: .center
+                                    )
+                            }
+                        }
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.5)
+                    }
                 }
             }
         }

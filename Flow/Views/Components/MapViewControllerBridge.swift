@@ -1207,7 +1207,11 @@ struct MapViewControllerBridge: UIViewRepresentable {
         if MapDataService.shared.isLineTypeEnabled(type) {
             return true
         }
-        return FavoritesService.shared.isFavoriteLine(lineId: lineName, type: type)
+        return FavoritesService.shared.isFavoriteLine(
+            lineId: lineName,
+            type: type,
+            cityId: MapDataService.shared.activeCityLoaded
+        )
     }
 
     private func updateStandardOverlays(_ mapView: MKMapView, data: MapDataService, coordinator: Coordinator) {
@@ -1780,11 +1784,11 @@ struct MapViewControllerBridge: UIViewRepresentable {
             } else if latitudeDelta >= 0.05 {
                 return (fill: 1.4, dashed: 1.2, casing: 1.9)
             } else if latitudeDelta >= 0.02 {
-                return (fill: 2.0, dashed: 1.7, casing: 2.7)
+                return (fill: 1.8, dashed: 1.5, casing: 2.4)
             } else if latitudeDelta >= 0.008 {
-                return (fill: 3.0, dashed: 2.4, casing: 4.0)
+                return (fill: 2.2, dashed: 1.8, casing: 3.0)
             } else {
-                return (fill: 4.4, dashed: 3.4, casing: 5.8)
+                return (fill: 2.6, dashed: 2.2, casing: 3.6)
             }
         }
 

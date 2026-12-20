@@ -269,8 +269,8 @@ struct TrafficInfoCard: View {
                     }
                 }
 
-                // Bouton Plan de ligne
-                let hasLineData = LocalDataService.shared.getLineData(type: line.type, lineId: line.lineId) != nil
+                // Bouton Plan de ligne (plans schématiques disponibles uniquement pour Paris / IDFM)
+                let hasLineData = line.cityId == .paris && LocalDataService.shared.getLineData(type: line.type, lineId: line.lineId) != nil
                 if hasLineData {
                     VStack(alignment: .leading, spacing: 8) {
                         Button(action: {

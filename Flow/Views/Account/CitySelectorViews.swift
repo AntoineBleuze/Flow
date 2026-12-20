@@ -144,11 +144,14 @@ struct CityPickerSheet: View {
                     Image(systemName: "checkmark.circle.fill")
                         .font(.system(size: 18, weight: .semibold))
                         .foregroundStyle(city.accentColor)
+                        .symbolEffect(.bounce, value: isActive)
+                        .transition(.scale.combined(with: .opacity))
                 }
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
             .contentShape(Rectangle())
+            .animation(FlowMotion.fluid, value: cityManager.activeCity)
         }
         .buttonStyle(.plain)
     }
