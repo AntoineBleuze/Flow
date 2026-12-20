@@ -340,6 +340,7 @@
                               PointerPressed="MapHost_PointerPressed"
                               PointerMoved="MapHost_PointerMoved"
                               PointerReleased="MapHost_PointerReleased">
+                            <Canvas x:Name="MapStaticCanvas" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" IsHitTestVisible="False" />
                             <Canvas x:Name="MapCanvas" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" />
                             <Border HorizontalAlignment="Left" VerticalAlignment="Bottom" Margin="12" Background="#CC0F172A" BorderBrush="{StaticResource PccBorderBrush}" BorderThickness="1" CornerRadius="6" Padding="10,5">
                                 <TextBlock x:Name="MapHudText" Text="Molette: zoom • Glisser: déplacer • Cliquer un train: inspecter" FontSize="11" Foreground="#FFCBD5E1" FontFamily="Consolas" />
