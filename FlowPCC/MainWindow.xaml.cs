@@ -164,6 +164,12 @@ public sealed partial class MainWindow : Window
                         UpdateInspector(_selectedTrain);
                     }
                 }
+
+                // Auto-refresh onglet LM Studio quand il est ouvert
+                if (LlmView.Visibility == Visibility.Visible)
+                {
+                    await RefreshLlmAsync();
+                }
             }
             else
             {
