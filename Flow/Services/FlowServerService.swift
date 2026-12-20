@@ -19,14 +19,19 @@ class FlowServerService: ObservableObject {
     // MARK: - Configuration
 
     private let primaryHost = "apiflow.hd.free.fr"
-    private let fallbackIP = "192.168.1.197"
+    private let fallbackIP = "192.168.1.142"
     private let fallbackPort = "3001"
 
     /// URL de base du serveur FlowServer (REST)
     @Published var baseURL: String = "https://apiflow.hd.free.fr"
 
     /// URL WebSocket du serveur
-    var wsURL: String { baseURL.replacingOccurrences(of: "https://", with: "wss://").replacingOccurrences(of: "http://", with: "ws://") }
+    var wsURL: String {
+        let wsBase = baseURL
+            .replacingOccurrences(of: "https://", with: "wss://")
+            .replacingOccurrences(of: "http://", with: "ws://")
+        return "\(wsBase)/ws"
+    }
 
     /// Active ou désactive l'utilisation du serveur.
     /// Si `false`, les services existants utiliseront l'appel direct à l'API IDFM.
@@ -84,9 +89,11 @@ class FlowServerService: ObservableObject {
         print("📡 [FlowServer] Vérification de la santé du serveur principal (\(primaryURLString))...")
         URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
             guard let self = self else { return }
-            
-            if error != nil {
-                print("⚠️ [FlowServer] URL principale injoignable. Vérification du fallback...")
+            let primaryHTTPStatus = (response as? HTTPURLResponse)?.statusCode ?? -1
+            let primaryOK = error == nil && (200...299).contains(primaryHTTPStatus)
+
+            if !primaryOK {
+                print("⚠️ [FlowServer] URL principale injoignable (status: \(primaryHTTPStatus), err: \(error?.localizedDescription ?? "none")). Vérification du fallback...")
                 let fallback = self.fallbackIP
                 let port = self.fallbackPort
                 let fallbackURLString = "http://\(fallback):\(port)/api/health"
@@ -96,9 +103,11 @@ class FlowServerService: ObservableObject {
                 
                 URLSession.shared.dataTask(with: fallbackRequest) { [weak self] fallbackData, fallbackResponse, fallbackError in
                     guard let self = self else { return }
+                    let fallbackHTTPStatus = (fallbackResponse as? HTTPURLResponse)?.statusCode ?? -1
+                    let fallbackOK = fallbackError == nil && (200...299).contains(fallbackHTTPStatus)
                     DispatchQueue.main.async {
-                        if fallbackError != nil {
-                            print("❌ [FlowServer] Les deux serveurs sont injoignables. Conservation de l'URL principale pour tentatives ultérieures.")
+                        if !fallbackOK {
+                            print("❌ [FlowServer] Les deux serveurs sont injoignables (fallback status: \(fallbackHTTPStatus)). Conservation de l'URL principale pour tentatives ultérieures.")
                             self.baseURL = "https://\(self.primaryHost)"
                         } else {
                             print("✅ [FlowServer] URL de fallback joignable. Basculement sur \(fallback).")
@@ -937,10 +946,13 @@ extension FlowServerService {
             do {
                 let (data, resp) = try await urlSession.data(for: req)
                 guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                    let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
+                    print("⚠️ [Server] /api/live-trains HTTP \(code)")
                     return nil
                 }
                 return try JSONDecoder().decode(ServerLiveTrainsResponse.self, from: data)
             } catch {
+                print("❌ [Server] /api/live-trains decode/network error: \(error)")
                 return nil
             }
         }.value
@@ -958,10 +970,13 @@ extension FlowServerService {
             do {
                 let (data, resp) = try await urlSession.data(for: req)
                 guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                    let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
+                    print("⚠️ [Server] /api/regional/\(city.rawValue)/live-trains HTTP \(code)")
                     return nil
                 }
                 return try JSONDecoder().decode(ServerLiveTrainsResponse.self, from: data)
             } catch {
+                print("❌ [Server] /api/regional/\(city.rawValue)/live-trains decode/network error: \(error)")
                 return nil
             }
         }.value
@@ -979,10 +994,13 @@ extension FlowServerService {
             do {
                 let (data, resp) = try await urlSession.data(for: req)
                 guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                    let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
+                    print("⚠️ [Server] /api/sncf/live-trains HTTP \(code)")
                     return nil
                 }
                 return try JSONDecoder().decode(ServerLiveTrainsResponse.self, from: data)
             } catch {
+                print("❌ [Server] /api/sncf/live-trains decode/network error: \(error)")
                 return nil
             }
         }.value
