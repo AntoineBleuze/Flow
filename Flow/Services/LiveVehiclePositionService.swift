@@ -2667,8 +2667,8 @@ nonisolated final class LiveVehiclePositionService: @unchecked Sendable {
             isAtStation = true
         } else {
             let norm = (linearT - dwellFraction) / max(0.001, 1.0 - 2.0 * dwellFraction)
-            let ramp = 0.18
-            let denom = 1.0 - ramp // 0.82
+            let ramp = 0.26
+            let denom = 1.0 - ramp // 0.74
             if norm < ramp {
                 travelT = (0.5 * norm * norm / ramp) / denom
             } else if norm <= (1.0 - ramp) {
@@ -2698,24 +2698,28 @@ nonisolated final class LiveVehiclePositionService: @unchecked Sendable {
         )
     }
 
-    /// Paramètres cinématiques réels RATP/IDFM (accélération / freinage de service en m/s²).
+    /// Paramètres cinématiques moyens de service RATP/IDFM (accélération / freinage en m/s²).
+    /// Calibrés sur la conduite nominale confortable (pas les pics d'urgence).
     static func kinematicParameters(for transportType: TransportType, lineCode: String) -> (accel: Double, decel: Double) {
         let codeUpper = lineCode.uppercased().trimmingCharacters(in: .whitespacesAndNewlines)
         switch transportType {
         case .metro:
-            // Métros sur pneus (MP14, MP05, MP89) : adhérence supérieure (1.25 m/s²)
+            // Métros sur pneus (MP14, MP05, MP89) : vifs mais progressifs en service
             if ["1", "4", "6", "11", "14"].contains(codeUpper) {
-                return (1.25, 1.25)
+                return (0.95, 0.90)
             }
-            // Métros fer (MF01, MF77, MF67) : ~0.95 m/s² au démarrage, ~1.10 m/s² au freinage
-            return (0.95, 1.10)
-        case .rer, .transilien, .train:
-            // MI09 / RER NG / Francilien
-            return (1.10, 1.15)
+            // Métros fer (MF01, MF77, MF67)
+            return (0.75, 0.80)
+        case .rer:
+            // MI09 / RER NG / Z2N : accélérations et freinages progressifs
+            return (0.68, 0.72)
+        case .transilien, .train:
+            // Regio 2N / Francilien / grandes lignes : longues rampes douces
+            return (0.55, 0.62)
         case .tram:
-            return (1.10, 1.20)
+            return (0.80, 0.85)
         case .bus, .cable:
-            return (1.10, 1.30)
+            return (0.80, 0.95)
         }
     }
 
@@ -2777,20 +2781,21 @@ nonisolated final class LiveVehiclePositionService: @unchecked Sendable {
     }
 
     /// Coefficient de réduction de vitesse lié aux courbes (sinuosité de la voie).
+    /// Tolère les légères courbes/fallbacks (≤ 1.10) pour permettre d'atteindre la Vmax réelle.
     static func curvatureSpeedFactor(forSinuosity sinuosityRatio: Double) -> Double {
         let s = max(1.0, sinuosityRatio)
-        if s <= 1.04 {
+        if s <= 1.10 {
             return 1.0
-        } else if s <= 1.15 {
-            // 1.00 -> 0.88 sur courbes modérées
-            let t = (s - 1.04) / (1.15 - 1.04)
-            return 1.0 - 0.12 * t
-        } else if s <= 1.35 {
-            // 0.88 -> 0.72 sur courbes serrées / tunnel sinueux
-            let t = (s - 1.15) / (1.35 - 1.15)
-            return 0.88 - 0.16 * t
+        } else if s <= 1.25 {
+            // 1.00 -> 0.92 sur courbes modérées
+            let t = (s - 1.10) / (1.25 - 1.10)
+            return 1.0 - 0.08 * t
+        } else if s <= 1.45 {
+            // 0.92 -> 0.80 sur courbes serrées / tunnel sinueux
+            let t = (s - 1.25) / (1.45 - 1.25)
+            return 0.92 - 0.12 * t
         } else {
-            return 0.68
+            return 0.75
         }
     }
 
@@ -2984,10 +2989,78 @@ nonisolated final class LiveVehiclePositionService: @unchecked Sendable {
             return 0.0
         }
         let targetHalf = Double(expectedStationDwellSeconds(for: transportType, lineCode: lineCode, stationName: stationName)) * 0.5
-        return min(targetHalf, totalDuration * 0.24)
+        // Sur les interstations courtes (< 90 s), limiter le dwell à 18–24 % pour éviter
+        // des rampes d'accélération/freinage trop violentes.
+        let ratioCap: Double
+        if totalDuration <= 50.0 {
+            ratioCap = 0.18
+        } else if totalDuration >= 90.0 {
+            ratioCap = 0.24
+        } else {
+            let t = (totalDuration - 50.0) / 40.0
+            ratioCap = 0.18 + 0.06 * t
+        }
+        return min(targetHalf, totalDuration * ratioCap)
     }
 
-    /// Évalue la cinématique trapézoïdale physique (accélération -> palier -> freinage) entre deux stations.
+    /// Courbe de vitesse en S normalisée (0 → 1) avec accélération nulle aux bornes (jerk continu).
+    private static func sCurveVelocity(_ u: Double) -> Double {
+        let c = min(1.0, max(0.0, u))
+        return c - sin(2.0 * .pi * c) / (2.0 * .pi)
+    }
+
+    /// Intégrale analytique exacte de `sCurveVelocity` sur [0, u] (0 → 0.5).
+    private static func sCurveDistance(_ u: Double) -> Double {
+        let c = min(1.0, max(0.0, u))
+        return 0.5 * c * c - (1.0 - cos(2.0 * .pi * c)) / (4.0 * .pi * .pi)
+    }
+
+    /// Résout un profil 4 phases réaliste (accélération S → palier proche de Vmax → marche sur l'erre → freinage S)
+    /// lorsque l'horaire dispose d'une marge (`vMin < vMax`).
+    private static func solveCoastingProfile(
+        distanceL: Double,
+        totalT: Double,
+        a: Double,
+        d: Double,
+        vMax: Double,
+        vMin: Double
+    ) -> (vPeak: Double, vBrake: Double, tA: Double, tCruise: Double, tCoast: Double, tD: Double)? {
+        let k = 0.5 / a + 0.5 / d
+        let vReachable = sqrt(distanceL / k) * 0.995
+        let baseTarget = min(vMax, vReachable)
+        guard baseTarget > vMin * 1.03 else { return nil }
+
+        // On n'active la marche sur l'erre (coasting) que sur les interstations suffisamment
+        // longues pour préserver un vrai palier de croisière stable sur les métros courts.
+        guard distanceL >= 1_500.0 else { return nil }
+
+        // On tente d'abord d'atteindre la Vmax complète, puis légèrement moins si la détente horaire est très large.
+        for scale in [1.0, 0.94, 0.88, 0.82] {
+            let vPeak = baseTarget * scale
+            if vPeak <= vMin * 1.02 { break }
+            let tA = vPeak / a
+            let dA = 0.5 * vPeak * tA
+
+            for u in [0.68, 0.56, 0.45] {
+                let vBrake = vPeak * u
+                let tD = vBrake / d
+                let dD = 0.5 * vBrake * tD
+                let tMid = totalT - tA - tD
+                let dMid = distanceL - dA - dD
+                if tMid <= 0.5 || dMid <= 0.0 { continue }
+
+                let tCoast = 2.0 * (tMid - dMid / vPeak) / (1.0 - u)
+                let tCruise = tMid - tCoast
+                if tCoast >= 0.0 && tCruise >= 0.0 {
+                    return (vPeak, vBrake, tA, tCruise, tCoast, tD)
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Évalue la cinématique ferroviaire réaliste (courbe en S limitée en jerk + marche sur l'erre si marge horaire)
+    /// entre deux stations, tout en respectant exactement la durée et la distance du segment.
     static func trapezoidalMotionState(
         segmentMeters: Double,
         durationSeconds: Double,
@@ -3028,6 +3101,14 @@ nonisolated final class LiveVehiclePositionService: @unchecked Sendable {
         let t = max(0.0, min(totalT, elapsedSeconds - dwellStart))
         let distanceL = max(1.0, segmentMeters)
 
+        let maxKmh = maxOperatingSpeedKmh(
+            for: transportType,
+            lineCode: lineCode,
+            segmentMeters: distanceL,
+            sinuosityRatio: sinuosityRatio
+        )
+        let vMax = Double(maxKmh) / 3.6
+
         let (a, d) = kinematicParameters(for: transportType, lineCode: lineCode)
         let k = 0.5 / a + 0.5 / d
         let disc = totalT * totalT - 4.0 * k * distanceL
@@ -3035,44 +3116,68 @@ nonisolated final class LiveVehiclePositionService: @unchecked Sendable {
         let pos: Double
         let speedMs: Double
         if disc >= 0 {
-            let vCruise = (totalT - sqrt(disc)) / (2.0 * k)
-            let tA = vCruise / a
-            let tD = vCruise / d
-            if t < tA {
-                pos = 0.5 * a * t * t
-                speedMs = a * t
-            } else if t <= (totalT - tD) {
-                pos = 0.5 * a * tA * tA + vCruise * (t - tA)
-                speedMs = vCruise
+            let vMin = (totalT - sqrt(disc)) / (2.0 * k)
+            if vMin < vMax * 0.985,
+               let p = solveCoastingProfile(distanceL: distanceL, totalT: totalT, a: a, d: d, vMax: vMax, vMin: vMin) {
+                let dA = 0.5 * p.vPeak * p.tA
+                let dCruise = p.vPeak * p.tCruise
+                let tEndCruise = p.tA + p.tCruise
+                let tEndCoast = tEndCruise + p.tCoast
+                if t < p.tA {
+                    let u = t / max(0.001, p.tA)
+                    pos = p.vPeak * p.tA * sCurveDistance(u)
+                    speedMs = p.vPeak * sCurveVelocity(u)
+                } else if t <= tEndCruise {
+                    pos = dA + p.vPeak * (t - p.tA)
+                    speedMs = p.vPeak
+                } else if t <= tEndCoast {
+                    let tc = t - tEndCruise
+                    let coastFrac = tc / max(0.001, p.tCoast)
+                    let vNow = p.vPeak + (p.vBrake - p.vPeak) * coastFrac
+                    pos = dA + dCruise + 0.5 * (p.vPeak + vNow) * tc
+                    speedMs = vNow
+                } else {
+                    let tau = max(0.0, totalT - t)
+                    let u = tau / max(0.001, p.tD)
+                    pos = distanceL - p.vBrake * p.tD * sCurveDistance(u)
+                    speedMs = p.vBrake * sCurveVelocity(u)
+                }
             } else {
-                let tau = max(0.0, totalT - t)
-                pos = distanceL - 0.5 * d * tau * tau
-                speedMs = d * tau
+                // Horaire tendu : profil 3 phases lissé en S à vitesse minimale requise
+                let tA = vMin / a
+                let tD = vMin / d
+                if t < tA {
+                    let u = t / max(0.001, tA)
+                    pos = vMin * tA * sCurveDistance(u)
+                    speedMs = vMin * sCurveVelocity(u)
+                } else if t <= (totalT - tD) {
+                    pos = 0.5 * vMin * tA + vMin * (t - tA)
+                    speedMs = vMin
+                } else {
+                    let tau = max(0.0, totalT - t)
+                    let u = tau / max(0.001, tD)
+                    pos = distanceL - vMin * tD * sCurveDistance(u)
+                    speedMs = vMin * sCurveVelocity(u)
+                }
             }
         } else {
-            // Interstation courte : profil triangulaire accélération/freinage rapides
+            // Interstation courte : profil triangulaire lissé en S (accélération/freinage continus)
             let vPeak = (2.0 * distanceL) / totalT
             let tA = totalT * (d / (a + d))
             let tD = totalT - tA
             if t < tA {
-                let aEff = vPeak / max(0.01, tA)
-                pos = 0.5 * aEff * t * t
-                speedMs = aEff * t
+                let u = t / max(0.001, tA)
+                pos = vPeak * tA * sCurveDistance(u)
+                speedMs = vPeak * sCurveVelocity(u)
             } else {
                 let tau = max(0.0, totalT - t)
-                let dEff = vPeak / max(0.01, tD)
-                pos = distanceL - 0.5 * dEff * tau * tau
-                speedMs = dEff * tau
+                let u = tau / max(0.001, tD)
+                pos = distanceL - vPeak * tD * sCurveDistance(u)
+                speedMs = vPeak * sCurveVelocity(u)
             }
         }
 
         let travelT = min(1.0, max(0.0, pos / distanceL))
-        let maxKmh = maxOperatingSpeedKmh(
-            for: transportType,
-            lineCode: lineCode,
-            segmentMeters: distanceL,
-            sinuosityRatio: sinuosityRatio
-        )
         let speedKmh = min(maxKmh, max(0, Int((speedMs * 3.6).rounded())))
         return (travelT, false, speedKmh, remaining, nil)
     }

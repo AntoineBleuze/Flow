@@ -1430,6 +1430,14 @@ async fn build_subscription_payload(
                     all_deps.extend(entry.data.iter().cloned());
                 }
             }
+            let norm_line = |s: &str| -> String {
+                match s.trim().to_uppercase().as_str() {
+                    "3B" | "M3BIS" => "3BIS".to_string(),
+                    "7B" | "M7BIS" => "7BIS".to_string(),
+                    other => other.to_string(),
+                }
+            };
+            let target_line = norm_line(&sub.line);
             all_deps.retain(|d| {
                 let d_line = d
                     .pointer("/display_informations/label")
@@ -1440,7 +1448,7 @@ async fn build_subscription_payload(
                     .pointer("/display_informations/direction")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                d_line == sub.line && (d_dir.contains(&sub.direction) || sub.direction.contains(d_dir))
+                norm_line(d_line) == target_line && (d_dir.contains(&sub.direction) || sub.direction.contains(d_dir))
             });
         } else if let Some(stop_ids) = station_sub {
             is_station = true;
