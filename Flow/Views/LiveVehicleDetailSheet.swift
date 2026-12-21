@@ -946,6 +946,12 @@ private struct LiveVehicleStopsTimelineView: View {
                     }
 
                     // Seuls le segment actif et le point lumineux se mettent à jour à 20 Hz
+                    let segMetrics = LiveVehiclePositionService.shared.estimatedSegmentMetrics(
+                        lineCode: lineCode,
+                        transportType: transportType,
+                        from: prevStop.coordinate,
+                        to: nextStop.coordinate
+                    )
                     LiveVehicleTrackIndicatorView(
                         color: color,
                         transportType: transportType,
@@ -957,6 +963,8 @@ private struct LiveVehicleStopsTimelineView: View {
                         nextStopName: nextStop.stopName,
                         prevStopDate: prevDate,
                         nextStopDate: nextDate,
+                        segmentMeters: segMetrics.meters,
+                        sinuosityRatio: segMetrics.sinuosity,
                         stopHeight: stopHeight,
                         lineWidth: lineWidth,
                         indicatorSize: indicatorSize,
@@ -994,6 +1002,8 @@ private struct LiveVehicleTrackIndicatorView: View {
     let nextStopName: String
     let prevStopDate: Date
     let nextStopDate: Date
+    let segmentMeters: Double
+    let sinuosityRatio: Double
     let stopHeight: CGFloat
     let lineWidth: CGFloat
     let indicatorSize: CGFloat
@@ -1025,13 +1035,14 @@ private struct LiveVehicleTrackIndicatorView: View {
         let totalSeg = max(1.0, nextStopDate.timeIntervalSince(prevStopDate))
         let elapsed = now.timeIntervalSince(prevStopDate)
         return LiveVehiclePositionService.trapezoidalMotionState(
-            segmentMeters: 1_000.0,
+            segmentMeters: segmentMeters,
             durationSeconds: totalSeg,
             elapsedSeconds: elapsed,
             transportType: transportType,
             lineCode: lineCode,
             departureStationName: prevStopName,
-            arrivalStationName: nextStopName
+            arrivalStationName: nextStopName,
+            sinuosityRatio: sinuosityRatio
         ).travelT
     }
 

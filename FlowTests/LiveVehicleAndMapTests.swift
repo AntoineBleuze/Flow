@@ -604,6 +604,44 @@ struct LiveVehicleAndMapTests {
             lineCode: "C"
         )
         #expect(rerCUrbanSpeed <= 70)
+
+        // Courbe en S douce : démarrage progressif et hiérarchie d'accélération réaliste
+        let m14Params = LiveVehiclePositionService.kinematicParameters(for: .metro, lineCode: "14")
+        let m9Params = LiveVehiclePositionService.kinematicParameters(for: .metro, lineCode: "9")
+        let rerParams = LiveVehiclePositionService.kinematicParameters(for: .rer, lineCode: "E")
+        let transilienParams = LiveVehiclePositionService.kinematicParameters(for: .transilien, lineCode: "R")
+        #expect(m14Params.accel > m9Params.accel)
+        #expect(m9Params.accel > rerParams.accel)
+        #expect(rerParams.accel > transilienParams.accel)
+
+        // RER E sur tronçon rapide (2 800 m en 180 s, sinuosité 1.12) : atteint ~120 km/h malgré la marge horaire
+        let rerEPeak = stride(from: 0.0, through: 180.0, by: 2.0).map { t in
+            LiveVehiclePositionService.trapezoidalMotionState(
+                segmentMeters: 2_800.0,
+                durationSeconds: 180.0,
+                elapsedSeconds: t,
+                transportType: .rer,
+                lineCode: "E",
+                sinuosityRatio: 1.12
+            ).speedKmh
+        }.max() ?? 0
+        #expect(rerEPeak >= 115 && rerEPeak <= 120)
+
+        // Vérifier que travelT est strictement monotone de 0.0 à 1.0 sur le même tronçon RER E
+        var prevT = -1.0
+        for sec in stride(from: 0.0, through: 180.0, by: 2.0) {
+            let curT = LiveVehiclePositionService.trapezoidalMotionState(
+                segmentMeters: 2_800.0,
+                durationSeconds: 180.0,
+                elapsedSeconds: sec,
+                transportType: .rer,
+                lineCode: "E",
+                sinuosityRatio: 1.12
+            ).travelT
+            #expect(curT >= prevT)
+            prevT = curT
+        }
+        #expect(prevT == 1.0)
     }
 
     @Test("Recalage temps réel par départs live : choisit le passage le plus proche dans la fenêtre [-120s, +900s]")
