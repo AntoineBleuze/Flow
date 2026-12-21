@@ -274,15 +274,22 @@ struct MapStation: Identifiable, Equatable, Codable, Sendable {
             result.append(trimmed)
         }
 
-        let targetLower = lineName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let targetNorm: String? = lineName.map { raw in
+            let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if lower == "3b" { return "3bis" }
+            if lower == "7b" { return "7bis" }
+            return lower
+        }
 
         let matchingPlatforms: [StopPoint]
-        if let targetLower, !targetLower.isEmpty {
+        if let targetLower = targetNorm, !targetLower.isEmpty {
             let exact = platforms.filter {
-                $0.lineName.isEmpty
-                    || $0.lineName.lowercased() == targetLower
-                    || targetLower.contains($0.lineName.lowercased())
-                    || $0.lineName.lowercased().contains(targetLower)
+                let pLower = $0.lineName.lowercased()
+                let pNorm = (pLower == "3b") ? "3bis" : ((pLower == "7b") ? "7bis" : pLower)
+                return pNorm.isEmpty
+                    || pNorm == targetLower
+                    || targetLower.contains(pNorm)
+                    || pNorm.contains(targetLower)
             }
             matchingPlatforms = exact.isEmpty ? platforms : exact
         } else {

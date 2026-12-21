@@ -1145,6 +1145,8 @@ struct StationDetailSheet: View {
 
     private func normalizeLineName(_ name: String) -> String {
         let upper = name.uppercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        if upper == "3B" { return "3BIS" }
+        if upper == "7B" { return "7BIS" }
         if upper.hasPrefix("T") && upper.count > 1, upper.contains(where: { $0.isNumber }) {
             return String(upper.dropFirst())
         }
@@ -1175,8 +1177,18 @@ struct StationDetailSheet: View {
 
         for dep in departures {
             let info = dep.displayInformations
-            guard let label = info.label, !label.isEmpty else { continue }
+            guard let rawLabel = info.label, !rawLabel.isEmpty else { continue }
             let type = getTransportType(from: info.commercial_mode)
+            let label: String
+            if type == .metro {
+                switch rawLabel.uppercased() {
+                case "3B", "3BIS": label = "3bis"
+                case "7B", "7BIS": label = "7bis"
+                default: label = rawLabel
+                }
+            } else {
+                label = rawLabel
+            }
             if isFutureExtensionLine(StationLine(name: label, type: type), stationName: currentStation.name) {
                 continue
             }
@@ -1701,10 +1713,18 @@ struct StationDetailSheet: View {
         }
 
         // b) Points d'arrêt physiques réels issus des départs chargés
+        func normalizedBisLine(_ value: String) -> String {
+            let lower = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if lower == "3b" { return "3bis" }
+            if lower == "7b" { return "7bis" }
+            return lower
+        }
+        let targetNorm = normalizedBisLine(lineName)
         for dep in departures {
             let info = dep.displayInformations
             let label = info.label ?? info.code ?? ""
-            if label.lowercased() == lineName.lowercased() || label.replacingOccurrences(of: "T", with: "").lowercased() == lineName.replacingOccurrences(of: "T", with: "").lowercased(),
+            let labelNorm = normalizedBisLine(label)
+            if labelNorm == targetNorm || label.replacingOccurrences(of: "T", with: "").lowercased() == lineName.replacingOccurrences(of: "T", with: "").lowercased(),
                let spId = dep.stopDateTime.stopPoint?.id, !spId.isEmpty {
                 let cleanSpId = spId.contains("stop_point:") ? spId : "stop_point:\(spId)"
                 targetStopIds.insert(cleanSpId)
