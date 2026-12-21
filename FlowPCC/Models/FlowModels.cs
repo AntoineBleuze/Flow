@@ -83,7 +83,7 @@ public sealed class LiveTrain
     public string LineCode { get; set; } = "";
 
     [JsonPropertyName("mission_code")]
-    public string MissionCode { get; set; } = "";
+    public string? MissionCode { get; set; } = "";
 
     [JsonPropertyName("origin_name")]
     public string OriginName { get; set; } = "";
@@ -110,7 +110,7 @@ public sealed class LiveTrain
     public string? TheoreticalArrivalTime { get; set; }
 
     [JsonPropertyName("last_live_update")]
-    public long LastLiveUpdate { get; set; }
+    public long? LastLiveUpdate { get; set; }
 
     [JsonPropertyName("expires_at_ms")]
     public long ExpiresAtMs { get; set; }
