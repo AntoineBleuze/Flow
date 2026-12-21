@@ -8,7 +8,7 @@ use crate::topology::{normalize_stop_name, IdfTopology};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 
-pub const MAX_STALE_MS: u64 = 300_000;
+pub const MAX_STALE_MS: u64 = 600_000; // 10 min (évite les trous entre cycles)
 const MAX_REMOVED_HISTORY: usize = 2000;
 const RECENTLY_EXPIRED_TTL_MS: u64 = 600_000;
 
@@ -52,6 +52,17 @@ impl LiveTrainsRegistry {
                     && now_epoch_ms.saturating_sub(rec.last_seen_ms) <= MAX_STALE_MS
             })
             .count()
+    }
+
+    pub fn active_records(&self, now_epoch_ms: u64) -> Vec<LiveTrainRecord> {
+        self.trains
+            .values()
+            .filter(|rec| {
+                now_epoch_ms < rec.expires_at_ms
+                    && now_epoch_ms.saturating_sub(rec.last_seen_ms) <= MAX_STALE_MS
+            })
+            .cloned()
+            .collect()
     }
 
     pub fn prune_expired(&mut self, now_epoch_ms: u64) -> Option<LiveTrainsDelta> {

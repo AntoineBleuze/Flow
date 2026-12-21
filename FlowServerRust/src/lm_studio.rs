@@ -298,7 +298,6 @@ impl LmStudioState {
             entry.3.push(compact_traffic_raw(d));
         }
 
-        // Garde en priorité les vraies lignes ferrées IDF (Métro, RER, Transilien, Tram) pour ne pas noyer LM Studio sous les centaines de bus
         let mut jobs: Vec<RawBatchJob> = Vec::new();
         for (line, (prio, plabel, trains_raw, traffic_raw)) in idf_lines {
             if trains_raw.is_empty() && traffic_raw.is_empty() {
@@ -307,33 +306,56 @@ impl LmStudioState {
             if trains_raw.is_empty() && !is_rail_idf_line(&line) {
                 continue;
             }
-            let trains_capped: Vec<Value> = trains_raw.into_iter().take(10).collect();
-            let traffic_capped: Vec<Value> = traffic_raw.into_iter().take(6).collect();
             let st_rt: Vec<Value> = station_realtime_by_line
                 .get(&line)
-                .map(|v| v.iter().take(16).cloned().collect())
+                .map(|v| v.iter().take(10).cloned().collect())
                 .unwrap_or_default();
             let theo_stops: Vec<String> = crate::topology::idf_topology()
                 .line_skeleton(&line)
                 .map(|sk| {
                     sk.ordered_stops
                         .iter()
-                        .take(36)
+                        .take(24)
                         .map(|s| format!("{} (+{}s)", s.name, s.travel_secs_from_prev))
                         .collect()
                 })
                 .unwrap_or_default();
-            jobs.push(RawBatchJob {
-                batch_id: format!("idf:{}", line),
-                region: "idf".to_string(),
-                priority: prio,
-                priority_label: plabel,
-                lines: vec![line],
-                trains_raw: trains_capped,
-                traffic_raw: traffic_capped,
-                station_realtime: st_rt,
-                theoretical_stops: theo_stops,
-            });
+
+            // Sous-lots de 4 trains max pour rester en 2-5s par appel Gemma 4 E4B (zéro timeout 45s)
+            let traffic_capped: Vec<Value> = traffic_raw.into_iter().take(4).collect();
+            if trains_raw.is_empty() {
+                jobs.push(RawBatchJob {
+                    batch_id: format!("idf:{}", line),
+                    region: "idf".to_string(),
+                    priority: prio,
+                    priority_label: plabel,
+                    lines: vec![line],
+                    trains_raw: Vec::new(),
+                    traffic_raw: traffic_capped,
+                    station_realtime: st_rt,
+                    theoretical_stops: theo_stops,
+                });
+            } else {
+                let chunks: Vec<&[Value]> = trains_raw.chunks(4).collect();
+                for (ci, chunk) in chunks.iter().enumerate() {
+                    let bid = if chunks.len() == 1 {
+                        format!("idf:{}", line)
+                    } else {
+                        format!("idf:{}#{}", line, ci + 1)
+                    };
+                    jobs.push(RawBatchJob {
+                        batch_id: bid,
+                        region: "idf".to_string(),
+                        priority: prio,
+                        priority_label: plabel.clone(),
+                        lines: vec![line.clone()],
+                        trains_raw: chunk.to_vec(),
+                        traffic_raw: if ci == 0 { traffic_capped.clone() } else { Vec::new() },
+                        station_realtime: st_rt.clone(),
+                        theoretical_stops: theo_stops.clone(),
+                    });
+                }
+            }
         }
 
         // Régions : strictement isolées par région, batch de 5 lignes max
@@ -523,22 +545,22 @@ impl LmStudioState {
         let url = format!("{}/chat/completions", self.config.base_url);
         let compact_input = serde_json::to_string(raw_payload).unwrap_or_default();
 
-        let system_prompt = "Tu es un moteur de poste de commandement ferroviaire (PCC). \
-Tu dois CROISER les donnees temps reel de TOUTES les stations et de TOUTES les directions (station_realtime_all_directions + trains.stops) avec la brique theorique (theoretical_line_stops et base_arrival_time/base_departure_time) pour generer la fiche complete de chaque train et estimer eta_next_stop_secs quand le temps reel ne couvre pas toutes les gares. \
-Ne reflechis pas longtemps, reponds DIRECTEMENT et UNIQUEMENT avec un objet JSON valide (sans markdown, sans texte autour) respectant ce schema: \
-{\"trains\":[{\"id\":\"...\",\"line_code\":\"...\",\"mission_code\":\"...\",\"origin_name\":\"...\",\"terminus_name\":\"...\",\"direction\":\"...\",\"transport_type\":\"...\",\"delay_seconds\":0,\"status\":\"a_l_heure|en_retard|supprime|a_quai|en_ligne\",\"current_stop\":null,\"next_stop\":null,\"eta\":null,\"eta_next_stop_secs\":null,\"estimated_from_theoretical\":false,\"stations_crosschecked\":0,\"stops\":[{\"name\":\"...\",\"eta\":null,\"theoretical_eta\":null,\"delay_seconds\":0,\"estimated\":false}],\"anomaly_note\":null,\"confidence\":0.9}],\
-\"traffic\":[{\"id\":\"...\",\"line_code\":\"...\",\"titre_court\":\"...\",\"gravite\":\"critique|majeure|moderee|info\",\"cause_normee\":\"panne_signalisation|incident_voyageur|travaux|malaise|colis_suspect|conditions_meteo|autre\",\"troncons_touches\":[],\"arrets_fermes\":[],\"duree_estimee\":null,\"temps_perdu_estime_min\":null,\"conseil_voyageur\":\"1 phrase concise\",\"resume_1_ligne\":\"ultra court\",\"confidence\":0.9}]}. \
-Ne jamais inventer d'identifiants ni de gares absents des donnees.";
+        let system_prompt = "Tu es un moteur PCC ferroviaire ultra-rapide. \
+MODE DELTA STRICT : NE RECOPIE PAS le tableau stops[] (Rust le fusionne). \
+Croise station_realtime_all_directions, trains.stops et theoretical_line_stops pour calculer next_stop, eta_next_stop_secs, status, delay_seconds et estimated_from_theoretical. \
+Reponds DIRECTEMENT et UNIQUEMENT avec un objet JSON valide (sans markdown, sans texte autour) : \
+{\"trains\":[{\"id\":\"...\",\"line_code\":\"...\",\"mission_code\":\"...\",\"origin_name\":\"...\",\"terminus_name\":\"...\",\"direction\":\"...\",\"transport_type\":\"...\",\"delay_seconds\":0,\"status\":\"a_l_heure|en_retard|supprime|a_quai|en_ligne\",\"current_stop\":null,\"next_stop\":null,\"eta\":null,\"eta_next_stop_secs\":null,\"estimated_from_theoretical\":false,\"stations_crosschecked\":0,\"anomaly_note\":null,\"confidence\":0.9}],\
+\"traffic\":[{\"id\":\"...\",\"line_code\":\"...\",\"titre_court\":\"...\",\"gravite\":\"critique|majeure|moderee|info\",\"cause_normee\":\"panne_signalisation|incident_voyageur|travaux|malaise|colis_suspect|conditions_meteo|autre\",\"troncons_touches\":[],\"arrets_fermes\":[],\"duree_estimee\":null,\"temps_perdu_estime_min\":null,\"conseil_voyageur\":\"1 phrase concise\",\"resume_1_ligne\":\"ultra court\",\"confidence\":0.9}]}.";
 
         let user_prompt = format!(
-            "Traite le lot {} (region={}, lignes={:?}). Donne un JSON strict en francais.\n{}",
+            "Lot {} (region={}, lignes={:?}). JSON strict en francais, sans recopier stops[].\n{}",
             job.batch_id, job.region, job.lines, compact_input
         );
 
         let body = json!({
             "model": self.config.model,
             "temperature": 0.1,
-            "max_tokens": 2400,
+            "max_tokens": 1100,
             "reasoning_effort": "none",
             "messages": [
                 { "role": "system", "content": system_prompt },
@@ -576,8 +598,32 @@ Ne jamais inventer d'identifiants ni de gares absents des donnees.";
         let cleaned = extract_json_object(content)
             .ok_or_else(|| format!("Impossible d'extraire le JSON de la sortie LLM ({} chars)", content.len()))?;
 
-        let parsed: LlmBatchOutput = serde_json::from_str(cleaned)
+        let mut parsed: LlmBatchOutput = serde_json::from_str(cleaned)
             .map_err(|e| format!("Schema JSON invalide: {}", e))?;
+
+        // Mode Delta : Rust ré-attache les stops[] déterministes exacts à chaque train
+        for tr in &mut parsed.trains {
+            if tr.stops.is_empty() {
+                if let Some(raw_t) = job
+                    .trains_raw
+                    .iter()
+                    .find(|rt| rt.get("id").and_then(|v| v.as_str()) == Some(tr.id.as_str()))
+                {
+                    if let Some(arr) = raw_t.get("stops").and_then(|v| v.as_array()) {
+                        tr.stops = arr
+                            .iter()
+                            .map(|s| LlmTrainStop {
+                                name: s.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                eta: s.get("arr").or_else(|| s.get("dep")).and_then(|v| v.as_str()).map(|x| x.to_string()),
+                                theoretical_eta: s.get("base_arr").or_else(|| s.get("base_dep")).and_then(|v| v.as_str()).map(|x| x.to_string()),
+                                delay_seconds: 0,
+                                estimated: s.get("arr").is_none() && s.get("dep").is_none(),
+                            })
+                            .collect();
+                    }
+                }
+            }
+        }
 
         let pretty = serde_json::to_string_pretty(&parsed).unwrap_or_else(|_| cleaned.to_string());
         Ok((parsed, pretty))

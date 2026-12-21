@@ -529,9 +529,9 @@ pub async fn refresh_siri_global(state: Arc<AppState>) {
             continue;
         };
         let approach_window_s = if matches!(cand.t_type, "metro" | "tram" | "cable") {
-            300
+            600
         } else {
-            900
+            1200
         };
         if bounds.eval_now_s < bounds.first_s - approach_window_s || now >= bounds.expires_at_ms {
             continue;
@@ -627,7 +627,7 @@ pub async fn refresh_siri_global(state: Arc<AppState>) {
 }
 
 /// Interroge l'API SIRI Lite StopMonitoring unitaire (1 000 000 req/j) pour un point d'arrêt.
-fn to_siri_monitoring_ref(raw: &str) -> String {
+fn normalize_unitary_monitoring_ref(raw: &str) -> String {
     let trimmed = raw.trim();
     let stripped = trimmed
         .strip_prefix("stop_point:")
@@ -659,7 +659,7 @@ pub async fn fetch_siri_unitary_stop(
     let qb = bucket(PrimBucket::SiriUnitary);
     let req_ms = now_ms();
     qb.try_acquire(req_ms)?;
-    let siri_ref = to_siri_monitoring_ref(monitoring_ref);
+    let siri_ref = normalize_unitary_monitoring_ref(monitoring_ref);
 
     let resp = state
         .http
@@ -1165,7 +1165,7 @@ pub async fn refresh_siri_unitary_key_stops(state: Arc<AppState>) {
     let now = now_ms();
     let mut collected: Vec<(Option<String>, Value)> = Vec::new();
 
-    for chunk in key_stops.chunks(8) {
+    for chunk in key_stops.chunks(24) {
         let futs = chunk.iter().map(|(line_code, monitoring_ref)| {
             let st = Arc::clone(&state);
             let lc = line_code.clone();

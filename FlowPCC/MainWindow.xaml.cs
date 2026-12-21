@@ -42,7 +42,8 @@ public sealed partial class MainWindow : Window
     private double _simOffsetSeconds = 0.0;
     private DateTime _lastTickUtc = DateTime.UtcNow;
 
-    // Pour garder le rendu rapide sur 1872 stations et ~700 trains
+    // Cache de la couche carte statique (lignes + gares) pour éviter de redessiner 1872 gares toutes les 100ms
+    private bool _staticMapDirty = true;
     private bool _isPolling;
 
     public MainWindow()
@@ -162,6 +163,12 @@ public sealed partial class MainWindow : Window
                         _selectedTrain = updated;
                         UpdateInspector(_selectedTrain);
                     }
+                }
+
+                // Auto-refresh onglet LM Studio quand il est ouvert
+                if (LlmView.Visibility == Visibility.Visible)
+                {
+                    await RefreshLlmAsync();
                 }
             }
             else
@@ -342,13 +349,14 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void LayerToggle_Click(object sender, RoutedEventArgs e) => RedrawMap();
-    private void ZoomIn_Click(object sender, RoutedEventArgs e) { _zoom = Math.Min(18.0, _zoom * 1.35); RedrawMap(); }
-    private void ZoomOut_Click(object sender, RoutedEventArgs e) { _zoom = Math.Max(0.45, _zoom / 1.35); RedrawMap(); }
-    private void Recenter_Click(object sender, RoutedEventArgs e) { _centerLat = 48.8566; _centerLon = 2.3522; _zoom = 1.0; RedrawMap(); }
+    private void LayerToggle_Click(object sender, RoutedEventArgs e) { _staticMapDirty = true; RedrawMap(); }
+    private void ZoomIn_Click(object sender, RoutedEventArgs e) { _zoom = Math.Min(18.0, _zoom * 1.35); _staticMapDirty = true; RedrawMap(); }
+    private void ZoomOut_Click(object sender, RoutedEventArgs e) { _zoom = Math.Max(0.45, _zoom / 1.35); _staticMapDirty = true; RedrawMap(); }
+    private void Recenter_Click(object sender, RoutedEventArgs e) { _centerLat = 48.8566; _centerLon = 2.3522; _zoom = 1.0; _staticMapDirty = true; RedrawMap(); }
 
     private void MapHost_SizeChanged(object sender, SizeChangedEventArgs e)
     {
+        _staticMapDirty = true;
         if (MapView.Visibility == Visibility.Visible) RedrawMap();
     }
 
@@ -357,6 +365,7 @@ public sealed partial class MainWindow : Window
         var delta = e.GetCurrentPoint(MapHost).Properties.MouseWheelDelta;
         double factor = delta > 0 ? 1.22 : 1.0 / 1.22;
         _zoom = Math.Clamp(_zoom * factor, 0.45, 22.0);
+        _staticMapDirty = true;
         RedrawMap();
     }
 
@@ -378,6 +387,7 @@ public sealed partial class MainWindow : Window
         var (scaleLon, scaleLat) = GetScales();
         _centerLon = _dragStartLon - dx / scaleLon;
         _centerLat = _dragStartLat + dy / scaleLat;
+        _staticMapDirty = true;
         RedrawMap();
     }
 
@@ -430,63 +440,67 @@ public sealed partial class MainWindow : Window
             _ => true
         };
 
-        // 1. Grille discrète de poste de commandement
-        var gridBrush = new SolidColorBrush(Color.FromArgb(40, 56, 80, 115));
-        for (double lon = 1.6; lon <= 3.1; lon += 0.1)
+        // 1 & 2 & 3. Couche statique (grille + réseau + gares) redessinée UNIQUEMENT quand dirty
+        if (_staticMapDirty)
         {
-            var p1 = Project(48.4, lon);
-            var p2 = Project(49.2, lon);
-            MapCanvas.Children.Add(new Line { X1 = p1.X, Y1 = p1.Y, X2 = p2.X, Y2 = p2.Y, Stroke = gridBrush, StrokeThickness = 1 });
-        }
-        for (double lat = 48.5; lat <= 49.2; lat += 0.05)
-        {
-            var p1 = Project(lat, 1.5);
-            var p2 = Project(lat, 3.2);
-            MapCanvas.Children.Add(new Line { X1 = p1.X, Y1 = p1.Y, X2 = p2.X, Y2 = p2.Y, Stroke = gridBrush, StrokeThickness = 1 });
-        }
+            _staticMapDirty = false;
+            MapStaticCanvas.Children.Clear();
 
-        // 2. Segments réseau IDF (idf_topology.json)
-        foreach (var seg in _topo.Segments)
-        {
-            if (!ModeVisible(seg.Mode)) continue;
-            var p1 = Project(seg.Lat1, seg.Lon1);
-            var p2 = Project(seg.Lat2, seg.Lon2);
-            if ((p1.X < -20 && p2.X < -20) || (p1.X > w + 20 && p2.X > w + 20) ||
-                (p1.Y < -20 && p2.Y < -20) || (p1.Y > h + 20 && p2.Y > h + 20)) continue;
-
-            byte alpha = seg.Mode == "metro" ? (byte)110 : (byte)145;
-            double thick = seg.Mode == "rer" || seg.Mode == "transilien" ? 2.0 : 1.3;
-            MapCanvas.Children.Add(new Line
+            var gridBrush = new SolidColorBrush(Color.FromArgb(40, 56, 80, 115));
+            for (double lon = 1.6; lon <= 3.1; lon += 0.1)
             {
-                X1 = p1.X, Y1 = p1.Y, X2 = p2.X, Y2 = p2.Y,
-                Stroke = new SolidColorBrush(Color.FromArgb(alpha, seg.Color.R, seg.Color.G, seg.Color.B)),
-                StrokeThickness = thick
-            });
-        }
-
-        // 3. Stations (points + libellés si zoom élevé ou toggle actif)
-        if (_zoom >= 1.2 || showLabels)
-        {
-            var dotBrush = new SolidColorBrush(Color.FromArgb(180, 148, 163, 184));
-            var labelBrush = new SolidColorBrush(Color.FromArgb(200, 203, 213, 225));
-            int labelCount = 0;
-            foreach (var st in _topo.Stops)
+                var p1 = Project(48.4, lon);
+                var p2 = Project(49.2, lon);
+                MapStaticCanvas.Children.Add(new Line { X1 = p1.X, Y1 = p1.Y, X2 = p2.X, Y2 = p2.Y, Stroke = gridBrush, StrokeThickness = 1 });
+            }
+            for (double lat = 48.5; lat <= 49.2; lat += 0.05)
             {
-                if (!ModeVisible(st.Mode)) continue;
-                var p = Project(st.Lat, st.Lon);
-                if (p.X < 0 || p.X > w || p.Y < 0 || p.Y > h) continue;
-                var dot = new Ellipse { Width = 3.5, Height = 3.5, Fill = dotBrush };
-                Canvas.SetLeft(dot, p.X - 1.75);
-                Canvas.SetTop(dot, p.Y - 1.75);
-                MapCanvas.Children.Add(dot);
+                var p1 = Project(lat, 1.5);
+                var p2 = Project(lat, 3.2);
+                MapStaticCanvas.Children.Add(new Line { X1 = p1.X, Y1 = p1.Y, X2 = p2.X, Y2 = p2.Y, Stroke = gridBrush, StrokeThickness = 1 });
+            }
 
-                if (showLabels && labelCount < 160 && (_zoom >= 2.2 || st.Mode is "rer" or "transilien"))
+            foreach (var seg in _topo.Segments)
+            {
+                if (!ModeVisible(seg.Mode)) continue;
+                var p1 = Project(seg.Lat1, seg.Lon1);
+                var p2 = Project(seg.Lat2, seg.Lon2);
+                if ((p1.X < -20 && p2.X < -20) || (p1.X > w + 20 && p2.X > w + 20) ||
+                    (p1.Y < -20 && p2.Y < -20) || (p1.Y > h + 20 && p2.Y > h + 20)) continue;
+
+                byte alpha = seg.Mode == "metro" ? (byte)110 : (byte)145;
+                double thick = seg.Mode == "rer" || seg.Mode == "transilien" ? 2.0 : 1.3;
+                MapStaticCanvas.Children.Add(new Line
                 {
-                    var tb = new TextBlock { Text = st.Name, FontSize = 9.5, Foreground = labelBrush };
-                    Canvas.SetLeft(tb, p.X + 4);
-                    Canvas.SetTop(tb, p.Y - 6);
-                    MapCanvas.Children.Add(tb);
-                    labelCount++;
+                    X1 = p1.X, Y1 = p1.Y, X2 = p2.X, Y2 = p2.Y,
+                    Stroke = new SolidColorBrush(Color.FromArgb(alpha, seg.Color.R, seg.Color.G, seg.Color.B)),
+                    StrokeThickness = thick
+                });
+            }
+
+            if (_zoom >= 1.2 || showLabels)
+            {
+                var dotBrush = new SolidColorBrush(Color.FromArgb(180, 148, 163, 184));
+                var labelBrush = new SolidColorBrush(Color.FromArgb(200, 203, 213, 225));
+                int labelCount = 0;
+                foreach (var st in _topo.Stops)
+                {
+                    if (!ModeVisible(st.Mode)) continue;
+                    var p = Project(st.Lat, st.Lon);
+                    if (p.X < 0 || p.X > w || p.Y < 0 || p.Y > h) continue;
+                    var dot = new Ellipse { Width = 3.5, Height = 3.5, Fill = dotBrush };
+                    Canvas.SetLeft(dot, p.X - 1.75);
+                    Canvas.SetTop(dot, p.Y - 1.75);
+                    MapStaticCanvas.Children.Add(dot);
+
+                    if (showLabels && labelCount < 160 && (_zoom >= 2.2 || st.Mode is "rer" or "transilien"))
+                    {
+                        var tb = new TextBlock { Text = st.Name, FontSize = 9.5, Foreground = labelBrush };
+                        Canvas.SetLeft(tb, p.X + 4);
+                        Canvas.SetTop(tb, p.Y - 6);
+                        MapStaticCanvas.Children.Add(tb);
+                        labelCount++;
+                    }
                 }
             }
         }

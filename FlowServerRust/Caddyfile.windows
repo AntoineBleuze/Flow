@@ -16,7 +16,10 @@ apiflow.hd.free.fr {
     }
 
     log {
-        output file C:\Users\PC-Maison\Documents\GitHub\Flow\FlowServerRust\caddy.log
+        output file C:\Users\PC-Maison\Documents\GitHub\Flow\FlowServerRust\caddy.log {
+            roll_size 20mb
+            roll_keep 5
+        }
         format console
     }
 }
